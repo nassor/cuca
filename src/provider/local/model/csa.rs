@@ -171,13 +171,30 @@ pub(crate) fn array_of<T>(
 }
 
 /// Every unsigned integer of an array-valued key.
-fn usize_array(k: &Keys<'_>, arch: Arch, key: &str) -> Result<Option<Vec<usize>>, CucaError> {
+pub(crate) fn usize_array(
+    k: &Keys<'_>,
+    arch: Arch,
+    key: &str,
+) -> Result<Option<Vec<usize>>, CucaError> {
     let full = format!("{}.{key}", arch.name());
     array_of(k.value(key), &full, "not an unsigned integer", value_usize)
 }
 
+/// Every boolean of an array-valued key.
+pub(crate) fn bool_array(
+    k: &Keys<'_>,
+    arch: Arch,
+    key: &str,
+) -> Result<Option<Vec<bool>>, CucaError> {
+    let full = format!("{}.{key}", arch.name());
+    array_of(k.value(key), &full, "not a boolean", |v| match v {
+        Value::Bool(b) => Some(*b),
+        _ => None,
+    })
+}
+
 /// An array of 64-bit unsigned integers.
-fn u64_array(md: &Metadata, key: &str) -> Result<Option<Vec<u64>>, CucaError> {
+pub(crate) fn u64_array(md: &Metadata, key: &str) -> Result<Option<Vec<u64>>, CucaError> {
     array_of(md.get(key), key, "not an unsigned integer", |v| match v {
         Value::U64(n) => Some(*n),
         other => value_usize(other).map(|n| n as u64),
@@ -406,6 +423,7 @@ pub(crate) fn read_csa(
             mla: None,
             kv_is_value: true,
             csa,
+            qsa: None,
         });
     }
     Ok((layers, globals))

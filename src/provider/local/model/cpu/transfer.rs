@@ -20,7 +20,10 @@ impl Transformer {
     /// engine holds one.
     fn transfer_layer(&self, compressed: bool, il: usize) -> Option<&KvLayer> {
         if compressed {
-            self.hyper.as_ref()?.ckv.get(il)?.as_deref()
+            match &self.hyper {
+                Some(hy) => hy.ckv.get(il)?.as_deref(),
+                None => self.index.get(il)?.as_deref(),
+            }
         } else {
             self.kv.get(il)?.as_deref()
         }
@@ -123,12 +126,13 @@ impl Transformer {
         Ok(written)
     }
 
-    /// The state of every delta-net layer of `snapshot`, ascending.
+    /// The state of every recurrent cell of `snapshot`, in
+    /// [`Transformer::state_cells`] order.
     pub(crate) fn snapshot_export(
         &self,
         snapshot: &[DeltaState],
     ) -> Result<Vec<DeltaRows>, CucaError> {
-        if snapshot.len() != self.delta_layers().count() {
+        if snapshot.len() != self.state_cells().count() {
             return Err(err(
                 "the snapshot does not fit this model's recurrent state",
             ));
@@ -136,26 +140,21 @@ impl Transformer {
         Ok(snapshot.iter().map(DeltaState::to_rows).collect())
     }
 
-    /// A snapshot holding `rows`, one per delta-net layer, ascending.
+    /// A snapshot holding `rows`, one per recurrent cell.
     pub(crate) fn snapshot_import(
         &self,
         rows: Vec<DeltaRows>,
     ) -> Result<Vec<DeltaState>, CucaError> {
-        if rows.len() != self.delta_layers().count() {
+        if rows.len() != self.state_cells().count() {
             return Err(err(
                 "the snapshot does not fit this model's recurrent state",
             ));
         }
-        let mut states = Vec::with_capacity(rows.len());
-        for (dw, row) in self.delta_layers().zip(rows) {
-            let zero = DeltaState::zeros(dw.kernel.spec());
-            let zero = zero.to_rows();
-            if row.conv.len() != zero.conv.len() || row.s.len() != zero.s.len() {
-                return Err(err(
-                    "the snapshot does not fit this model's recurrent state",
-                ));
-            }
-            states.push(DeltaState::from_rows(row));
+        let states: Vec<DeltaState> = rows.into_iter().map(DeltaState::from_rows).collect();
+        if !self.state_cells().zip(&states).all(|(c, s)| c.fits(s)) {
+            return Err(err(
+                "the snapshot does not fit this model's recurrent state",
+            ));
         }
         Ok(states)
     }

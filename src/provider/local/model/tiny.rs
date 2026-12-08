@@ -36,9 +36,11 @@ use super::paged::Sizing;
 mod deepseek41;
 mod dspark;
 mod eagle;
+pub(crate) mod qwen4;
 pub(crate) use deepseek41::{TinyDeepseek41, mxfp4_bytes, write_deepseek41};
 pub(crate) use dspark::{TinyDspark, write_tiny_dspark};
 pub(crate) use eagle::{TinyEagle, write_tiny_eagle};
+pub(crate) use qwen4::{TinyQwen4, write_qwen4};
 
 pub(crate) const VOCAB: usize = 16;
 pub(crate) const CONTEXT: usize = 32;

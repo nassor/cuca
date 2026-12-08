@@ -56,7 +56,7 @@ Start from the memory you can spare. A model needs about its file size plus a K/
 
 ## The presets
 
-`ModelSource::PRESETS` has 31 models and 2 drafters (33 presets). Each is pinned to one repository commit and one SHA-256, so every download is the same file. A name is ASCII case-insensitive.
+`ModelSource::PRESETS` has 34 models and 2 drafters (36 presets). Each is pinned to one repository commit and one SHA-256, so every download is the same file. A name is ASCII case-insensitive.
 
 - Download is the file size in GB.
 - K/V is the cache in GB at the default settings, on the CPU and on a GPU: the default `context_length` of 8,192 positions (4,096 for OLMo 2 and OLMoE) and 4 parallel requests. The pool holds twice the context on the CPU and the context plus 4,096 positions on a GPU, so a GPU keeps fewer finished prompts cached; see [When to change kv_tokens](@/local/configuration.md#when-to-change-kv-tokens). `LocalModel::kv_cache_bytes` reports the cache of a loaded model.
@@ -85,6 +85,9 @@ Start from the memory you can spare. A model needs about its file size plus a K/
 | `qwen3-30b-a3b-iq2_xxs` | Qwen 3 30B-A3B, 2-bit | 10.36 | 3.22 / 2.42 | yes | yes |
 | `qwen3.5-0.8b-q8_0` | Qwen 3.5 0.8B | 0.83 | 0.40 / 0.30 | yes | yes |
 | `qwen3.6-35b-a3b-q4_0` | Qwen 3.6 35B-A3B | 20.84 | 0.67 / 0.50 | yes | yes |
+| `qwen4-35b-a3b-q4_k_m` | Qwen 4 35B-A3B | 35.18 | not measured | yes | yes |
+| `qwen4-35b-a3b-iq4_xs` | Qwen 4 35B-A3B | 32.04 | not measured | yes | yes |
+| `qwen4-35b-a3b-iq2_xxs` | Qwen 4 35B-A3B, 2-bit | 23.40 | not measured | yes | yes |
 | `r1-distill-qwen-1.5b-q4_0` | DeepSeek-R1 distill, Qwen 1.5B | 1.07 | 0.94 / 0.70 | always | no |
 | `r1-distill-llama-8b-q4_0` | DeepSeek-R1 distill, Llama 8B | 4.68 | 4.29 / 3.22 | always | no |
 | `smollm3-3b-q4_0` | SmolLM 3 3B | 1.81 | 2.42 / 1.81 | yes | yes |
@@ -105,6 +108,7 @@ Notes that change what you do:
 - `gemma4-26b-a4b-q4_0` runs on the CPU only. The GPU engine rejects it. Its experts can stay in RAM (resident) or be tiered.
 - `mistral-small-4-119b-q4_0` is two files, 39.92 GB and 27.79 GB. They download together and open as one model, see [Model files and downloads](@/local/model-sources.md). Resident it needs 67.7 GB of RAM plus 0.76 GB of K/V cache. Tiered experts need less.
 - `qwen3.5-0.8b-q8_0` has a draft head inside its file, so `drafter "in-trunk"` works with it. See [Speculative decoding](@/local/drafting.md).
+- The `qwen4-35b-a3b-*` presets are two files each: the model, then an 11.52 GB n-gram embedding table that every quant shares. They also have a draft head, so `drafter "in-trunk"` works with them on the CPU. On a GPU they take no `gpu_layers` split, no layer stages, no K/V transfer and no drafter.
 - `olmo2-1b-q4_0` and `olmoe-1b-7b-q4_0` were trained on 4,096 positions. They load at 4,096 by default, and a larger `context_length` fails with `context_length N exceeds the model maximum M`.
 - Reasoning models spend many tokens thinking, so give a request a generous `max_tokens`. This matters most for `r1-distill-*`, `ministral3-3b-reasoning-q4_0`, `muse-glimmer-30b-q4_0` and `smollm3-3b-q4_0`.
 - A model that always reasons can use its whole token budget thinking at temperature 0 and never write the tool call. `ministral3-3b-reasoning-q4_0` does. When you need tool calls from such a model, leave `temperature` at the model's own default instead of setting 0.
@@ -133,6 +137,7 @@ The architecture is the model's design, stored in the file as `general.architect
 | `qwen3moe` | Qwen 3 MoE (Qwen3-30B-A3B) | mixture of experts |
 | `qwen35` | Qwen 3.5 (0.8B) | has a draft head in `*-MTP` files |
 | `qwen35moe` | Qwen 3.6 MoE (Qwen3.6-35B-A3B) | mixture of experts |
+| `qwen4exp` | Qwen 4 MoE (Qwen4-35B-A3B) | mixture of experts with gated residual streams, sparse attention and an n-gram embedding; has a draft head; on a GPU: no `gpu_layers` split, no stages, no K/V transfer |
 | `phi3` | Phi 4 mini | |
 | `smollm3` | SmolLM 3 | |
 | `granite` | Granite 3.3 (dense) | |
@@ -149,7 +154,7 @@ The architecture is the model's design, stored in the file as `general.architect
 A file with another architecture fails the load with an error that names it and lists the supported ones:
 
 ```text,name=Error for an unknown architecture
-unsupported GGUF architecture `NAME`; supported: gemma4, gemma3, llama, qwen2, qwen3, phi3, smollm3, granite, qwen3moe, olmoe, qwen35, qwen35moe, olmo2, ernie4_5, muse-glimmer, mistral3, mistral4, gemma4-assistant, mistral4-eagle, deepseek41
+unsupported GGUF architecture `NAME`; supported: gemma4, gemma3, llama, qwen2, qwen3, phi3, smollm3, granite, qwen3moe, olmoe, qwen35, qwen35moe, qwen4exp, olmo2, ernie4_5, muse-glimmer, mistral3, mistral4, gemma4-assistant, mistral4-eagle, deepseek41
 ```
 
 The `dflash` architecture is a drafter only: it loads through `drafter` as the Muse Glimmer drafter or as the DeepSeek-V4.1 drafter. As a main model it fails with an error that says so.

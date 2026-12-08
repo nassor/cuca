@@ -1070,6 +1070,17 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_takes_a_whole_word_token_before_merging() {
+        // `Ġhi` is a token no merge builds: qwen35 splits the word, qwen4 (the
+        // same word rule with ignore_merges) finds the whole-word token.
+        let qwen35 = byte_level(Some("qwen35"), BYTE_EXTRA, BYTE_MERGES);
+        assert_eq!(qwen35.encode(" hi"), [32, 104, 105]);
+        let qwen4 = byte_level(Some("qwen4"), BYTE_EXTRA, BYTE_MERGES);
+        assert_eq!(qwen4.encode(" hi"), [266]);
+        assert!(!qwen4.add_bos());
+    }
+
+    #[test]
     fn byte_level_decodes_the_alphabet_back_to_bytes() {
         let t = byte_level(Some("qwen2"), BYTE_EXTRA, BYTE_MERGES);
         // The 256 base tokens decode to every byte value, in order.

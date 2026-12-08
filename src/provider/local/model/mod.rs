@@ -177,8 +177,13 @@ pub(crate) mod csa;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod csa_kernel;
 pub(crate) mod delta;
+#[cfg(feature = "provider-local-gpu")]
+pub(crate) mod delta_kernel;
 pub(crate) mod engram;
 pub(crate) mod engram_io;
+pub(crate) mod gated;
+#[cfg(feature = "provider-local-gpu")]
+pub(crate) mod gated_kernel;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod gpu;
 pub(crate) mod hc;
@@ -190,6 +195,7 @@ pub(crate) mod moe;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod moe_kernel;
 pub(crate) mod mtp;
+pub(crate) mod ngram;
 pub(crate) mod paged;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod paged_kernel;
@@ -198,6 +204,7 @@ mod pool;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod qdq_kernel;
 pub(crate) mod qmm;
+pub(crate) mod qsa;
 pub(crate) mod quant;
 pub(crate) mod rope;
 pub(crate) mod split;
@@ -516,11 +523,13 @@ fn cpu_experts(experts: &ExpertPlacement) -> ExpertPlacement {
     }
 }
 
-/// Whether an Engram layer of `hp` is in `range`.
+/// Whether an Engram layer or the n-gram layer of `hp` is in `range`: the
+/// stage that holds one opens the table.
 fn holds_engram(hp: &Hparams, range: split::LayerRange) -> bool {
     hp.engram
         .as_ref()
         .is_some_and(|es| es.layers.iter().any(|&il| range.contains(il)))
+        || hp.ngram.as_ref().is_some_and(|ng| range.contains(ng.layer))
 }
 
 /// What a GPU backend reports of the adapter behind a device (see

@@ -215,6 +215,7 @@ fn hidden_byte(hidden: Hidden) -> Result<u8, CucaError> {
         Hidden::None => Ok(0),
         Hidden::PostNorm => Ok(1),
         Hidden::PostNormAll => Ok(2),
+        Hidden::Residual => Ok(3),
         Hidden::Layers(_) => Err(CucaError::Config(
             "a layer stage cannot return per-layer hidden rows (Hidden::Layers)".to_owned(),
         )),
@@ -226,6 +227,7 @@ fn hidden_from(byte: u8) -> Result<Hidden, CucaError> {
         0 => Ok(Hidden::None),
         1 => Ok(Hidden::PostNorm),
         2 => Ok(Hidden::PostNormAll),
+        3 => Ok(Hidden::Residual),
         other => Err(local_err(format!(
             "unknown hidden byte {other} in stage frame"
         ))),
@@ -992,7 +994,7 @@ mod tests {
         bad[want_at] = 3;
         assert!(decode(&bad).is_err());
         let mut bad = frame.clone();
-        bad[want_at + 1] = 3;
+        bad[want_at + 1] = 4;
         assert!(decode(&bad).is_err());
         let mut bad = frame.clone();
         bad[1 + 8 + 8 + (4 + 16)] = 2;

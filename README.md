@@ -32,7 +32,7 @@ You build a `UnifiedRequest`, and `CucaClient::generate_stream` returns a stream
 
 ## Local engine
 
-`provider-local` runs a GGUF model in Rust, with no llama.cpp and no FFI written by cuca: candle on the CPU, burn and CubeCL on a GPU through the `provider-local-vulkan`, `-metal`, `-cuda` or `-rocm` feature. It reads the architecture from the file and supports 20, among them Gemma 4, Qwen 3.5, Mistral Small 4 and DeepSeek-V4.1. A preset name downloads a pinned file, and a Hugging Face safetensors checkpoint is converted once to a cached GGUF. See [Choose a model](https://nassor.github.io/cuca/local/models/) and [Model files and downloads](https://nassor.github.io/cuca/local/model-sources/).
+`provider-local` runs a GGUF model in Rust, with no llama.cpp and no FFI written by cuca: candle on the CPU, burn and CubeCL on a GPU through the `provider-local-vulkan`, `-metal`, `-cuda` or `-rocm` feature. It reads the architecture from the file and supports 21, among them Gemma 4, Qwen 3.5, Qwen 4, Mistral Small 4 and DeepSeek-V4.1. A preset name downloads a pinned file, and a Hugging Face safetensors checkpoint is converted once to a cached GGUF. See [Choose a model](https://nassor.github.io/cuca/local/models/) and [Model files and downloads](https://nassor.github.io/cuca/local/model-sources/).
 
 ### VRAM, RAM and SSD
 

@@ -23,6 +23,7 @@ use super::arch::ConvArch;
 use super::cfg_err;
 use super::config::{ExtraTensor, Hp};
 use super::gguf_writer::{Dtype, TensorSpec};
+use super::qwen4;
 use super::refquant::{Kind as RefKind, quantize_row};
 use super::safetensors::{Shards, StDtype, TensorMeta};
 use crate::error::CucaError;
@@ -85,6 +86,9 @@ pub(crate) enum Body {
     Slices(Vec<Slice>),
     /// Generated values (rope factors).
     Generated(Vec<f32>),
+    /// These whole tensors side by side: row `r` is row `r` of each, in list
+    /// order (Qwen4's MTP `eh_proj` from `fc_embedding` and `fc_hidden`).
+    Columns(Vec<String>),
 }
 
 /// One GGUF tensor to write.
@@ -107,6 +111,7 @@ pub(super) fn is_matmul(name: &str, n_dims: usize) -> bool {
         && !name.ends_with(".ffn_gate_inp.weight")
         && !name.ends_with(".ffn_gate_inp_shexp.weight")
         && !name.ends_with(".ssm_conv1d.weight")
+        && !name.ends_with(".ple_conv1d.weight")
 }
 
 impl Plan {
@@ -186,8 +191,57 @@ impl Plan {
                 encode(dtype, &buf, &mut bytes)?;
                 sink(&bytes)
             }
+            Body::Columns(sources) => {
+                let rows = columns(shards, sources, &mut buf, &mut tmp)?;
+                let row_len = buf.len().checked_div(rows).unwrap_or(0);
+                for op in &self.ops {
+                    apply(op, &mut buf, &mut tmp, rows, row_len)?;
+                }
+                encode(dtype, &buf, &mut bytes)?;
+                sink(&bytes)
+            }
         }
     }
+}
+
+/// Read the whole tensors `sources` into `out` side by side (row `r` of the
+/// result is row `r` of each source in turn), using `scratch` for one source;
+/// returns the row count, which every source must share.
+fn columns(
+    shards: &Shards,
+    sources: &[String],
+    out: &mut Vec<f32>,
+    scratch: &mut Vec<f32>,
+) -> Result<usize, CucaError> {
+    let metas = sources
+        .iter()
+        .map(|s| {
+            shards
+                .tensor(s)
+                .ok_or_else(|| cfg_err(format!("checkpoint has no tensor `{s}`")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = metas.first().map_or(0, |m| m.rows());
+    if let Some((s, m)) = sources.iter().zip(&metas).find(|(_, m)| m.rows() != rows) {
+        return Err(cfg_err(format!(
+            "`{s}` has {} rows, the tensors it is joined with have {rows}",
+            m.rows()
+        )));
+    }
+    let width: usize = metas.iter().map(|m| m.row_len()).sum();
+    out.clear();
+    out.resize(rows * width, 0.0);
+    let mut at = 0;
+    for (s, m) in sources.iter().zip(&metas) {
+        let len = m.row_len();
+        scratch.clear();
+        shards.append_rows(s, 0, rows, scratch)?;
+        for (r, src) in scratch.chunks_exact(len).enumerate() {
+            out[r * width + at..r * width + at + len].copy_from_slice(src);
+        }
+        at += len;
+    }
+    Ok(rows)
 }
 
 /// A block of whole rows read from the checkpoint.
@@ -484,7 +538,7 @@ fn encode_piece(dtype: Dtype, src: &[f32], dst: &mut [u8]) {
 
 /// Whether the engine knows a GGUF tensor name (`layout::name`).
 fn is_known(name: &str) -> bool {
-    const GLOBAL: [&str; 12] = [
+    const GLOBAL: [&str; 15] = [
         gguf::TOKEN_EMBD,
         gguf::OUTPUT,
         gguf::OUTPUT_NORM,
@@ -497,6 +551,9 @@ fn is_known(name: &str) -> bool {
         "nextn.pre_projection.weight",
         "nextn.post_projection.weight",
         gguf::EAGLE_EH_PROJ,
+        qwen4::name::OUTPUT_HC_NORM,
+        qwen4::name::OUTPUT_HC_DOWN,
+        qwen4::name::OUTPUT_HC_UP,
     ];
     if GLOBAL.contains(&name) {
         return true;
@@ -557,7 +614,7 @@ fn is_known(name: &str) -> bool {
         gguf::NEXTN_SHARED_HEAD_NORM,
     ];
     if let Some(p) = part.strip_suffix(".weight") {
-        return WEIGHTS.contains(&p);
+        return WEIGHTS.contains(&p) || qwen4::name::WEIGHTS.contains(&p);
     }
     if let Some(p) = part.strip_suffix(".bias") {
         return [
@@ -653,15 +710,17 @@ fn canonical(name: &str) -> String {
     name.to_string()
 }
 
-struct Planner<'a> {
-    arch: ConvArch,
-    hp: &'a Hp,
-    shards: &'a Shards,
-    plans: Vec<Plan>,
+/// Planning state: the checkpoint, the plans made so far and what the rules
+/// need to know about the model.
+pub(super) struct Planner<'a> {
+    pub(super) arch: ConvArch,
+    pub(super) hp: &'a Hp,
+    pub(super) shards: &'a Shards,
+    pub(super) plans: Vec<Plan>,
     /// Layers whose experts are already stacked.
     stacked: HashSet<usize>,
     n_vocab: Option<usize>,
-    n_layer: usize,
+    pub(super) n_layer: usize,
     tied: bool,
 }
 
@@ -673,7 +732,7 @@ fn layer_of(name: &str) -> Option<(usize, &str)> {
 }
 
 impl Planner<'_> {
-    fn meta(&self, hf: &str) -> Result<&TensorMeta, CucaError> {
+    pub(super) fn meta(&self, hf: &str) -> Result<&TensorMeta, CucaError> {
         self.shards
             .tensor(hf)
             .ok_or_else(|| cfg_err(format!("checkpoint has no tensor `{hf}`")))
@@ -683,12 +742,12 @@ impl Planner<'_> {
         Ok(self.meta(hf)?.shape.clone())
     }
 
-    fn rows_of(&self, hf: &str) -> Result<usize, CucaError> {
+    pub(super) fn rows_of(&self, hf: &str) -> Result<usize, CucaError> {
         Ok(self.meta(hf)?.rows())
     }
 
     /// Add a plan, which must carry a name the engine reads.
-    fn push(
+    pub(super) fn push(
         &mut self,
         name: String,
         dims: Vec<usize>,
@@ -710,12 +769,12 @@ impl Planner<'_> {
     }
 
     /// The whole tensor `hf` as GGUF tensor `name`.
-    fn direct(&mut self, hf: &str, name: String, ops: Vec<Op>) -> Result<(), CucaError> {
+    pub(super) fn direct(&mut self, hf: &str, name: String, ops: Vec<Op>) -> Result<(), CucaError> {
         let dims = self.shape(hf)?;
         self.direct_dims(hf, name, dims, ops)
     }
 
-    fn direct_dims(
+    pub(super) fn direct_dims(
         &mut self,
         hf: &str,
         name: String,
@@ -732,7 +791,7 @@ impl Planner<'_> {
     }
 
     /// Rows `start..start + len` of `hf` as GGUF tensor `name`.
-    fn rows(
+    pub(super) fn rows(
         &mut self,
         hf: &str,
         start: usize,
@@ -778,7 +837,7 @@ impl Planner<'_> {
     /// The norm shift of a tensor: `norm_shift` of Gemma 3, and
     /// Qwen 3.5's `+1` on every norm but the delta-net's own.
     fn norm_ops(&self, hf: &str) -> Vec<Op> {
-        let shift = if self.arch.is_qwen35() {
+        let shift = if self.arch.is_qwen_hybrid() {
             if hf.ends_with("norm.weight") && !hf.ends_with("linear_attn.norm.weight") {
                 1.0
             } else {
@@ -810,11 +869,14 @@ impl Planner<'_> {
         let arch = self.arch;
         // Multi-token-prediction head tensors of Qwen 3.5 (`mtp.*`) take the
         // names of blocks after the trunk.
-        let canon = if arch.is_qwen35() {
+        let canon = if arch.is_qwen_hybrid() {
             mtp_name(&canon, self.n_layer).unwrap_or(canon)
         } else {
             canon
         };
+        if arch == ConvArch::Qwen4Exp && self.plan_qwen4_global(hf, &canon)? {
+            return Ok(());
+        }
         match canon.as_str() {
             "model.embed_tokens.weight" => {
                 let have = self.rows_of(hf)?;
@@ -896,7 +958,7 @@ impl Planner<'_> {
         self.direct(hf, gguf::blk(il, part), Vec::new())
     }
 
-    fn unmapped(&self, hf: &str) -> CucaError {
+    pub(super) fn unmapped(&self, hf: &str) -> CucaError {
         cfg_err(format!(
             "tensor `{hf}` of `{}` has no GGUF name",
             self.arch.gguf_name()
@@ -913,6 +975,9 @@ impl Planner<'_> {
         // carries constant weights that fold in `qk_scale_factor` (Q) and 1 (K).
         if arch == ConvArch::MuseGlimmer && rest == "self_attn.q_proj.weight" {
             self.plan_muse_qk_norms(il)?;
+        }
+        if arch == ConvArch::Qwen4Exp && self.plan_qwen4_layer(hf, il, rest)? {
+            return Ok(());
         }
         if arch == ConvArch::Mistral4 {
             return self.plan_mla(hf, il, rest);
@@ -942,12 +1007,12 @@ impl Planner<'_> {
             }
         }
 
-        if arch.is_qwen35()
+        if arch.is_qwen_hybrid()
             && let Some(sub) = rest.strip_prefix("linear_attn.")
         {
             return self.plan_delta(hf, il, sub);
         }
-        if arch.is_qwen35() {
+        if arch.is_qwen_hybrid() {
             // MTP head tensors renamed by `mtp_name`.
             let nextn = match rest {
                 "eh_proj.weight" => Some(gguf::NEXTN_EH_PROJ),
@@ -1194,7 +1259,7 @@ impl Planner<'_> {
             self.direct(hf, gguf::blk(il, gguf::FFN_GATE_INP), Vec::new())?;
             return Ok(true);
         }
-        if arch == ConvArch::Qwen35Moe {
+        if matches!(arch, ConvArch::Qwen35Moe | ConvArch::Qwen4Exp) {
             let shared = match rest {
                 "mlp.shared_expert.gate_proj.weight" => Some(gguf::FFN_GATE_SHEXP),
                 "mlp.shared_expert.up_proj.weight" => Some(gguf::FFN_UP_SHEXP),
@@ -1203,7 +1268,14 @@ impl Planner<'_> {
                 _ => None,
             };
             if let Some(part) = shared {
-                self.direct(hf, gguf::blk(il, part), Vec::new())?;
+                if part == gguf::FFN_GATE_INP_SHEXP {
+                    // `[1, D]` in the checkpoint; the engine (and llama.cpp)
+                    // reads a vector.
+                    let elems = self.shape(hf)?.iter().product();
+                    self.direct_dims(hf, gguf::blk(il, part), vec![elems], Vec::new())?;
+                } else {
+                    self.direct(hf, gguf::blk(il, part), Vec::new())?;
+                }
                 return Ok(true);
             }
         }

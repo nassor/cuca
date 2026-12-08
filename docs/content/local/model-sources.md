@@ -95,7 +95,7 @@ The message lists every preset name where this page shows `...`.
 
 ## Presets
 
-`ModelSource::PRESETS` has 33 entries: 31 models and 2 drafters. Each is pinned to one Hugging Face commit and one SHA-256. The names, sizes and memory need are on [Choose a model](@/local/models.md).
+`ModelSource::PRESETS` has 36 entries: 34 models and 2 drafters. Each is pinned to one Hugging Face commit and one SHA-256. The names, sizes and memory need are on [Choose a model](@/local/models.md).
 
 A `ModelPreset` has these fields:
 
@@ -191,7 +191,7 @@ A checkpoint conversion reports through the same callback: the tensors converted
 
 - A `file=` source naming any part opens the set. The other parts are looked for next to that file, then in each directory of `shard_dirs`. The parts of one model may sit on different volumes.
 - A Hugging Face source whose file is a split name downloads every part into `<cache>/huggingface/<repo>/<revision>/<dir>/` and opens the set from the first part. The set needs its own size on disk.
-- A preset pins every part's SHA-256 and size, and each part is verified as it downloads. A verified part is not downloaded again. `mistral-small-4-119b-q4_0` is the one split preset.
+- A preset pins every part's SHA-256 and size, and each part is verified as it downloads. A verified part is not downloaded again. `mistral-small-4-119b-q4_0` and the three `qwen4-35b-a3b-*` presets are the four split presets.
 - A source with no `parts` verifies only the first part, and only when `sha256` is set. A source parsed from a string verifies none.
 - `on_download_progress` reports the parts one after another.
 - A missing part, a part whose `split.count` or `split.no` disagrees with its name, a set with the wrong tensor count and a tensor that appears in two parts all fail the load. The message names the file.
@@ -240,6 +240,7 @@ The first load downloads the shards and converts them. Later loads open the cach
 | `Qwen2ForCausalLM`, `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM` | `qwen2`, `qwen3`, `qwen3moe` |
 | `Qwen3_5ForCausalLM`, `Qwen3_5ForConditionalGeneration` | `qwen35` |
 | `Qwen3_5MoeForCausalLM`, `Qwen3_5MoeForConditionalGeneration` | `qwen35moe` |
+| `Qwen4MoeForCausalLM`, `Qwen4MoeForConditionalGeneration` (text part only) | `qwen4exp` |
 | `Phi3ForCausalLM` | `phi3` |
 | `Gemma3ForCausalLM`, `Gemma3ForConditionalGeneration` | `gemma3` |
 | `Gemma4ForCausalLM`, `Gemma4ForConditionalGeneration` | `gemma4` (dense models) |

@@ -115,6 +115,39 @@ pub(crate) mod name {
     pub(crate) const SSM_NORM: &str = "ssm_norm";
     pub(crate) const SSM_OUT: &str = "ssm_out";
 
+    // Qwen4 (`qwen4exp`): merged projection pairs, the gated residual sites,
+    // the sparse-attention indexer and the n-gram layer. A merged pair is
+    // `[a | b]` along the output rows; a file may hold the two halves under
+    // their own names instead (`attn_qkv` + `attn_gate`, `ssm_beta` +
+    // `ssm_alpha`, `hc_*_down` + `hc_*_inject`).
+    pub(crate) const ATTN_QKV_GATE: &str = "attn_qkv_gate";
+    pub(crate) const SSM_BETA_ALPHA: &str = "ssm_beta_alpha";
+    pub(crate) const OUTPUT_HC_NORM: &str = "output_hc_norm.weight";
+    pub(crate) const OUTPUT_HC_DOWN: &str = "output_hc_down.weight";
+    pub(crate) const OUTPUT_HC_UP: &str = "output_hc_up.weight";
+    pub(crate) const HC_ATTN_NORM: &str = "hc_attn_norm";
+    pub(crate) const HC_ATTN_DOWN: &str = "hc_attn_down";
+    pub(crate) const HC_ATTN_UP: &str = "hc_attn_up";
+    pub(crate) const HC_ATTN_INJECT: &str = "hc_attn_inject";
+    pub(crate) const HC_ATTN_DOWN_INJECT: &str = "hc_attn_down_inject";
+    pub(crate) const HC_FFN_NORM: &str = "hc_ffn_norm";
+    pub(crate) const HC_FFN_DOWN: &str = "hc_ffn_down";
+    pub(crate) const HC_FFN_UP: &str = "hc_ffn_up";
+    pub(crate) const HC_FFN_INJECT: &str = "hc_ffn_inject";
+    pub(crate) const HC_FFN_DOWN_INJECT: &str = "hc_ffn_down_inject";
+    pub(crate) const INDEXER_Q_PROJ: &str = "indexer.q_proj";
+    pub(crate) const INDEXER_K_PROJ: &str = "indexer.k_proj";
+    pub(crate) const INDEXER_Q_NORM: &str = "indexer.q_norm";
+    pub(crate) const PLE_KEY: &str = "ple_key";
+    pub(crate) const PLE_VALUE: &str = "ple_value";
+    pub(crate) const PLE_NORM_KEY: &str = "ple_norm_key";
+    pub(crate) const PLE_NORM_QUERY: &str = "ple_norm_query";
+    pub(crate) const PLE_NORM_CONV: &str = "ple_norm_conv";
+    pub(crate) const PLE_CONV1D: &str = "ple_conv1d";
+    pub(crate) const NEXTN_HC_HEAD_NORM: &str = "nextn.hc_head_norm";
+    pub(crate) const NEXTN_HC_HEAD_DOWN: &str = "nextn.hc_head_down";
+    pub(crate) const NEXTN_HC_HEAD_UP: &str = "nextn.hc_head_up";
+
     // The multi-token-prediction block that trails the trunk
     // (`blk.{n_layer}.nextn.*`, next to that block's own attention and FFN
     // tensors). The trunk loaders never read them; the in-trunk head does.
@@ -231,6 +264,15 @@ pub(crate) struct LayerLayout {
     /// projection's output (the full-attention layers of the Gemma 4
     /// mixture-of-experts models, `attention_k_eq_v` in the checkpoint).
     pub(crate) v_from_k: bool,
+    /// `attn_qkv_gate` holds a delta-net layer's `attn_qkv` and `attn_gate`
+    /// rows (Qwen4 files), instead of the two tensors.
+    pub(crate) qkv_gate_merged: bool,
+    /// `ssm_beta_alpha` holds the beta and alpha rows.
+    pub(crate) beta_alpha_merged: bool,
+    /// `hc_attn_down_inject` holds the attention site's down and inject rows.
+    pub(crate) hc_attn_merged: bool,
+    /// `hc_ffn_down_inject` holds the FFN site's down and inject rows.
+    pub(crate) hc_ffn_merged: bool,
     pub(crate) ffn: Ffn,
 }
 
@@ -372,6 +414,10 @@ impl LayerLayout {
             attn_gate,
             mla,
             v_from_k,
+            qkv_gate_merged: has_part(name::ATTN_QKV_GATE),
+            beta_alpha_merged: has_part(name::SSM_BETA_ALPHA),
+            hc_attn_merged: has_part(name::HC_ATTN_DOWN_INJECT),
+            hc_ffn_merged: has_part(name::HC_FFN_DOWN_INJECT),
             ffn,
         })
     }

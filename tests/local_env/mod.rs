@@ -94,6 +94,11 @@ pub const CHECKPOINT_PRESETS: &[(&str, &str, &str)] = &[
         "1bae0e1088993b9b82de08f59de5be5a34e42170",
         "deepseek-v41-flash-1017",
     ),
+    (
+        "Qwen/Qwen4-35B-A3B",
+        "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+        "qwen4-35b-a3b-q4_k_m",
+    ),
 ];
 
 /// The model to load: the written `source`, else (when `download_default`)

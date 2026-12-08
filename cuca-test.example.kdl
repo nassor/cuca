@@ -85,4 +85,9 @@ oracle {
         // trunc "/models/gemma-4-26B-A4B-trunc.gguf"
         // trunc_ref ".omp/local-models/ref/g4moe/trunc.json"
     }
+    qwen4 {
+        // oracle_dir ".omp/local-models/ref/qwen4"
+        // real "/models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+        // real_ref ".omp/local-models/ref/qwen4/real.json"
+    }
 }

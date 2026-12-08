@@ -132,7 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Each drafter works with one family of target. Use the pair in the same bullet.
 
 - Gemma 4 assistant: set `drafter` to `gemma4-e2b-mtp-f16` (for Gemma 4 E2B) or `ggml-org/gemma-4-12B-it-GGUF:501d13dba70e3c02b1b12c78fd9e6b08ad413960:mtp-gemma-4-12B-it-Q4_0.gguf` (for Gemma 4 12B). Runs on the CPU or a GPU.
-- Qwen 3.5 head: set `drafter` to `"in-trunk"`. Target: a dense Qwen 3.5 `*-MTP` file, such as the preset `qwen3.5-0.8b-q8_0`. CPU only.
+- Qwen 3.5 head: set `drafter` to `"in-trunk"`. Target: a dense Qwen 3.5 `*-MTP` file, such as the preset `qwen3.5-0.8b-q8_0`, or a Qwen 4 file (`qwen4exp`, such as `qwen4-35b-a3b-q4_k_m`), whose head has a mixture-of-experts FFN. CPU only.
 - EAGLE: set `drafter` to the checkpoint `mistralai/Mistral-Small-4-119B-2603-eagle:9a8ea22dca0161ff7af7879f4a0000f65314797d`. Target: Mistral Small 4. CPU only.
 - DFlash: set `drafter` to the preset `muse-glimmer-30b-dflash-q4_0`, or a `DFlashDraftModel` checkpoint such as `meta-models/Muse-Glimmer-30B-assistant:c676cce91658f9568aaf264a416211e2782735b7` (Muse Glimmer 30B), `z-lab/gemma4-12B-it-DFlash:541d351de6dc9cd698fc348612bd5cdf03c636d0` (Gemma 4 12B) or `z-lab/gemma-4-26B-A4B-it-DFlash:77d4202772dfe50b2396ec7bac9cfffc7b9e7057` (Gemma 4 26B-A4B). CPU only.
 - DSpine: set `drafter` to a `DSpineDraftModel` checkpoint such as `tencent/Qwen3-8B-DSpine-b16:3b1e69d0354f9281fd6d9e3ca0cbf39c8185db63` (paired with `qwen3-8b-q4_k_m`) or `tencent/Qwen3.8-27B-DSpine-b16:260a6c23070ca873ff1a5f33b7119ac3f6a245ee` (paired with a Qwen 3.8 27B checkpoint). CPU only.
@@ -189,7 +189,7 @@ A drafter is built for one target. A wrong pair fails the load. The messages and
 - ``<drafter> cannot be combined with `remote_stage` here: a stage of this chain holds recurrent or compressor state and keeps no verification record, so a rejected draft cannot be rolled back on it``: a worker (or the coordinator's own layers) holds delta-net layers on a GPU, which keep no verification record. Run the stage on the CPU, run without a drafter, or run on one machine.
 - ``<drafter> starts from a token's embedding, which the last stage of this chain does not hold``: the coordinator could not load the token embedding table for the drafter.
 - `... runs on the CPU only ...` for the in-trunk head, EAGLE, DFlash or DSpark, and `DrafterSource::InTrunk runs on the CPU only, not on <device>`: these drafters cannot run on a GPU. Set `device "cpu"`, and drop `gpu_layers` and `shards`.
-- ``this `<arch>` file has no in-trunk multi-token-prediction head (...); use a separate drafter file instead``: the model file has no built-in head. Use a Qwen 3.5 `*-MTP` file, or a separate drafter.
+- ``this `<arch>` file has no in-trunk multi-token-prediction head (...); use a separate drafter file instead``: the model file has no built-in head. Use a Qwen 3.5 `*-MTP` file, a Qwen 4 file, or a separate drafter.
 - ``the in-trunk multi-token-prediction head of `qwen35moe` has a mixture-of-experts FFN, which the head does not support; run without a drafter``: Qwen3.6-35B-A3B has a head that is not supported. Run without a drafter.
 - `draft_tokens must be in 1..=16, got N`: `draft_tokens` is out of range. Set it from 1 to 16.
 

@@ -151,12 +151,13 @@ Some models write their reasoning before the answer. It arrives as `Thinking` bl
 | Gemma 4, Qwen 3, Qwen 3.5 and 3.6, SmolLM 3 | switchable, off unless the request enables it | `enable_thinking` |
 | Granite 3.3 | switchable, off unless the request enables it | `thinking` |
 | Mistral Small 4 | switchable | `reasoning_effort`: `high` when enabled, `none` otherwise |
+| Qwen 4 | switchable, off unless the request enables it | `reasoning_effort`: `off` when disabled; `low` for minimal or low, `xhigh` for xhigh, `high` otherwise |
 | DeepSeek-V4.1 | on unless the request disables it | `reasoning_budget`: `low` or `high` |
 | Muse Glimmer | always, cannot be switched off | `reasoning_strength`: `low`, `medium`, `high` or `xhigh` |
 | Ministral 3 Reasoning, the DeepSeek-R1 distills | always | none |
 | Gemma 3, Phi 4 mini, OLMo 2, OLMoE, Ministral 3 Instruct | never | none |
 
-- The effort level (`minimal`, `low`, `medium`, `high`, `xhigh`) matters only for `reasoning_strength` and `reasoning_budget`.
+- The effort level (`minimal`, `low`, `medium`, `high`, `xhigh`) matters only for `reasoning_strength`, `reasoning_budget` and the Qwen 4 `reasoning_effort`.
 - `reasoning_strength` gets `low` for minimal, low or a disabled request, and `medium`, `high` or `xhigh` for the same-named level. With no effort named, the variable stays undefined and the template's own default applies (`high` for Muse Glimmer).
 - `reasoning_budget` gets `low` for minimal or low, and `high` for medium, high or xhigh. With no effort named, the template's default `high` applies. The template's `max` level cannot be requested.
 - `enable_thinking` and `thinking` are both true when thinking is enabled and both false when it is disabled or missing. For a DeepSeek-V4.1 template they are true unless the request disables thinking.

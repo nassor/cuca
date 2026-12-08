@@ -72,6 +72,9 @@ pub(crate) struct ChatTemplate {
     /// Whether the template reads `reasoning_effort` (Mistral Small 4: none
     /// or high).
     reads_effort: bool,
+    /// Whether that `reasoning_effort` takes levels (Qwen4: `off`, `low`,
+    /// `high`, `xhigh`) rather than the two modes `none` and `high`.
+    effort_levels: bool,
     /// Whether the template reads `reasoning_budget` (DeepSeek V4.1: `low`,
     /// `high` or `max`, or 1 to 100). Such a template thinks by default, as
     /// DeepSeek's reference stack does: a request without a thinking
@@ -105,6 +108,9 @@ impl ChatTemplate {
         env.add_filter("string", py_string);
         let reads_budget = reads_variable(&source, "reasoning_budget");
         let reads_effort = reads_variable(&source, "reasoning_effort");
+        let quoted =
+            |w: &str| source.contains(&format!("'{w}'")) || source.contains(&format!("\"{w}\""));
+        let effort_levels = reads_effort && quoted("xhigh") && quoted("off");
         // A two-mode `reasoning_effort` switches reasoning on and off like
         // `enable_thinking`.
         let reads_enable_thinking = source.contains("enable_thinking")
@@ -121,6 +127,7 @@ impl ChatTemplate {
             reads_enable_thinking,
             reads_strength,
             reads_effort,
+            effort_levels,
             reads_budget,
         })
     }
@@ -229,10 +236,12 @@ impl ChatTemplate {
             vars.insert("reasoning_strength", Value::from(strength));
         }
         if self.reads_effort {
-            vars.insert(
-                "reasoning_effort",
-                Value::from(prompt.thinking.two_mode_effort()),
-            );
+            let effort = if self.effort_levels {
+                prompt.thinking.level_effort(thinking)
+            } else {
+                prompt.thinking.two_mode_effort()
+            };
+            vars.insert("reasoning_effort", Value::from(effort));
         }
         if self.reads_budget
             && let Some(budget) = budget.or_else(|| prompt.thinking.budget().map(Value::from))
@@ -1024,6 +1033,137 @@ mod tests {
         p.thinking = ThinkingRequest::Unset;
         p.enable_thinking = false;
         assert_eq!(render(other, &p).expect("renders"), "False");
+    }
+
+    /// A Qwen4 prompt rendered with its own template and `<|im_end|>` as the
+    /// EOS text.
+    fn render_qwen4(prompt: &ChatPrompt) -> String {
+        ChatTemplate::new(
+            include_str!("../testdata/templates/qwen4.jinja").into(),
+            String::new(),
+            "<|im_end|>".into(),
+        )
+        .expect("compiles")
+        .render_at(prompt, 1_792_281_600)
+        .expect("renders")
+    }
+
+    /// The Qwen4 template takes `reasoning_effort` levels (`off`, `low`,
+    /// `high`, `xhigh`) and raises on `none`: the renders equal jinja2's.
+    #[test]
+    fn qwen4_template_takes_effort_levels() {
+        use crate::provider::local::chat::ThinkingRequest;
+        use crate::request::ThinkingEffort;
+        let mut p = prompt(json!([{ "role": "user", "content": "Hi" }]));
+        p.thinking = ThinkingRequest::Unset;
+        assert_eq!(
+            render_qwen4(&p),
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+             <|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+        p.thinking = ThinkingRequest::On(None);
+        p.enable_thinking = true;
+        assert_eq!(
+            render_qwen4(&p),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+             <|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        let mut p = prompt(json!([
+            { "role": "system", "content": "Be brief." },
+            { "role": "user", "content": "Hi" },
+        ]));
+        p.thinking = ThinkingRequest::On(Some(ThinkingEffort::Low));
+        p.enable_thinking = true;
+        assert_eq!(
+            render_qwen4(&p),
+            "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n\
+             <|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
+    }
+
+    /// A Qwen4 tool round trip renders as jinja2 does, and the format the
+    /// template implies is tagged XML calls inside `<think>` reasoning.
+    #[test]
+    fn qwen4_template_renders_a_tool_round_trip() {
+        use std::collections::HashMap;
+
+        use super::super::format::tests::tokenizer;
+        use super::super::format::{ChatFormat, Reasoning, ToolSyntax};
+        use crate::provider::local::chat::ThinkingRequest;
+        use crate::provider::local::gguf;
+
+        let source = include_str!("../testdata/templates/qwen4.jinja");
+        let p = ChatPrompt {
+            messages: json!([
+                { "role": "user", "content": "Weather in Paris?" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "I should call the tool.",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "get_weather", "arguments": { "city": "Paris" } },
+                    }],
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "18C" },
+            ]),
+            tools: json!([{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "city": { "type": "string" } },
+                    },
+                },
+            }]),
+            enable_thinking: false,
+            thinking: ThinkingRequest::Unset,
+        };
+        let rendered = render_qwen4(&p);
+        assert!(
+            rendered
+                .starts_with("<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.ends_with(
+                "<|im_start|>assistant\n<think>I should call the tool.</think><tool_call>\n\
+                 <function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n\
+                 </tool_call><|im_end|>\n<|im_start|>tool\n18C\n<|im_end|>\n\
+                 <|im_start|>assistant\n<think></think>"
+            ),
+            "{rendered}"
+        );
+
+        let t = tokenizer(&["<|im_end|>", "<think>", "</think>", "<tool_call>", "x"]);
+        let md = HashMap::from([(
+            "tokenizer.ggml.eos_token_id".to_string(),
+            gguf::Value::U32(0),
+        )]);
+        let f = ChatFormat::detect(&md, &t, source).expect("detects");
+        assert_eq!(
+            f.tool_syntax(),
+            &ToolSyntax::TaggedXml {
+                open: "<tool_call>".into(),
+                close: "</tool_call>".into(),
+            }
+        );
+        assert_eq!(
+            f.reasoning(),
+            Some(&Reasoning {
+                open: "<think>".into(),
+                close: "</think>".into(),
+                header: None,
+            })
+        );
+        let mut on = prompt(json!([{ "role": "user", "content": "Hi" }]));
+        assert!(!f.starts_in_thinking(&render_qwen4(&on)));
+        on.thinking = ThinkingRequest::On(None);
+        on.enable_thinking = true;
+        assert!(f.starts_in_thinking(&render_qwen4(&on)));
     }
 
     #[test]

@@ -47,7 +47,7 @@ expert tiers: ExpertTierStats { lookups: <n>, device_hits: 0, ram_hits: <n>, dis
 
 `disk_reads` is above 0 once the first token has been routed. Each field is explained in [Counters](#counters).
 
-Supported models are the mixture-of-experts architectures `qwen3moe`, `olmoe`, `qwen35moe`, `mistral4`, `deepseek41`, and `gemma4` with experts (the Gemma 4 26B-A4B, CPU only).
+Supported models are the mixture-of-experts architectures `qwen3moe`, `olmoe`, `qwen35moe`, `qwen4exp`, `mistral4`, `deepseek41`, and `gemma4` with experts (the Gemma 4 26B-A4B, CPU only).
 
 ## How it works
 

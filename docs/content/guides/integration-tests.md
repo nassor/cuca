@@ -296,6 +296,8 @@ require_live #true
 oracle { ref_dir ".omp/local-models/ref" }
 ```
 
+Qwen 4 has two more checks, run as unit tests with `--lib`: `oracle { qwen4 { oracle_dir "<dir>" } }` compares a converted tiny `Qwen4MoeForCausalLM` with transformers (`oracle_qwen4`), and `oracle { qwen4 { real "<Q4_K_M part 1>"; real_ref "<llama.cpp reference>" } }` compares the real file with llama.cpp (`qwen4_real`). Without the keys they print `SKIP:`.
+
 ```bash,name=Runs the same on all three platforms
 cargo test --release --features provider-local --test provider_local_convert -- --test-threads=1 --nocapture
 ```

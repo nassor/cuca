@@ -98,6 +98,10 @@ pub(crate) fn kv_groups(hp: &Hparams) -> Vec<KvGroup> {
         if let Some(c) = spec.csa.filter(|c| c.owns_kv) {
             add(None, c.ratio, true, il);
         }
+        // A sparse-attention layer's index rows: one per position.
+        if spec.qsa.is_some() {
+            add(None, 1, true, il);
+        }
     }
     groups
 }
@@ -205,11 +209,20 @@ impl KvLayout {
             layer_group[il] = groups
                 .iter()
                 .position(|g| !g.compressed && g.layers.contains(&spec.kv_source));
-            csa_group[il] = spec.csa.and_then(|c| {
-                groups
-                    .iter()
-                    .position(|g| g.compressed && g.layers.contains(&c.kv_source))
-            });
+            csa_group[il] = spec
+                .csa
+                .and_then(|c| {
+                    groups
+                        .iter()
+                        .position(|g| g.compressed && g.layers.contains(&c.kv_source))
+                })
+                .or_else(|| {
+                    spec.qsa.and_then(|_| {
+                        groups
+                            .iter()
+                            .position(|g| g.compressed && g.layers.contains(&il))
+                    })
+                });
         }
         Self {
             groups,
@@ -240,7 +253,7 @@ impl KvLayout {
                     .map(|&il| {
                         let l = &hp.layers[il];
                         let floats = if g.compressed {
-                            l.csa.map_or(0, |c| c.row_width)
+                            l.side_width()
                         } else {
                             l.kv_floats_per_position()
                         };

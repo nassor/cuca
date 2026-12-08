@@ -42,6 +42,31 @@ pub(crate) struct ModelInfo {
     /// The file's `<arch>.block_count` (llama.cpp's `n_layer_all`), 0 when the
     /// file has none: the layers are then counted from the tensor names.
     pub(crate) n_layer: usize,
+    /// The storage type of `per_layer_token_embd.weight` when the conversion
+    /// fixes it (Qwen4's n-gram table, [`super::super::ConvertConfig::engram_quant`]);
+    /// `None` types it like any other matrix.
+    pub(crate) table: Option<Dtype>,
+}
+
+/// The types a tensor keeps whatever the mix: the n-gram table at
+/// [`ModelInfo::table`], the 2-D weights of Qwen4's gated residual sites
+/// (`hc_attn_*`, `hc_ffn_*`, `output_hc_*`, `nextn.hc_head_*`) at Q8_0 (F16 at
+/// `f16`), and its indexer and n-gram projections (`indexer.q_proj`,
+/// `indexer.k_proj`, `ple_key`, `ple_value`) at F16: the precisions of the
+/// published unsloth files. `None` for every other tensor.
+fn fixed(name: &str, quant: WeightQuant, table: Option<Dtype>) -> Option<Dtype> {
+    if name == "per_layer_token_embd.weight" {
+        return table;
+    }
+    let has = |parts: &[&str]| parts.iter().any(|p| name.contains(p));
+    if has(&["hc_attn_", "hc_ffn_", "output_hc_", "nextn.hc_head_"]) {
+        return Some(if quant == WeightQuant::F16 {
+            Dtype::F16
+        } else {
+            Dtype::Q8_0
+        });
+    }
+    has(&["indexer.q_proj", "indexer.k_proj", "ple_key", "ple_value"]).then_some(Dtype::F16)
 }
 
 /// A tensor as the type choice sees it: its name and row-major shape.
@@ -84,16 +109,19 @@ pub(crate) fn assign_shapes(
     info: &ModelInfo,
 ) -> Result<Vec<Dtype>, CucaError> {
     if !quant.is_mixed() {
-        return Ok(shapes.iter().map(|s| uniform(s, quant)).collect());
+        return Ok(shapes.iter().map(|s| uniform(s, quant, info)).collect());
     }
     Mix::new(shapes, quant, info).assign(shapes)
 }
 
 /// The storage type of a tensor at a uniform precision.
-fn uniform(shape: &Shape<'_>, quant: WeightQuant) -> Dtype {
+fn uniform(shape: &Shape<'_>, quant: WeightQuant, info: &ModelInfo) -> Dtype {
     let cols = shape.dims.last().copied().unwrap_or(1);
     if !is_matmul(shape.name, shape.dims.len()) {
         return Dtype::F32;
+    }
+    if let Some(dtype) = fixed(shape.name, quant, info.table) {
+        return fallback(dtype, cols);
     }
     // llama.cpp's Q4_0 mixes keep the embedding table and the output head
     // (the tied head too) above 4 bits: the published Gemma 4 E2B Q4_0
@@ -190,6 +218,8 @@ fn use_more_bits(i_layer: usize, n_layers: usize) -> bool {
 struct Mix {
     quant: WeightQuant,
     llama_70b: bool,
+    /// [`ModelInfo::table`].
+    table: Option<Dtype>,
     n_expert: usize,
     /// `n_layer_all`: the layers of the file, nextn blocks included.
     n_layer: usize,
@@ -212,6 +242,7 @@ impl Mix {
         Self {
             quant,
             llama_70b: info.llama_70b,
+            table: info.table,
             n_expert,
             // llama.cpp's `n_layer_all` is the file's `block_count`, the
             // multi-token-prediction blocks included.
@@ -261,12 +292,15 @@ impl Mix {
         if !is_matmul(name, shape.dims.len()) {
             return Ok(Dtype::F32);
         }
+        let cols = shape.dims.last().copied().unwrap_or(1);
+        if let Some(dtype) = fixed(name, self.quant, self.table) {
+            return Ok(fallback(dtype, cols));
+        }
         // `tensor_allows_quantization` excludes it: it keeps the source type
         // (half precision here, as the `q4_0` mix does).
         if name.contains("per_layer_model_proj") {
             return Ok(Dtype::F16);
         }
-        let cols = shape.dims.last().copied().unwrap_or(1);
         if name == "dspine.codebook.weight" {
             return Ok(fallback(Dtype::Q8_0, cols));
         }
@@ -702,5 +736,70 @@ mod tests {
             let got = assign(&plans_8, quant, &ModelInfo::default()).unwrap();
             assert_eq!(got[0], want, "small codebook for {quant:?}");
         }
+    }
+
+    /// Qwen4's site weights stay at Q8_0, its indexer and n-gram projections at
+    /// F16, and the n-gram table at the type the conversion names, under a
+    /// K-quant mix as under a uniform precision.
+    #[test]
+    fn qwen4_keeps_the_unsloth_precisions_of_its_own_tensors() {
+        let plans = vec![
+            plan("token_embd.weight", &[512, 256]),
+            plan("output.weight", &[512, 256]),
+            plan("output_hc_norm.weight", &[1024]),
+            plan("output_hc_down.weight", &[32, 1024]),
+            plan("output_hc_up.weight", &[1024, 32]),
+            plan("per_layer_token_embd.weight", &[4096, 128]),
+            plan("blk.0.hc_attn_down.weight", &[32, 1024]),
+            plan("blk.0.hc_attn_inject.weight", &[4, 1024]),
+            plan("blk.0.hc_ffn_up.weight", &[1024, 32]),
+            plan("blk.0.ple_key.weight", &[1024, 256]),
+            plan("blk.0.ple_value.weight", &[256, 256]),
+            plan("blk.0.ple_conv1d.weight", &[1024, 4]),
+            plan("blk.1.attn_q.weight", &[512, 256]),
+            plan("blk.1.indexer.q_proj.weight", &[64, 256]),
+            plan("blk.1.indexer.k_proj.weight", &[16, 256]),
+            plan("blk.1.nextn.hc_head_down.weight", &[32, 1024]),
+        ];
+        let fixed = [
+            "output_hc_down.weight",
+            "output_hc_up.weight",
+            "blk.0.hc_attn_down.weight",
+            "blk.0.hc_attn_inject.weight",
+            "blk.0.hc_ffn_up.weight",
+            "blk.1.nextn.hc_head_down.weight",
+        ];
+        let half = [
+            "blk.0.ple_key.weight",
+            "blk.0.ple_value.weight",
+            "blk.1.indexer.q_proj.weight",
+            "blk.1.indexer.k_proj.weight",
+        ];
+        let info = ModelInfo {
+            table: Some(Dtype::Bf16),
+            ..ModelInfo::default()
+        };
+        for (quant, site, attn_q) in [
+            (WeightQuant::Q4KM, Dtype::Q8_0, Dtype::Q4K),
+            (WeightQuant::Q8_0, Dtype::Q8_0, Dtype::Q8_0),
+            (WeightQuant::F16, Dtype::F16, Dtype::F16),
+        ] {
+            let got = assign(&plans, quant, &info).unwrap();
+            let t: std::collections::HashMap<&str, Dtype> =
+                plans.iter().map(|p| p.name.as_str()).zip(got).collect();
+            for name in fixed {
+                assert_eq!(t[name], site, "{name} at {quant:?}");
+            }
+            for name in half {
+                assert_eq!(t[name], Dtype::F16, "{name} at {quant:?}");
+            }
+            assert_eq!(t["per_layer_token_embd.weight"], Dtype::Bf16, "{quant:?}");
+            assert_eq!(t["blk.0.ple_conv1d.weight"], Dtype::F32, "{quant:?}");
+            assert_eq!(t["output_hc_norm.weight"], Dtype::F32, "{quant:?}");
+            assert_eq!(t["blk.1.attn_q.weight"], attn_q, "{quant:?}");
+        }
+        // Without a fixed table type the table is typed like an embedding.
+        let got = assign(&plans, WeightQuant::Q8_0, &ModelInfo::default()).unwrap();
+        assert_eq!(got[5], Dtype::Q8_0);
     }
 }

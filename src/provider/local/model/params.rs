@@ -11,7 +11,10 @@ use std::collections::HashMap;
 use crate::provider::local::gguf::Value;
 
 use super::arch::{Act, Arch, AttnScale, Behavior, EmbdScale, Swa};
-use super::csa::{CsaGlobals, CsaSpec, EngramSpec, HyperSpec, MoeExt};
+use super::csa::{CsaGlobals, CsaSpec, EngramSpec, HyperSpec, MoeExt, bool_array};
+use super::gated::GatedSpec;
+use super::ngram::NgramSpec;
+use super::qsa::QsaSpec;
 use super::rope::{Factors, RopeSpec, Yarn};
 use super::{err, meta_err};
 use crate::error::CucaError;
@@ -156,6 +159,9 @@ pub(crate) struct DeltaSpec {
     pub(crate) head_k_dim: usize,
     /// Value head width (`ssm.inner_size / ssm.time_step_rank`).
     pub(crate) head_v_dim: usize,
+    /// The output gate is `sigmoid(z)` instead of `silu(z)`
+    /// ([`Behavior::delta_sigmoid_gate`](super::arch::Behavior)).
+    pub(crate) sigmoid_gate: bool,
 }
 
 impl DeltaSpec {
@@ -213,6 +219,10 @@ pub(crate) struct LayerSpec {
     /// Compressed sparse attention role (`None`: the layer attends to its
     /// window only, or is not a compressed-attention layer at all).
     pub(crate) csa: Option<CsaSpec>,
+    /// Block-sparse attention of a full-attention layer
+    /// ([`Behavior::sparse_attention`](super::arch::Behavior)): the layer then
+    /// keeps an index row per position beside its K/V.
+    pub(crate) qsa: Option<QsaSpec>,
 }
 
 /// Dimensions of a multi-head latent attention layer (DeepSeek-style, as
@@ -284,6 +294,18 @@ impl LayerSpec {
             LayerKind::DeltaNet(d) => Some(d),
             LayerKind::Attention => None,
         }
+    }
+
+    /// Floats per position of the layer's side cache (the compressed group
+    /// of [`KvLayout`](super::paged::KvLayout)): the compressed rows of a
+    /// compressed-attention owner or the index rows of a sparse-attention
+    /// layer; 0 without one.
+    pub(crate) fn side_width(&self) -> usize {
+        self.csa
+            .filter(|c| c.owns_kv)
+            .map(|c| c.row_width)
+            .or(self.qsa.map(|q| q.row_width()))
+            .unwrap_or(0)
     }
 }
 
@@ -362,11 +384,28 @@ pub(crate) struct Hparams {
     pub(crate) engram: Option<EngramSpec>,
     /// The router beyond softmax ([`Behavior::moe_ext`](super::arch::Behavior)).
     pub(crate) moe_ext: Option<MoeExt>,
+    /// The gated residual streams
+    /// ([`Behavior::gated_residual`](super::arch::Behavior)).
+    pub(crate) gated: Option<GatedSpec>,
+    /// The hashed n-gram embedding
+    /// ([`Behavior::ngram_embd`](super::arch::Behavior)).
+    pub(crate) ngram: Option<NgramSpec>,
 }
 
 impl Hparams {
     pub(crate) fn act(&self) -> Act {
         self.behavior.act
+    }
+
+    /// Floats of one row of the residual stream: `n_embd` times the stream
+    /// count of a hyper-connection or gated-residual model.
+    pub(crate) fn stream_width(&self) -> usize {
+        self.n_embd
+            * self
+                .hyper
+                .map(|h| h.streams)
+                .or(self.gated.map(|g| g.streams))
+                .unwrap_or(1)
     }
 
     /// Finish looked-up embedding rows (after the embedding scale): the
@@ -519,8 +558,41 @@ impl Hparams {
 
         let hybrid = behavior
             .hybrid_delta_net
-            .then(|| read_delta_net(&k, arch))
+            .then(|| read_delta_net(&k, arch, &behavior))
             .transpose()?;
+        // Which blocks are delta-net layers: `attention.recurrent_layers` when
+        // the file has it (it covers the prediction blocks, which never are),
+        // else every layer but each `full_attention_interval`-th.
+        let recurrent: Vec<bool> = match hybrid {
+            None => vec![false; n_block],
+            Some((interval, _)) => match bool_array(&k, arch, "attention.recurrent_layers")? {
+                Some(flags) => {
+                    let key = format!("{}.attention.recurrent_layers", arch.name());
+                    if flags.len() != n_block {
+                        return Err(meta_err(
+                            &key,
+                            format!("expected {n_block} entries, found {}", flags.len()),
+                        ));
+                    }
+                    if flags[n_layer..].iter().any(|&r| r) {
+                        return Err(meta_err(&key, "a prediction block cannot be recurrent"));
+                    }
+                    flags
+                }
+                None => (0..n_block)
+                    .map(|il| il < n_layer && !(il + 1).is_multiple_of(interval))
+                    .collect(),
+            },
+        };
+        let qsa = if behavior.sparse_attention {
+            let rope_dims = k
+                .usize_opt("rope.dimension_count")?
+                .or(key_length)
+                .unwrap_or(0);
+            super::qsa::read_qsa(&k, arch, n_block, &recurrent, rope_dims)?
+        } else {
+            vec![None; n_block]
+        };
         let mla = behavior
             .mla
             .then(|| read_mla(&k, arch, &n_kv_head))
@@ -721,6 +793,7 @@ impl Hparams {
                 mla,
                 kv_is_value: false,
                 csa: None,
+                qsa: qsa[il],
             })
         };
         let mut layers = Vec::with_capacity(n_layer);
@@ -734,8 +807,8 @@ impl Hparams {
         // The compressed-attention stack has built its layers already.
         let plain_layers = if csa_globals.is_some() { 0 } else { n_layer };
         for il in 0..plain_layers {
-            if let Some((interval, delta)) = hybrid
-                && !(il + 1).is_multiple_of(interval)
+            if let Some((_, delta)) = hybrid
+                && recurrent[il]
             {
                 layers.push(LayerSpec {
                     kind: LayerKind::DeltaNet(delta),
@@ -749,6 +822,7 @@ impl Hparams {
                     mla: None,
                     kv_is_value: false,
                     csa: None,
+                    qsa: None,
                 });
                 continue;
             }
@@ -807,6 +881,15 @@ impl Hparams {
             .moe_ext
             .then(|| super::csa::read_moe_ext(md, arch.name(), &k, n_layer))
             .transpose()?;
+        let gated = behavior
+            .gated_residual
+            .then(|| super::gated::read_gated(&k, arch))
+            .transpose()?;
+        let ngram = if behavior.ngram_embd {
+            super::ngram::read_ngram(md, arch, &k, n_layer, &recurrent)?
+        } else {
+            None
+        };
 
         let leading_dense = if behavior.mla {
             let n = k.usize_opt("leading_dense_block_count")?.unwrap_or(0);
@@ -853,6 +936,8 @@ impl Hparams {
             csa: csa_globals,
             engram,
             moe_ext,
+            gated,
+            ngram,
         })
     }
 }
@@ -870,8 +955,13 @@ fn nonzero(k: &Keys<'_>, arch: Arch, key: &str) -> Result<usize, CucaError> {
 
 /// Hybrid stacks (Qwen 3.5): the full-attention interval and the delta-net
 /// dimensions. Layer `il` is full attention when `(il + 1)` is a multiple of
-/// the interval, a delta-net layer otherwise.
-fn read_delta_net(k: &Keys<'_>, arch: Arch) -> Result<(usize, DeltaSpec), CucaError> {
+/// the interval, a delta-net layer otherwise (unless the file lists the
+/// recurrent layers).
+fn read_delta_net(
+    k: &Keys<'_>,
+    arch: Arch,
+    behavior: &Behavior,
+) -> Result<(usize, DeltaSpec), CucaError> {
     let interval = nonzero(k, arch, "full_attention_interval")?;
     let conv_kernel = nonzero(k, arch, "ssm.conv_kernel")?;
     let head_k_dim = nonzero(k, arch, "ssm.state_size")?;
@@ -900,6 +990,7 @@ fn read_delta_net(k: &Keys<'_>, arch: Arch) -> Result<(usize, DeltaSpec), CucaEr
         n_v_heads,
         head_k_dim,
         head_v_dim: inner / n_v_heads,
+        sigmoid_gate: behavior.delta_sigmoid_gate,
     };
     Ok((interval, delta))
 }
@@ -1123,7 +1214,7 @@ pub(crate) fn md(entries: &[(&str, Value)]) -> Metadata {
 
 #[cfg(test)]
 mod tests {
-    use crate::provider::local::gguf::Value::{Array, Bool, F32, String as Str, U32};
+    use crate::provider::local::gguf::Value::{Array, Bool, F32, I32, String as Str, U32, U64};
 
     use super::super::paged::KvLayout;
     use super::super::rope::RopeKind;
@@ -2021,5 +2112,177 @@ mod tests {
             .delta()
             .unwrap();
         assert_eq!((delta.head_k_dim, delta.head_v_dim), (128, 256));
+    }
+
+    /// The metadata of unsloth's Qwen4-35B-A3B (part 1 of `UD-Q4_K_M`),
+    /// without the tokenizer keys. The bucket counts between the first two
+    /// and the last are stand-ins of the same size.
+    pub(crate) fn qwen4_metadata() -> Metadata {
+        let recurrent: Vec<Value> = (0..41)
+            .map(|il| Bool(il < 40 && (il + 1) % 4 != 0))
+            .collect();
+        let ratios: Vec<Value> = (0..41)
+            .map(|il| I32(if il < 40 && (il + 1) % 4 != 0 { 0 } else { 4 }))
+            .collect();
+        let sizes: Vec<u64> = vec![
+            10_000_019, 10_000_079, 10_000_103, 10_000_121, 10_000_139, 10_000_141, 10_000_169,
+            10_000_189, 10_000_223, 10_000_229, 10_000_247, 10_000_253, 10_000_261, 10_000_271,
+            10_000_303, 10_000_339,
+        ];
+        let offsets: Vec<u64> = sizes
+            .iter()
+            .scan(0u64, |at, s| {
+                let o = *at;
+                *at += s;
+                Some(o)
+            })
+            .collect();
+        let u64s = |v: &[u64]| Array(v.iter().map(|&x| U64(x)).collect());
+        md(&[
+            ("general.architecture", Str("qwen4exp".into())),
+            ("qwen4exp.block_count", U32(41)),
+            ("qwen4exp.context_length", U32(1_048_576)),
+            ("qwen4exp.embedding_length", U32(2048)),
+            ("qwen4exp.attention.head_count", U32(16)),
+            ("qwen4exp.attention.head_count_kv", U32(2)),
+            ("qwen4exp.attention.key_length", U32(256)),
+            ("qwen4exp.attention.value_length", U32(256)),
+            ("qwen4exp.attention.layer_norm_rms_epsilon", F32(1e-6)),
+            ("qwen4exp.rope.freq_base", F32(1e7)),
+            ("qwen4exp.rope.dimension_count", U32(64)),
+            (
+                "qwen4exp.rope.dimension_sections",
+                Array(vec![U32(11), U32(11), U32(10), U32(0)]),
+            ),
+            ("qwen4exp.expert_count", U32(256)),
+            ("qwen4exp.expert_used_count", U32(8)),
+            ("qwen4exp.expert_feed_forward_length", U32(512)),
+            ("qwen4exp.expert_shared_feed_forward_length", U32(512)),
+            ("qwen4exp.ssm.conv_kernel", U32(4)),
+            ("qwen4exp.ssm.state_size", U32(128)),
+            ("qwen4exp.ssm.group_count", U32(16)),
+            ("qwen4exp.ssm.time_step_rank", U32(32)),
+            ("qwen4exp.ssm.inner_size", U32(4096)),
+            ("qwen4exp.attention.recurrent_layers", Array(recurrent)),
+            ("qwen4exp.full_attention_interval", U32(4)),
+            ("qwen4exp.nextn_predict_layers", U32(1)),
+            ("qwen4exp.hyper_connection.count", U32(4)),
+            ("qwen4exp.hyper_connection.low_rank", U32(256)),
+            ("qwen4exp.attention.indexer.head_count", U32(4)),
+            ("qwen4exp.attention.indexer.key_length", U32(128)),
+            ("qwen4exp.attention.indexer.top_k", U32(2048)),
+            ("qwen4exp.attention.compress_ratios", Array(ratios)),
+            ("qwen4exp.ple.layers", Array(vec![U32(1)])),
+            ("qwen4exp.ple.ngram_size", U32(3)),
+            ("qwen4exp.ple.heads_per_ngram", U32(8)),
+            ("qwen4exp.ple.conv_kernel", U32(4)),
+            ("qwen4exp.ple.eos_token_id", U32(248_044)),
+            ("qwen4exp.ple.image_token_id", U32(248_056)),
+            ("qwen4exp.embedding_length_per_layer_input", U32(128)),
+            (
+                "qwen4exp.ple.layer_multipliers",
+                u64s(&[23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]),
+            ),
+            ("qwen4exp.ple.head_offsets", u64s(&offsets)),
+            ("qwen4exp.ple.head_vocab_sizes", u64s(&sizes)),
+        ])
+    }
+
+    #[test]
+    fn qwen4_resolves_gated_streams_sparse_attention_and_the_ngram_layer() {
+        use super::super::qsa::QsaSpec;
+        let p = Hparams::from_metadata(&qwen4_metadata(), &none).unwrap();
+        assert_eq!(p.arch, Arch::Qwen4Exp);
+        assert_eq!((p.n_layer, p.nextn_predict_layers), (40, 1));
+        let qsa = Some(QsaSpec {
+            ratio: 4,
+            heads: 4,
+            dim: 128,
+            blocks: 512,
+        });
+        let attention: Vec<usize> = (3..40).step_by(4).collect();
+        for (il, l) in p.layers.iter().enumerate() {
+            let attn = attention.contains(&il);
+            assert_eq!(l.delta().is_none(), attn, "layer {il}");
+            assert_eq!(l.qsa, if attn { qsa } else { None }, "layer {il}");
+        }
+        assert_eq!(p.layers.iter().filter(|l| l.delta().is_some()).count(), 30);
+        let delta = p.layers[0].delta().unwrap();
+        assert!(delta.sigmoid_gate);
+        assert_eq!(
+            (delta.n_k_heads, delta.n_v_heads, delta.head_v_dim),
+            (16, 32, 128)
+        );
+        assert_eq!(p.nextn.as_ref().unwrap().qsa, qsa);
+        assert_eq!(p.gated.map(|g| (g.streams, g.rank)), Some((4, 256)));
+        assert_eq!(p.stream_width(), 8192);
+        let ng = p.ngram.as_ref().unwrap();
+        assert_eq!(
+            (ng.layer, ng.cols(), ng.width(), ng.history()),
+            (1, 16, 2048, 9)
+        );
+        assert_eq!(ng.eos, 248_044);
+        assert_eq!(ng.rows_needed(), 160_003_086);
+        let layout = KvLayout::single(&p, 64);
+        assert_eq!(layout.groups.len(), 2);
+        for (g, compressed) in layout.groups.iter().zip([false, true]) {
+            assert_eq!((g.window, g.stride, g.compressed), (None, 1, compressed));
+            assert_eq!(g.layers, attention);
+        }
+        for &il in &attention {
+            assert_eq!(
+                (layout.layer_group[il], layout.csa_group[il]),
+                (Some(0), Some(1))
+            );
+        }
+        // 10 layers x 16 positions x (2 x 2 x 256 K/V + 256 index floats).
+        assert_eq!(
+            layout.pool_bytes(&p),
+            10 * 4 * 16 * (1024 + 256) * layout.blocks[0] as u64
+        );
+    }
+
+    #[test]
+    fn qwen4_recurrent_layers_are_checked() {
+        let mut meta = qwen4_metadata();
+        meta.insert(
+            "qwen4exp.attention.recurrent_layers".into(),
+            Array(vec![Bool(true); 40]),
+        );
+        let msg = Hparams::from_metadata(&meta, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("recurrent_layers") && msg.contains("41"),
+            "{msg}"
+        );
+        let mut flags = vec![Bool(false); 41];
+        flags[40] = Bool(true);
+        meta.insert("qwen4exp.attention.recurrent_layers".into(), Array(flags));
+        let msg = Hparams::from_metadata(&meta, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("prediction block"), "{msg}");
+        // Without the array the interval decides, which gives the same stack.
+        let mut meta = qwen4_metadata();
+        meta.remove("qwen4exp.attention.recurrent_layers");
+        let p = Hparams::from_metadata(&meta, &none).unwrap();
+        assert_eq!(p.layers.iter().filter(|l| l.delta().is_some()).count(), 30);
+        // A sparse ratio on a recurrent layer and an n-gram layer that is not
+        // recurrent are refused.
+        let mut meta = qwen4_metadata();
+        let mut ratios = vec![I32(0); 41];
+        ratios[0] = I32(4);
+        meta.insert("qwen4exp.attention.compress_ratios".into(), Array(ratios));
+        let msg = Hparams::from_metadata(&meta, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("recurrent"), "{msg}");
+        let mut meta = qwen4_metadata();
+        meta.insert("qwen4exp.ple.layers".into(), Array(vec![U32(3)]));
+        let msg = Hparams::from_metadata(&meta, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("not a recurrent layer"), "{msg}");
     }
 }

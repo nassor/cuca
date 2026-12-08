@@ -690,6 +690,79 @@ const PRESET_TABLE: &[ModelPreset] = &[
         20_836_243_072,
         "qwen35moe",
     ),
+    // Unsloth's dynamic quants of Qwen4 35B-A3B, two parts of
+    // `llama-gguf-split` each: part 1 holds the model, part 2 only the n-gram
+    // embedding table (`per_layer_token_embd`, IQ4_NL), the same file in
+    // every quant.
+    ModelPreset {
+        parts: &[
+            PresetPart {
+                file: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                sha256: "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433",
+                size_bytes: 23_664_328_800,
+            },
+            PresetPart {
+                file: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+                sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                size_bytes: 11_520_258_240,
+            },
+        ],
+        ..preset(
+            "qwen4-35b-a3b-q4_k_m",
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+            "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433",
+            35_184_587_040,
+            "qwen4exp",
+        )
+    },
+    ModelPreset {
+        parts: &[
+            PresetPart {
+                file: "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+                sha256: "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",
+                size_bytes: 20_516_282_464,
+            },
+            PresetPart {
+                file: "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+                sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                size_bytes: 11_520_258_240,
+            },
+        ],
+        ..preset(
+            "qwen4-35b-a3b-iq4_xs",
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+            "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",
+            32_036_540_704,
+            "qwen4exp",
+        )
+    },
+    ModelPreset {
+        parts: &[
+            PresetPart {
+                file: "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+                sha256: "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b",
+                size_bytes: 11_876_524_128,
+            },
+            PresetPart {
+                file: "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+                sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                size_bytes: 11_520_258_240,
+            },
+        ],
+        ..preset(
+            "qwen4-35b-a3b-iq2_xxs",
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+            "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+            "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b",
+            23_396_782_368,
+            "qwen4exp",
+        )
+    },
     // imatrix Q4_0 with a Q6_K `output` and `attn_q` in 26 layers (row-batched
     // like every quantized dtype) and a Q4_1
     // `ffn_down` in 6 (row-batched). Its embedded Muse chat template renders
@@ -3531,7 +3604,7 @@ mod tests {
         assert_eq!(ModelSource::PRESETS[0].name, "gemma4-e2b-q4_0");
         assert_eq!(ModelSource::PRESETS[0].size_bytes, 2_841_481_184);
         // Two drafter presets (Gemma 4's MTP assistant, Muse's DFlash); every other preset is a main model.
-        assert_eq!(ModelSource::PRESETS.len(), 33);
+        assert_eq!(ModelSource::PRESETS.len(), 36);
         let drafters: Vec<_> = ModelSource::PRESETS.iter().filter(|p| p.drafter).collect();
         assert_eq!(drafters.len(), 2);
         assert_eq!(drafters[0].architecture, "gemma4-assistant");
@@ -3662,7 +3735,17 @@ mod tests {
         // Only the split presets list parts, and every part is pinned: the
         // first is the preset's file and the sizes add up.
         for p in ModelSource::PRESETS.iter().filter(|p| !p.parts.is_empty()) {
-            assert_eq!(p.name, "mistral-small-4-119b-q4_0");
+            assert!(
+                [
+                    "mistral-small-4-119b-q4_0",
+                    "qwen4-35b-a3b-q4_k_m",
+                    "qwen4-35b-a3b-iq4_xs",
+                    "qwen4-35b-a3b-iq2_xxs",
+                ]
+                .contains(&p.name),
+                "{}",
+                p.name
+            );
             assert_eq!((p.parts[0].file, p.parts[0].sha256), (p.file, p.sha256));
             assert_eq!(
                 p.parts.iter().map(|q| q.size_bytes).sum::<u64>(),
@@ -3681,7 +3764,7 @@ mod tests {
                 .iter()
                 .filter(|p| !p.parts.is_empty())
                 .count(),
-            1
+            4
         );
     }
 

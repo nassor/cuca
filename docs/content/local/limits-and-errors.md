@@ -109,6 +109,9 @@ Found once the file header is read:
 - `shards` with a hybrid, latent attention, DeepSeek-V4.1 or full-width Q/K norm model, or heads and widths that do not divide: `tensor parallelism: <rule> (<numbers>)`
 - `gpu_layers` above the model's layer count: ``gpu_layers N exceeds the M layers of `<architecture>` ``
 - `gpu_layers` that cuts DeepSeek-V4.1 between layers that share compressed rows or indexer picks: ``gpu_layers N cuts `deepseek41` between layers that share compressed rows or indexer picks; legal values: ...``
+- `gpu_layers` between 1 and the layer count minus 1 on Qwen 4: ``gpu_layers N: `qwen4exp` runs on one device: its gated residual streams and recurrent layers are not split between the CPU and a GPU``
+- `kv_export` with Qwen 4 on a GPU: ``K/V transfer of `qwen4exp` is available on the CPU only``
+- A Qwen 4 layer stage on a GPU: ``layer stages of `qwen4exp` run on the CPU: set `device "cpu"` on this node``
 - `host` or `tiered` experts on a model without experts: ``host experts need a mixture-of-experts model; `<architecture>` has no experts``, or the same with `expert tiers need`
 
 `gpu_layers` combines with batching, with `tiered` and with `host`. `shards` combines with batching and prefix reuse.

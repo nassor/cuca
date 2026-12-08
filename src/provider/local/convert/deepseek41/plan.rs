@@ -25,10 +25,10 @@
 
 use std::collections::HashSet;
 
-use super::super::cfg_err;
 use super::super::gguf_writer::{Dtype, TensorSpec};
 use super::super::quantmix;
 use super::super::safetensors::{BLOCK, Shards, StDtype};
+use super::super::{cfg_err, engram_dtype};
 use super::hparams::Config;
 use crate::error::CucaError;
 use crate::provider::local::{EngramQuant, WeightQuant};
@@ -255,14 +255,6 @@ fn matrix_dtype(quant: WeightQuant, gguf_name: &str, cols: usize) -> Dtype {
         dtype
     } else {
         Dtype::F32
-    }
-}
-
-fn engram_dtype(quant: EngramQuant) -> Dtype {
-    match quant {
-        EngramQuant::Q8_0 => Dtype::Q8_0,
-        EngramQuant::Q4_0 => Dtype::Q4_0,
-        EngramQuant::Bf16 => Dtype::Bf16,
     }
 }
 

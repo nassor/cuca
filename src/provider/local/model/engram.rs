@@ -43,7 +43,7 @@ pub(crate) trait RowSource: Send + Sync {
     fn counters(&self) -> Option<Arc<EngramCounters>>;
 }
 
-/// Open the Engram table of the model `hp` describes (the tensor
+/// Open the Engram or n-gram table of the model `hp` describes (the tensor
 /// `per_layer_token_embd` of `content`) with the budget of `cache`; `None`
 /// for a model without one. One table serves every layer that reads it,
 /// across both halves of a split model, so that its row cache and its
@@ -51,21 +51,39 @@ pub(crate) trait RowSource: Send + Sync {
 ///
 /// # Errors
 ///
-/// As [`EngramTable::open`](super::engram_io::EngramTable::open).
+/// As [`EngramTable::open`](super::engram_io::EngramTable::open); for an
+/// n-gram table also one with fewer rows than its heads address or with a
+/// separate FP8 scale.
 pub(crate) fn open_table(
     content: &crate::provider::local::gguf::Content,
     hp: &super::Hparams,
     cache: &crate::provider::local::EngramCache,
 ) -> Result<Option<Arc<dyn RowSource>>, CucaError> {
-    let Some(spec) = &hp.engram else {
-        return Ok(None);
+    use super::layout::name::PER_LAYER_TOKEN_EMBD;
+    let row_dim = match (&hp.engram, &hp.ngram) {
+        (Some(spec), _) => spec.row_dim,
+        (None, Some(spec)) => {
+            if content
+                .tensor_infos
+                .contains_key("per_layer_token_embd.scale")
+            {
+                return Err(err(
+                    "an FP8 per_layer_token_embd with a separate scale is not supported",
+                ));
+            }
+            let info = super::layout::tensor_info(content, PER_LAYER_TOKEN_EMBD)?;
+            let rows = info.shape.dims().first().copied().unwrap_or(0) as u64;
+            let needed = spec.rows_needed();
+            if rows < needed {
+                return Err(err(format!(
+                    "per_layer_token_embd holds {rows} rows, the n-gram heads need {needed}"
+                )));
+            }
+            spec.row_dim
+        }
+        (None, None) => return Ok(None),
     };
-    let table = super::engram_io::EngramTable::open(
-        content,
-        super::layout::name::PER_LAYER_TOKEN_EMBD,
-        spec.row_dim,
-        cache,
-    )?;
+    let table = super::engram_io::EngramTable::open(content, PER_LAYER_TOKEN_EMBD, row_dim, cache)?;
     Ok(Some(Arc::new(table)))
 }
 

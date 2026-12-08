@@ -743,7 +743,9 @@ fn structural_pre(tok: &Json) -> Result<&'static str, CucaError> {
             "smaug-bpe"
         }),
         ([r], false, false) if *r == QWEN2 => Ok("qwen2"),
-        ([r], false, false) if *r == QWEN35 => Ok("qwen35"),
+        // Qwen4 ships the Qwen 3.5 split with `ignore_merges` (tiktoken
+        // encoding): llama.cpp's `qwen4`.
+        ([r], false, false) if *r == QWEN35 => Ok(if ignore_merges { "qwen4" } else { "qwen35" }),
         ([r], false, false) if *r == GPT4O => Ok("gpt-4o"),
         // llama.cpp's `tekken` always sets `ignore_merges`.
         ([r], false, false) if *r == TEKKEN && ignore_merges => Ok("tekken"),
@@ -776,11 +778,16 @@ fn chkhsh(ids: &[u32]) -> String {
 /// gives it (`refact` for Granite, `dbrx` for OLMo 2, `pixtral` for Mistral
 /// Small 4 whose structure also reads as `tekken`) when the engine
 /// implements it, an error naming both when it does not; an unknown
-/// fingerprint keeps the structural name.
+/// fingerprint keeps the structural name. A `qwen4` structure keeps its name
+/// on Qwen 3.5's fingerprint: the two tokenize the probe text alike and differ
+/// in `ignore_merges` only (llama.cpp's `get_vocab_base_pre` override).
 fn pre_for_hash(structural: &'static str, hash: &str) -> Result<String, CucaError> {
     let Some(&(_, name)) = PRE_BY_HASH.iter().rev().find(|(h, _)| *h == hash) else {
         return Ok(structural.to_string());
     };
+    if structural == "qwen4" && name == "qwen35" {
+        return Ok(structural.to_string());
+    }
     if name == structural || crate::provider::local::tokenizer::supports_pre(name) {
         Ok(name.to_string())
     } else {
@@ -1126,6 +1133,7 @@ pub(crate) fn build(
         }
         ConvArch::Qwen35
         | ConvArch::Qwen35Moe
+        | ConvArch::Qwen4Exp
         | ConvArch::Olmo2
         | ConvArch::Olmoe
         | ConvArch::Mistral4 => gpt2(ck, hp)?,
@@ -1186,6 +1194,10 @@ mod tests {
             "qwen35"
         );
         assert_eq!(
+            structural_pre(&tok(seq(vec![split(QWEN35), byte(false)]), true)).unwrap(),
+            "qwen4"
+        );
+        assert_eq!(
             structural_pre(&tok(seq(vec![split(GPT4O), byte(false)]), false)).unwrap(),
             "gpt-4o"
         );
@@ -1243,6 +1255,19 @@ mod tests {
         // Guards the probe text against truncation or encoding damage: a hash
         // miss silently falls back to the structural `pre`.
         assert!(CHKTXT.contains("កាន់តែពិសេសអាច"));
+    }
+
+    /// Qwen4's tokenizer hashes like Qwen 3.5's; the structure (with
+    /// `ignore_merges`) decides, and no other structure is renamed.
+    #[test]
+    fn a_qwen4_structure_keeps_its_name_on_the_qwen35_fingerprint() {
+        let (hash, _) = PRE_BY_HASH
+            .iter()
+            .find(|(_, n)| *n == "qwen35")
+            .expect("llama.cpp's table has qwen35");
+        assert_eq!(pre_for_hash("qwen4", hash).unwrap(), "qwen4");
+        assert_eq!(pre_for_hash("qwen35", hash).unwrap(), "qwen35");
+        assert_eq!(pre_for_hash("gpt-2", hash).unwrap(), "qwen35");
     }
 
     #[test]

@@ -95,6 +95,14 @@ pub(crate) enum Arch {
     /// ("engram") and a `sqrtsoftplus`-routed mixture of experts with a
     /// SwiGLU clamp.
     Deepseek41,
+    /// Qwen4 MoE (`qwen4exp`, Qwen4-35B-A3B): the Qwen 3.5 MoE hybrid stack
+    /// with a residual stream of `hyper_connection.count` copies mixed by
+    /// low-rank gated sites instead of norms
+    /// ([`Behavior::gated_residual`]), block-sparse attention on the full
+    /// layers ([`Behavior::sparse_attention`]), one recurrent layer that adds
+    /// hashed n-gram table rows ([`Behavior::ngram_embd`]) and a sigmoid
+    /// delta-net output gate ([`Behavior::delta_sigmoid_gate`]).
+    Qwen4Exp,
 }
 
 /// FFN gate activation.
@@ -278,6 +286,23 @@ pub(crate) struct Behavior {
     /// rows and indexer vectors (FP8 window keys, FP4 compressed rows and
     /// indexer keys/queries) and on the attention output.
     pub(crate) kv_qdq: bool,
+    /// The residual stream is `hyper_connection.count` streams; every
+    /// sub-block and the head read a mix of them through a low-rank gated
+    /// site (`hc_{attn,ffn}_{norm,down,up,inject}`, `output_hc_*`) and the
+    /// sub-blocks write back with per-stream weights
+    /// ([`GatedSpec`](super::gated::GatedSpec)). There is no `attn_norm`,
+    /// `ffn_norm` or `output_norm`.
+    pub(crate) gated_residual: bool,
+    /// Attention layers with a non-zero `attention.compress_ratios` entry
+    /// carry an indexer and attend to the best-scoring blocks of positions
+    /// plus the tail ([`QsaSpec`](super::qsa::QsaSpec)).
+    pub(crate) sparse_attention: bool,
+    /// `ple.layers` names one recurrent layer that adds hashed n-gram rows of
+    /// `per_layer_token_embd` through a gate and a dilated causal conv
+    /// ([`NgramSpec`](super::ngram::NgramSpec)).
+    pub(crate) ngram_embd: bool,
+    /// The delta-net output gate is `sigmoid(z)` instead of `silu(z)`.
+    pub(crate) delta_sigmoid_gate: bool,
 }
 
 const DEFAULT: Behavior = Behavior {
@@ -316,11 +341,15 @@ const DEFAULT: Behavior = Behavior {
     engram: false,
     moe_ext: false,
     kv_qdq: false,
+    gated_residual: false,
+    sparse_attention: false,
+    ngram_embd: false,
+    delta_sigmoid_gate: false,
 };
 
 impl Arch {
     /// Every supported architecture, for error messages.
-    pub(crate) const ALL: [Arch; 20] = [
+    pub(crate) const ALL: [Arch; 21] = [
         Arch::Gemma4,
         Arch::Gemma3,
         Arch::Llama,
@@ -333,6 +362,7 @@ impl Arch {
         Arch::Olmoe,
         Arch::Qwen35,
         Arch::Qwen35Moe,
+        Arch::Qwen4Exp,
         Arch::Olmo2,
         Arch::Ernie4_5,
         Arch::MuseGlimmer,
@@ -359,6 +389,7 @@ impl Arch {
             Arch::Olmoe => "olmoe",
             Arch::Qwen35 => "qwen35",
             Arch::Qwen35Moe => "qwen35moe",
+            Arch::Qwen4Exp => "qwen4exp",
             Arch::Olmo2 => "olmo2",
             Arch::Ernie4_5 => "ernie4_5",
             Arch::Gemma4Assistant => "gemma4-assistant",
@@ -519,6 +550,20 @@ impl Arch {
                 shared_expert: true,
                 ..DEFAULT
             },
+            Arch::Qwen4Exp => Behavior {
+                rope: RopeKind::Neox,
+                hybrid_delta_net: true,
+                gated_attention: true,
+                nextn_blocks: true,
+                moe: true,
+                shared_expert: true,
+                pre_norms: false,
+                gated_residual: true,
+                sparse_attention: true,
+                ngram_embd: true,
+                delta_sigmoid_gate: true,
+                ..DEFAULT
+            },
         }
     }
 }
@@ -555,6 +600,7 @@ mod tests {
             Arch::Qwen3,
             Arch::Qwen35,
             Arch::Qwen35Moe,
+            Arch::Qwen4Exp,
             Arch::Phi3,
             Arch::Qwen3Moe,
             Arch::Olmoe,

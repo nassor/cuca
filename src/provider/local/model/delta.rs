@@ -62,6 +62,10 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
 /// The recurrent state of one delta-net layer for one sequence.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DeltaState {
@@ -107,6 +111,20 @@ impl DeltaState {
             conv: rows.conv,
             s: rows.s,
         }
+    }
+
+    /// A state with only a convolution history (an n-gram cell's snapshot,
+    /// [`NgramCell`](super::ngram::NgramCell)).
+    pub(crate) fn from_conv(conv: Vec<f32>) -> Self {
+        Self {
+            conv,
+            s: Vec::new(),
+        }
+    }
+
+    /// The convolution history, oldest row first.
+    pub(crate) fn conv(&self) -> &[f32] {
+        &self.conv
     }
 
     /// Overwrite with `other`, reusing this state's allocation.
@@ -409,15 +427,21 @@ impl DeltaKernel {
                         *oj += written * qi;
                     }
                 }
-                // Gated RMSNorm per head: rms(o) * weight * silu(z).
+                // Gated RMSNorm per head: rms(o) * weight * silu(z), or
+                // sigmoid(z) for a sigmoid-gated model.
                 let mean_sq = o.iter().map(|x| x * x).sum::<f32>() / dv as f32;
                 let scale = 1.0 / (mean_sq + self.eps).sqrt();
                 let gate = &z[ti * vd + h * dv..ti * vd + (h + 1) * dv];
+                let act: fn(f32) -> f32 = if self.spec().sigmoid_gate {
+                    sigmoid
+                } else {
+                    silu
+                };
                 out.extend(
                     o.iter()
                         .zip(&self.norm)
                         .zip(gate)
-                        .map(|((&oj, &w), &g)| oj * scale * w * silu(g)),
+                        .map(|((&oj, &w), &g)| oj * scale * w * act(g)),
                 );
             } else {
                 for (i, &ki) in k.iter().enumerate() {
@@ -588,6 +612,7 @@ pub(crate) mod tests {
             n_v_heads: 8,
             head_k_dim: 16,
             head_v_dim: 24,
+            sigmoid_gate: false,
         }
     }
 
@@ -712,11 +737,18 @@ pub(crate) mod tests {
                     .collect();
                 let ms: f64 = o.iter().map(|x| x * x).sum::<f64>() / dv as f64;
                 let inv = 1.0 / (ms + f64::from(kernel.eps)).sqrt();
+                let gate = |g: f64| {
+                    if spec.sigmoid_gate {
+                        1.0 / (1.0 + (-g).exp())
+                    } else {
+                        silu(g)
+                    }
+                };
                 for j in 0..dv {
                     out[ti * spec.value_dim() + h * dv + j] = o[j]
                         * inv
                         * f64::from(kernel.norm[j])
-                        * silu(f64::from(i.z[ti * spec.value_dim() + h * dv + j]));
+                        * gate(f64::from(i.z[ti * spec.value_dim() + h * dv + j]));
                 }
             }
         }
@@ -740,18 +772,23 @@ pub(crate) mod tests {
 
     #[test]
     fn scan_matches_the_f64_reference() {
-        let spec = spec();
-        let (kernel, stored) = kernel(spec, 3);
-        for t in [1usize, 2, 3, 9] {
-            let i = inputs(&spec, t, 10 + t as u64);
-            let mut state = DeltaState::zeros(&spec);
-            let out = kernel
-                .scan(&mut state, &rows(&spec, &i, 0, t), Some(&i.z))
-                .unwrap();
-            let (want_out, want_s, want_hist) = reference(&spec, &kernel, &stored, &i, t);
-            assert_near(&out, &want_out, "output");
-            assert_near(state.matrices(), &want_s, "state");
-            assert_near(state.history(), &want_hist, "history");
+        for sigmoid_gate in [false, true] {
+            let spec = DeltaSpec {
+                sigmoid_gate,
+                ..spec()
+            };
+            let (kernel, stored) = kernel(spec, 3);
+            for t in [1usize, 2, 3, 9] {
+                let i = inputs(&spec, t, 10 + t as u64);
+                let mut state = DeltaState::zeros(&spec);
+                let out = kernel
+                    .scan(&mut state, &rows(&spec, &i, 0, t), Some(&i.z))
+                    .unwrap();
+                let (want_out, want_s, want_hist) = reference(&spec, &kernel, &stored, &i, t);
+                assert_near(&out, &want_out, "output");
+                assert_near(state.matrices(), &want_s, "state");
+                assert_near(state.history(), &want_hist, "history");
+            }
         }
     }
 
@@ -799,6 +836,7 @@ pub(crate) mod tests {
             n_v_heads: 8,
             head_k_dim: 32,
             head_v_dim: 32,
+            sigmoid_gate: false,
         };
         let (kernel, _) = kernel(spec, 6);
         let t = 70;

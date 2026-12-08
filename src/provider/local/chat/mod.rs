@@ -91,6 +91,21 @@ impl ThinkingRequest {
         }
     }
 
+    /// The value of `reasoning_effort` for a template with levels (Qwen4:
+    /// `off`, `low`, `high`, `xhigh`), given whether thinking is `enabled`:
+    /// `off` when it is not, else `low` for a minimal or low request,
+    /// `xhigh` for an xhigh one and `high` otherwise.
+    pub(crate) fn level_effort(self, enabled: bool) -> &'static str {
+        if !enabled {
+            return "off";
+        }
+        match self {
+            Self::On(Some(ThinkingEffort::Minimal | ThinkingEffort::Low)) => "low",
+            Self::On(Some(ThinkingEffort::XHigh)) => "xhigh",
+            _ => "high",
+        }
+    }
+
     /// Whether thinking is on for a model that thinks unless told not to: only
     /// an explicit disable switches it off.
     pub(crate) fn enabled_unless_off(self) -> bool {
@@ -394,6 +409,16 @@ mod tests {
         assert!(ThinkingRequest::Unset.enabled_unless_off());
         assert!(ThinkingRequest::On(None).enabled_unless_off());
         assert!(!ThinkingRequest::Off.enabled_unless_off());
+        // reasoning_effort of a template with levels (Qwen4): off when
+        // thinking is disabled, else low, high or xhigh.
+        assert_eq!(ThinkingRequest::On(Some(Low)).level_effort(false), "off");
+        assert_eq!(ThinkingRequest::Unset.level_effort(true), "high");
+        assert_eq!(ThinkingRequest::On(None).level_effort(true), "high");
+        assert_eq!(ThinkingRequest::On(Some(Minimal)).level_effort(true), "low");
+        assert_eq!(ThinkingRequest::On(Some(Low)).level_effort(true), "low");
+        assert_eq!(ThinkingRequest::On(Some(Medium)).level_effort(true), "high");
+        assert_eq!(ThinkingRequest::On(Some(High)).level_effort(true), "high");
+        assert_eq!(ThinkingRequest::On(Some(XHigh)).level_effort(true), "xhigh");
     }
 
     #[test]

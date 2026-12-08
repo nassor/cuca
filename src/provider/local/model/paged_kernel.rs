@@ -59,6 +59,12 @@ use super::paged::BLOCK_SIZE;
 /// Most chunks one row's keys are split into.
 const MAX_SPLITS: usize = 128;
 
+/// Units of a cube of the scores pass (one key each).
+const SCORE_UNITS: usize = 64;
+
+/// Widest value row the values pass takes (one unit per column).
+const MAX_VALUE_UNITS: usize = 1024;
+
 /// The scalars of one decode-attention call.
 #[derive(Clone, Debug)]
 pub(crate) struct PagedCall {
@@ -160,6 +166,119 @@ fn paged_decode_kernel(
     part[out_at + dv + 1usize] = total;
 }
 
+/// Scores of the two-pass decode attention: cube `(kvh * splits + s, row)`,
+/// one unit per key of chunk `s` (strided by the cube's units), writes
+/// `q . k * scale` of every query head of KV head `kvh` to `scores[(row *
+/// n_head + head) * width + (p - lo)]` (`width` = the table's positions).
+#[cube(launch)]
+fn paged_scores_kernel(
+    q: &Tensor<f32>,
+    pool_k: &Tensor<f32>,
+    tables: &Tensor<u32>,
+    ranges: &Tensor<u32>,
+    scores: &mut Tensor<f32>,
+    scale: f32,
+    n_head: u32,
+    n_kv: u32,
+    max_blocks: u32,
+    splits: u32,
+    #[comptime] dk: usize,
+    #[comptime] group: usize,
+) {
+    let kvh = CUBE_POS_X as usize / usize::cast_from(splits);
+    let s = CUBE_POS_X as usize % usize::cast_from(splits);
+    let row = CUBE_POS_Y as usize;
+    let units = CUBE_DIM_X as usize;
+    let nh = usize::cast_from(n_head);
+    let width = usize::cast_from(max_blocks) * 16usize;
+    let lo = usize::cast_from(ranges[row * 2usize]);
+    let hi = usize::cast_from(ranges[row * 2usize + 1usize]);
+    let table_at = row * usize::cast_from(max_blocks);
+    let chunk = (hi - lo + usize::cast_from(splits) - 1usize) / usize::cast_from(splits);
+    let from = lo + s * chunk;
+    let mut to = from + chunk;
+    if to > hi {
+        to = hi;
+    }
+    let mut p = from + UNIT_POS_X as usize;
+    while p < to {
+        let block = usize::cast_from(tables[table_at + p / 16usize]);
+        let at = ((block * usize::cast_from(n_kv) + kvh) * 16usize + p % 16usize) * dk;
+        #[unroll]
+        for g in 0..group {
+            let head = kvh * group + g;
+            let q_at = (row * nh + head) * dk;
+            let mut score = scale - scale;
+            for i in 0..dk {
+                score += q[q_at + i] * pool_k[at + i];
+            }
+            scores[(row * nh + head) * width + (p - lo)] = score * scale;
+        }
+        p += units;
+    }
+}
+
+/// Values of the two-pass decode attention: cube `(head * splits + s,
+/// row)`, one unit per value column, the online softmax of chunk `s` over
+/// the scores of the first pass (every unit runs the same scalar recurrence)
+/// and the weighted sum of its column; writes the partial result `[acc (dv)
+/// | max | sum]` as [`paged_decode_kernel`] does.
+#[cube(launch)]
+fn paged_values_kernel(
+    scores: &Tensor<f32>,
+    pool_v: &Tensor<f32>,
+    tables: &Tensor<u32>,
+    ranges: &Tensor<u32>,
+    part: &mut Tensor<f32>,
+    n_head: u32,
+    n_kv: u32,
+    max_blocks: u32,
+    splits: u32,
+    #[comptime] dv: usize,
+) {
+    let head = CUBE_POS_X as usize / usize::cast_from(splits);
+    let s = CUBE_POS_X as usize % usize::cast_from(splits);
+    let row = CUBE_POS_Y as usize;
+    let u = UNIT_POS_X as usize;
+    let nh = usize::cast_from(n_head);
+    let kvh = head / (nh / usize::cast_from(n_kv));
+    let width = usize::cast_from(max_blocks) * 16usize;
+    let lo = usize::cast_from(ranges[row * 2usize]);
+    let hi = usize::cast_from(ranges[row * 2usize + 1usize]);
+    let table_at = row * usize::cast_from(max_blocks);
+    let chunk = (hi - lo + usize::cast_from(splits) - 1usize) / usize::cast_from(splits);
+    let from = lo + s * chunk;
+    let mut to = from + chunk;
+    if to > hi {
+        to = hi;
+    }
+    let s_at = (row * nh + head) * width;
+    let zero = f32::cast_from(n_head - n_head);
+    let mut acc = zero;
+    let mut top = zero - 1.0e30f32;
+    let mut total = zero;
+    for p in from..to {
+        let score = scores[s_at + p - lo];
+        if score > top {
+            let c = (top - score).exp();
+            total = total * c;
+            acc = acc * c;
+            top = score;
+        }
+        let w = (score - top).exp();
+        total += w;
+        let block = usize::cast_from(tables[table_at + p / 16usize]);
+        let v_at = ((block * usize::cast_from(n_kv) + kvh) * 16usize + p % 16usize) * dv;
+        acc += w * pool_v[v_at + u];
+    }
+    let out_at = ((row * nh + head) * usize::cast_from(splits) + s) * (dv + 2usize);
+    part[out_at + u] = acc;
+    if u == 0usize {
+        part[out_at + dv] = top;
+        part[out_at + dv + 1usize] = total;
+    }
+}
+
 /// Second pass: one unit per (row, head, element) merges the `splits`
 /// partials in split order: the global maximum, then every partial rescaled
 /// by `exp(max_s - max)`; the result is `sum acc_s / sum sum_s`.
@@ -245,25 +364,63 @@ impl PagedKernels for CubeBackend {
         let client = q.client.clone();
         let part = f32_tensor(&q, Shape::new([rows * n_head * splits * (dv + 2)]));
         let out = f32_tensor(&q, Shape::new([rows, n_head, dv]));
-        paged_decode_kernel::launch(
-            &client,
-            CubeCount::Static((n_kv * splits) as u32, rows as u32, 1),
-            CubeDim::new_1d((n_head / n_kv) as u32),
-            q.into_tensor_arg(),
-            pool_k.into_tensor_arg(),
-            pool_v.into_tensor_arg(),
-            tables.into_tensor_arg(),
-            ranges.into_tensor_arg(),
-            part.clone().into_tensor_arg(),
-            call.scale,
-            n_head as u32,
-            n_kv as u32,
-            max_blocks as u32,
-            splits as u32,
-            v_row as u32,
-            dk,
-            dv,
-        );
+        if v_row == dv && dv <= MAX_VALUE_UNITS {
+            // Values in their own pool: the scores of every key in one
+            // launch (one unit per key), then one unit per value column.
+            let scores = f32_tensor(&q, Shape::new([rows * n_head * max_blocks * BLOCK_SIZE]));
+            paged_scores_kernel::launch(
+                &client,
+                CubeCount::Static((n_kv * splits) as u32, rows as u32, 1),
+                CubeDim::new_1d(SCORE_UNITS as u32),
+                q.into_tensor_arg(),
+                pool_k.into_tensor_arg(),
+                tables.clone().into_tensor_arg(),
+                ranges.clone().into_tensor_arg(),
+                scores.clone().into_tensor_arg(),
+                call.scale,
+                n_head as u32,
+                n_kv as u32,
+                max_blocks as u32,
+                splits as u32,
+                dk,
+                n_head / n_kv,
+            );
+            paged_values_kernel::launch(
+                &client,
+                CubeCount::Static((n_head * splits) as u32, rows as u32, 1),
+                CubeDim::new_1d(dv as u32),
+                scores.into_tensor_arg(),
+                pool_v.into_tensor_arg(),
+                tables.into_tensor_arg(),
+                ranges.into_tensor_arg(),
+                part.clone().into_tensor_arg(),
+                n_head as u32,
+                n_kv as u32,
+                max_blocks as u32,
+                splits as u32,
+                dv,
+            );
+        } else {
+            paged_decode_kernel::launch(
+                &client,
+                CubeCount::Static((n_kv * splits) as u32, rows as u32, 1),
+                CubeDim::new_1d((n_head / n_kv) as u32),
+                q.into_tensor_arg(),
+                pool_k.into_tensor_arg(),
+                pool_v.into_tensor_arg(),
+                tables.into_tensor_arg(),
+                ranges.into_tensor_arg(),
+                part.clone().into_tensor_arg(),
+                call.scale,
+                n_head as u32,
+                n_kv as u32,
+                max_blocks as u32,
+                splits as u32,
+                v_row as u32,
+                dk,
+                dv,
+            );
+        }
         let jobs = rows * n_head;
         let dim = CubeDim::new(&client, jobs * dv);
         let count = calculate_cube_count_elemwise(&client, jobs * dv, dim);

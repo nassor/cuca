@@ -29,6 +29,11 @@ pub(crate) enum ConvArch {
     Qwen35,
     /// `Qwen3_5MoeForCausalLM`, `Qwen3_5MoeForConditionalGeneration`.
     Qwen35Moe,
+    /// `Qwen4MoeForCausalLM`, `Qwen4MoeForConditionalGeneration`
+    /// (`Qwen4ExpTextModel`): the Qwen 3.5 MoE hybrid stack with gated
+    /// residual streams, indexed sparse attention and one hashed n-gram layer;
+    /// its own tensors are planned by [`super::qwen4`].
+    Qwen4Exp,
     /// `Phi3ForCausalLM` (`Phi3MiniModel`).
     Phi3,
     /// `Gemma3ForCausalLM`, `Gemma3ForConditionalGeneration`.
@@ -78,6 +83,7 @@ impl ConvArch {
             "Qwen3MoeForCausalLM" => Self::Qwen3Moe,
             "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" => Self::Qwen35,
             "Qwen3_5MoeForCausalLM" | "Qwen3_5MoeForConditionalGeneration" => Self::Qwen35Moe,
+            "Qwen4MoeForCausalLM" | "Qwen4MoeForConditionalGeneration" => Self::Qwen4Exp,
             "Phi3ForCausalLM" => Self::Phi3,
             "Gemma3ForCausalLM" | "Gemma3ForConditionalGeneration" => Self::Gemma3,
             "Gemma4ForCausalLM" | "Gemma4ForConditionalGeneration" => Self::Gemma4,
@@ -136,6 +142,7 @@ impl ConvArch {
             Self::Qwen3Moe => "qwen3moe",
             Self::Qwen35 => "qwen35",
             Self::Qwen35Moe => "qwen35moe",
+            Self::Qwen4Exp => "qwen4exp",
             Self::Phi3 => "phi3",
             Self::Gemma3 => "gemma3",
             Self::Gemma4 => "gemma4",
@@ -186,12 +193,15 @@ impl ConvArch {
 
     /// Whether the checkpoint's FFN is a mixture of experts.
     pub(crate) fn is_moe(self) -> bool {
-        matches!(self, Self::Qwen3Moe | Self::Qwen35Moe | Self::Olmoe)
+        matches!(
+            self,
+            Self::Qwen3Moe | Self::Qwen35Moe | Self::Qwen4Exp | Self::Olmoe
+        )
     }
 
-    /// The hybrid gated delta-net family.
-    pub(crate) fn is_qwen35(self) -> bool {
-        matches!(self, Self::Qwen35 | Self::Qwen35Moe)
+    /// The hybrid gated delta-net family (Qwen 3.5 and Qwen4).
+    pub(crate) fn is_qwen_hybrid(self) -> bool {
+        matches!(self, Self::Qwen35 | Self::Qwen35Moe | Self::Qwen4Exp)
     }
 }
 
@@ -211,6 +221,7 @@ mod tests {
             ConvArch::Qwen3Moe,
             ConvArch::Qwen35,
             ConvArch::Qwen35Moe,
+            ConvArch::Qwen4Exp,
             ConvArch::Phi3,
             ConvArch::Gemma3,
             ConvArch::Gemma4,

@@ -102,12 +102,14 @@ impl Values<'_> {
     }
 }
 
-/// One query head over the keys `lo..hi`: `q` is its `head_dim` query values,
-/// `kvh` the KV head it reads, `acc` the caller's scratch (the value width)
-/// that holds the running weighted sum, `out` receives the result, written
-/// once at the end: summing in `out` itself would make every worker rewrite a
-/// cache line it shares with the next head's piece. The ranges were checked
-/// by [`check_range`].
+/// One query head over the keys of `runs` (ascending, disjoint position
+/// ranges `lo..hi`, one online softmax across them): `q` is its `head_dim`
+/// query values, `kvh` the KV head it reads, `acc` the caller's scratch (the
+/// value width) that holds the running weighted sum, `out` receives the
+/// result, written once at the end: summing in `out` itself would make every
+/// worker rewrite a cache line it shares with the next head's piece. A
+/// single run is the arithmetic of a plain causal range. The ranges were
+/// checked by [`check_range`].
 #[expect(
     clippy::too_many_arguments,
     reason = "one attention head's inputs; a struct would only rename them"
@@ -116,8 +118,7 @@ fn attend_head(
     q: &[f32],
     kvh: usize,
     table: &[u32],
-    lo: usize,
-    hi: usize,
+    runs: &[(usize, usize)],
     pool_k: &[f32],
     values: Values<'_>,
     shape: PoolShape,
@@ -130,44 +131,46 @@ fn attend_head(
     let mut max = f32::NEG_INFINITY;
     let mut sum = 0f32;
     let mut scores = [0f32; BLOCK_SIZE];
-    let mut pos = lo;
-    while pos < hi {
-        let end = hi.min((pos / BLOCK_SIZE + 1) * BLOCK_SIZE);
-        let n = end - pos;
-        let Some(first) = row_offset(table, pos, kvh, shape) else {
-            return;
-        };
-        let mut block_max = f32::NEG_INFINITY;
-        for (j, score) in scores.iter_mut().take(n).enumerate() {
-            let at = first + j * d;
-            let s = dot(q, &pool_k[at..at + d]) * scale;
-            *score = s;
-            if s > block_max {
-                block_max = s;
-            }
-        }
-        if block_max > max {
-            // Rescale what was accumulated under the old maximum.
-            let correction = (max - block_max).exp();
-            sum *= correction;
-            for a in acc.iter_mut() {
-                *a *= correction;
-            }
-            max = block_max;
-        }
-        for (j, &s) in scores.iter().take(n).enumerate() {
-            let p = (s - max).exp();
-            sum += p;
-            let at = first + j * d;
-            let row = match values {
-                Values::Pool(pool_v) => &pool_v[at..at + d],
-                Values::KeyPrefix(w) => &pool_k[at..at + w],
+    for &(lo, hi) in runs {
+        let mut pos = lo;
+        while pos < hi {
+            let end = hi.min((pos / BLOCK_SIZE + 1) * BLOCK_SIZE);
+            let n = end - pos;
+            let Some(first) = row_offset(table, pos, kvh, shape) else {
+                return;
             };
-            for (a, &v) in acc.iter_mut().zip(row) {
-                *a += p * v;
+            let mut block_max = f32::NEG_INFINITY;
+            for (j, score) in scores.iter_mut().take(n).enumerate() {
+                let at = first + j * d;
+                let s = dot(q, &pool_k[at..at + d]) * scale;
+                *score = s;
+                if s > block_max {
+                    block_max = s;
+                }
             }
+            if block_max > max {
+                // Rescale what was accumulated under the old maximum.
+                let correction = (max - block_max).exp();
+                sum *= correction;
+                for a in acc.iter_mut() {
+                    *a *= correction;
+                }
+                max = block_max;
+            }
+            for (j, &s) in scores.iter().take(n).enumerate() {
+                let p = (s - max).exp();
+                sum += p;
+                let at = first + j * d;
+                let row = match values {
+                    Values::Pool(pool_v) => &pool_v[at..at + d],
+                    Values::KeyPrefix(w) => &pool_k[at..at + w],
+                };
+                for (a, &v) in acc.iter_mut().zip(row) {
+                    *a += p * v;
+                }
+            }
+            pos = end;
         }
-        pos = end;
     }
     for (o, a) in out.iter_mut().zip(acc.iter()) {
         *o = a / sum;
@@ -203,7 +206,46 @@ pub(crate) fn attend_paged_rows(
     attend_rows(
         q,
         t,
-        range,
+        |i| [range(i)],
+        table,
+        pool_k,
+        Values::Pool(pool_v),
+        shape,
+        scale,
+    )
+}
+
+/// [`attend_paged_rows`] where row `i` attends to the positions of
+/// `runs[i]` (ascending, disjoint ranges; block-sparse attention). A row
+/// with one run computes what [`attend_paged_rows`] computes for its range,
+/// bit for bit.
+///
+/// # Errors
+///
+/// As [`attend_paged_rows`], and a row without runs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one attention call's inputs; a struct would only rename them"
+)]
+pub(crate) fn attend_paged_runs(
+    q: &[f32],
+    t: usize,
+    runs: &[Vec<(usize, usize)>],
+    table: &[u32],
+    pool_k: &[f32],
+    pool_v: &[f32],
+    shape: PoolShape,
+    scale: f32,
+) -> candle_core::Result<Vec<f32>> {
+    if runs.len() != t || runs.iter().any(Vec::is_empty) {
+        return Err(candle_core::Error::msg(
+            "attention: every row needs at least one position run",
+        ));
+    }
+    attend_rows(
+        q,
+        t,
+        |i| runs[i].as_slice(),
         table,
         pool_k,
         Values::Pool(pool_v),
@@ -241,7 +283,7 @@ pub(crate) fn attend_latent_rows(
     attend_rows(
         q,
         t,
-        range,
+        |i| [range(i)],
         table,
         pool,
         Values::KeyPrefix(v_width),
@@ -254,10 +296,10 @@ pub(crate) fn attend_latent_rows(
     clippy::too_many_arguments,
     reason = "one attention call's inputs; a struct would only rename them"
 )]
-fn attend_rows(
+fn attend_rows<R: AsRef<[(usize, usize)]>>(
     q: &[f32],
     t: usize,
-    range: impl Fn(usize) -> (usize, usize) + Sync,
+    runs: impl Fn(usize) -> R + Sync,
     table: &[u32],
     pool_k: &[f32],
     values: Values<'_>,
@@ -277,8 +319,9 @@ fn attend_rows(
         Values::KeyPrefix(_) => pool_k.len(),
     };
     for i in 0..t {
-        let (lo, hi) = range(i);
-        check_range(table, lo, hi, pool_len, shape)?;
+        for &(lo, hi) in runs(i).as_ref() {
+            check_range(table, lo, hi, pool_len, shape)?;
+        }
     }
     let vw = values.width(d);
     let group = n_head / n_kv_head;
@@ -289,13 +332,11 @@ fn attend_rows(
         || vec![0f32; vw],
         |acc, job, slot| {
             let (row, head) = (job / n_head, job % n_head);
-            let (lo, hi) = range(row);
             attend_head(
                 &q[job * d..(job + 1) * d],
                 head / group,
                 table,
-                lo,
-                hi,
+                runs(row).as_ref(),
                 pool_k,
                 values,
                 shape,

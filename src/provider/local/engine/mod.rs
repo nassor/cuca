@@ -662,6 +662,15 @@ impl Engine {
             )));
         }
         stage::check_stages(&hp, config, file_arch)?;
+        if hp.behavior.gated_residual
+            && config.device != LocalDevice::Cpu
+            && config.kv_export.is_some()
+        {
+            return Err(CucaError::Config(format!(
+                "K/V transfer of `{}` is available on the CPU only",
+                hp.arch.name()
+            )));
+        }
         // Tiered experts make a prefill step's cost the experts it touches, so
         // a model that can run big steps does (`prefill_rows`).
         let tiered = matches!(config.experts, super::ExpertPlacement::Tiered(_));
@@ -2656,6 +2665,26 @@ mod tests {
         );
     }
 
+    /// `qwen4exp` (n-gram history, index rows, gated streams): a prompt that
+    /// shares three blocks with an earlier one starts from the snapshot
+    /// there and replies as a cold engine does.
+    #[test]
+    fn a_qwen4_prefix_hit_matches_a_cold_prefill() {
+        use crate::provider::local::model::tiny::{TinyQwen4, write_qwen4};
+        let model = write_qwen4(&TinyQwen4::default());
+        let mut warm = engine(&model, 96, 0.0, None);
+        let first = long_prompt(50);
+        let a = run(&mut warm, &first, Some(4));
+        assert_eq!(usage(&a), (0, 50));
+        let mut second = first[..48].to_vec();
+        second.extend([14, 15, 13, 12, 11]);
+        let b = run(&mut warm, &second, Some(5));
+        assert_eq!(usage(&b), (48, 5));
+        let cold = run(&mut engine(&model, 96, 0.0, None), &second, Some(5));
+        assert_eq!(usage(&cold), (0, 53));
+        assert_eq!(text(&b), text(&cold));
+    }
+
     #[test]
     fn hybrid_engine_recovers_from_a_failed_request() {
         let model = write_qwen35(&TinyQwen35::default());
@@ -2731,6 +2760,37 @@ mod tests {
         if accepts {
             assert!(accepted > 0, "some drafts were accepted and rolled forward");
         }
+    }
+
+    /// `qwen4exp`: the in-trunk head reads the residual stream, keeps index
+    /// rows of its own and attends sparsely once its cache passes the dense
+    /// bound; drafting never changes greedy output and the head stays one
+    /// pair behind the trunk's cache.
+    #[test]
+    fn qwen4_in_trunk_head_equals_plain_greedy() {
+        use crate::provider::local::model::tiny::{TinyQwen4, write_qwen4};
+        let model = write_qwen4(&TinyQwen4::default());
+        let prompts: [&[u32]; 3] = [&PROMPT, &[2, 9, 9, 9, 10], &[2, 13, 12, 11, 10, 9, 13]];
+        let (mut drafted, mut longest) = (0, 0);
+        for k in [1usize, 3, 8] {
+            for prompt in prompts {
+                let mut plain = engine(&model, 96, 0.0, None);
+                let mut spec = engine_in_trunk(&model, 96, 0.0, None, k, 1);
+                let expected = run(&mut plain, prompt, Some(60));
+                let got = run(&mut spec, prompt, Some(60));
+                let what = format!("k {k}, prompt {prompt:?}");
+                assert_same_reply(&got, &expected, &what);
+                assert_eq!(spec.last_ids, plain.last_ids, "{what}");
+                assert_eq!(head_len(&spec), spec.last_ids.len() - 1, "{what}");
+                drafted += spec.stats.snapshot().drafted;
+                longest = longest.max(spec.last_ids.len());
+            }
+        }
+        assert!(drafted > 0, "the head proposed tokens");
+        assert!(
+            longest > 16,
+            "a head cache passed the dense bound ({longest})"
+        );
     }
 
     /// A token budget that runs out inside a speculative round caches exactly
@@ -4564,6 +4624,10 @@ mod tests {
             ..TinyDeepseek41::default()
         });
         imported_prefix_equals_local_prefill("deepseek41", &ds41, 128, 100);
+        let qwen4 = crate::provider::local::model::tiny::write_qwen4(
+            &crate::provider::local::model::tiny::TinyQwen4::default(),
+        );
+        imported_prefix_equals_local_prefill("qwen4exp", &qwen4, 96, 80);
     }
 
     /// A second import carries only what the first left: `from` is what the
@@ -5011,6 +5075,15 @@ mod tests {
         for &cut in &cuts {
             chain_equals_whole_with("deepseek41", &deepseek, 96, &[cut], &prompts, true);
         }
+
+        let qwen4 = crate::provider::local::model::tiny::write_qwen4(
+            &crate::provider::local::model::tiny::TinyQwen4::default(),
+        );
+        let (_, cuts) = cuts_of(&qwen4);
+        let prompts = [long_prompt(40), long_prompt(40), long_prompt(33)];
+        for &cut in &cuts {
+            chain_equals_whole_with("qwen4exp", &qwen4, 96, &[cut], &prompts, true);
+        }
     }
 
     /// A step costs one call per remote stage: the restore a hybrid model's
@@ -5257,17 +5330,24 @@ mod tests {
             &[2, 12, 10, 14, 13, 11, 9, 15, 10, 12, 14, 11],
         ];
         let hybrid = write_qwen35(&TinyQwen35::default());
+        let qwen4 = crate::provider::local::model::tiny::write_qwen4(
+            &crate::provider::local::model::tiny::TinyQwen4::default(),
+        );
         for what in [
             "eagle",
             "in-trunk",
             "in-trunk hybrid",
             "in-trunk hybrid, 2 workers",
+            "in-trunk qwen4",
+            "in-trunk qwen4, 2 workers",
         ] {
             let (file, drafter_file, workers) = match what {
                 "eagle" => (&mistral, &eagle_file, 1),
                 "in-trunk" => (&attention, &attention, 1),
                 "in-trunk hybrid" => (&hybrid, &hybrid, 1),
-                _ => (&hybrid, &hybrid, 2),
+                "in-trunk hybrid, 2 workers" => (&hybrid, &hybrid, 2),
+                "in-trunk qwen4" => (&qwen4, &qwen4, 1),
+                _ => (&qwen4, &qwen4, 2),
             };
             let (_, cuts) = cuts_of(file);
             let bounds = &cuts[..workers];
@@ -5336,7 +5416,7 @@ mod tests {
             // node does, and EAGLE must accept some.
             assert_eq!(accepted, single_accepted, "{what}");
             assert!(
-                accepted > 0 || what == "in-trunk",
+                accepted > 0 || what.starts_with("in-trunk qwen4") || what == "in-trunk",
                 "{what}: some drafts were accepted"
             );
         }
@@ -5506,10 +5586,14 @@ mod tests {
             ..TinyQwen35::default()
         });
         let hyper = write_deepseek41(&TinyDeepseek41::default());
+        let qwen4 = crate::provider::local::model::tiny::write_qwen4(
+            &crate::provider::local::model::tiny::TinyQwen4::default(),
+        );
         for (what, file, context) in [
             ("qwen35", &qwen, 128),
             ("qwen35, attention last", &attention_last, 128),
             ("deepseek41", &hyper, 32),
+            ("qwen4exp", &qwen4, 96),
         ] {
             let (_, cuts) = cuts_of(file);
             let cut_sets = [
@@ -5646,6 +5730,16 @@ mod tests {
         let prompts = [long_prompt(70), long_prompt(70)];
         for &cut in &cuts {
             chain_equals_whole("deepseek41", &deepseek, 96, &[cut], &prompts);
+        }
+
+        // Qwen4: gated streams, the n-gram history and the index rows.
+        let qwen4 = crate::provider::local::model::tiny::write_qwen4(
+            &crate::provider::local::model::tiny::TinyQwen4::default(),
+        );
+        let (_, cuts) = cuts_of(&qwen4);
+        let prompts = [long_prompt(40), long_prompt(40), long_prompt(33)];
+        for &cut in &cuts {
+            chain_equals_whole("qwen4exp", &qwen4, 96, &[cut], &prompts);
         }
     }
 

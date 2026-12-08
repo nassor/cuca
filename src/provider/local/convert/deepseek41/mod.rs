@@ -49,14 +49,11 @@ use super::gguf_writer::{GgufWriter, TensorSpec};
 use super::hf::CheckpointDir;
 use super::safetensors::Shards;
 use super::vocab;
-use super::{WRITE_BUFFER, cfg_err};
+use super::{HEADER_SLACK, WRITE_BUFFER, cfg_err, preflight};
 use crate::error::CucaError;
 use crate::provider::local::gguf::{SplitName, Value};
 use crate::provider::local::tokenizer::Tokenizer;
 use crate::provider::local::{ConvertConfig, DownloadProgressCallback, download, download::report};
-
-/// Slack on top of the tensor data for the metadata and the GGUF headers.
-const HEADER_SLACK: u64 = 256 << 20;
 
 /// The path of part `no` of `count` of the split set whose nominal single-file
 /// path is `out` (`model-q8_0.gguf` -> `model-q8_0-00002-of-00003.gguf`).
@@ -127,38 +124,6 @@ fn prepare(ck: &CheckpointDir, convert: ConvertConfig, role: Role) -> Result<Pre
         Role::Drafter => meta::drafter_kv(&config, &name, convert.quant, vocab.kv)?,
     };
     Ok(Prepared { shards, plan, kv })
-}
-
-/// Free bytes of the volume holding `dir`, if the platform can tell.
-fn available_space(dir: &Path) -> Option<u64> {
-    fs4::available_space(dir).ok()
-}
-
-/// Fail before writing when `dir` cannot hold `need` bytes.
-///
-/// # Errors
-///
-/// [`CucaError::Config`] naming the sizes and what to change.
-fn preflight(dir: &Path, need: u64, what: &str) -> Result<(), CucaError> {
-    std::fs::create_dir_all(dir)?;
-    let Some(free) = available_space(dir) else {
-        return Ok(());
-    };
-    check_space(free, need, dir, what)
-}
-
-fn check_space(free: u64, need: u64, dir: &Path, what: &str) -> Result<(), CucaError> {
-    if free >= need {
-        return Ok(());
-    }
-    let gb = |b: u64| b as f64 / 1e9;
-    Err(cfg_err(format!(
-        "converting {what} writes {:.1} GB into `{}`, which has {:.1} GB free; free {:.1} GB more, choose another cache directory, or convert with a smaller precision (`ConvertConfig::quant`, `engram_quant: q4_0` halves the Engram table)",
-        gb(need),
-        dir.display(),
-        gb(free),
-        gb(need - free)
-    )))
 }
 
 /// The conversion of the backbone to the nominal path `out` (see the module
@@ -346,35 +311,5 @@ mod tests {
             part_path(engram, 1, 3).file_name().and_then(|n| n.to_str()),
             Some("model-q8_0-engram-q4_0-00001-of-00003.gguf")
         );
-    }
-
-    #[test]
-    fn too_little_space_is_refused_with_the_sizes() {
-        let dir = Path::new("cache");
-        assert!(check_space(10, 10, dir, "x").is_ok());
-        let e = check_space(100_000_000_000, 298_000_000_000, dir, "DeepSeek-V4.1")
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("298.0 GB") && e.contains("100.0 GB free"), "{e}");
-        assert!(
-            e.contains("198.0 GB more") && e.contains("engram_quant"),
-            "{e}"
-        );
-    }
-
-    #[test]
-    fn the_free_space_of_the_output_volume_is_read_and_enforced() {
-        let dir = super::super::safetensors::tests::temp_dir("space");
-        let free = available_space(&dir).expect("this platform reports free space");
-        assert!(free > 0);
-        assert!(preflight(&dir, 1, "a test model").is_ok());
-        let e = preflight(&dir, u64::MAX, "a test model")
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("a test model") && e.contains("GB free"), "{e}");
-        // The directory is created when it is missing.
-        let nested = dir.join("a").join("b");
-        assert!(preflight(&nested, 1, "x").is_ok() && nested.is_dir());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

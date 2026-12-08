@@ -41,7 +41,7 @@ use candle_nn::rotary_emb::{rope, rope_i};
 use super::arch::Act;
 use super::csa::Gating;
 use super::delta::{DeltaCell, DeltaKernel, DeltaState, Rows};
-use super::engram;
+use super::engram::{self, RowSource};
 use super::layout::{Ffn, LayerLayout, Qkv, ffn_norm_part, name, tensor_info};
 use super::moe::Routing;
 use super::moe::{route, route_with};
@@ -51,7 +51,7 @@ use super::paged::{BLOCK_SIZE, BlockTable, KvLayout, Sizing};
 use super::params::{DeltaSpec, Hparams, LayerSpec, MlaSpec, MoeSpec};
 use super::qmm::QmmWeight;
 use super::quant::{RowTable, TokenEmbedding, dequant_row};
-use super::rope::RopeKind;
+use super::rope::{CosSin, RopeKind};
 use super::split::{Carry, LayerRange, MirrorRows, Part, StageOut, passes};
 use super::tier::{BuildFn, ExpertSlice, ExpertStore, LayerExperts, TierShared, add};
 use super::{
@@ -67,6 +67,7 @@ pub(crate) mod dspark;
 mod dspark_tests;
 mod dspine;
 mod eagle;
+mod gated;
 #[cfg(test)]
 mod gemma4_moe_tests;
 mod head;
@@ -83,8 +84,14 @@ pub(super) fn without_qdq<R>(f: impl FnOnce() -> R) -> R {
     hyper::without_qdq(f)
 }
 mod mla;
+mod ngram;
 pub(super) mod paged_attn;
 mod pairs;
+mod qsa;
+#[cfg(test)]
+mod qwen4_real_tests;
+#[cfg(test)]
+mod qwen4_tests;
 #[cfg(test)]
 mod tier_tests;
 mod transfer;
@@ -294,6 +301,9 @@ struct AttnWeights {
     /// ([`Behavior::attn_gate_tensor`](super::arch::Behavior)).
     gate: Option<Box<QMatMul>>,
     wo: Linear,
+    /// The block-sparse selection's indexer
+    /// ([`Behavior::sparse_attention`](super::arch::Behavior)).
+    indexer: Option<Box<qsa::Indexer>>,
 }
 
 /// Multi-head latent attention weights of one layer (Mistral Small 4).
@@ -585,20 +595,17 @@ struct PleLayer {
     post_norm: Tensor,
 }
 
-/// Gated delta-net weights of one layer: the five projections and, in
+/// Gated delta-net weights of one layer: the projections and, in
 /// [`DeltaKernel`], the convolution, gate and norm parameters of its
 /// recurrence; each cell holds the recurrent state of one sequence slot and
 /// its rollback record.
 struct DeltaWeights {
     kernel: DeltaKernel,
-    /// `attn_qkv`: the convolution inputs `[q | k | v]`.
-    qkv: QMatMul,
-    /// `attn_gate`: the output gate `z`.
-    gate: QMatMul,
-    /// `ssm_beta`: the write strength logits.
-    beta: QMatMul,
-    /// `ssm_alpha`: the decay logits.
-    alpha: QMatMul,
+    /// `attn_qkv` and `attn_gate`: the convolution inputs `[q | k | v]` and
+    /// the output gate `z` (one `attn_qkv_gate` matrix or the two).
+    qkv_gate: gated::Pair,
+    /// `ssm_beta` and `ssm_alpha`: the write strength and decay logits.
+    beta_alpha: gated::Pair,
     /// `ssm_out`.
     out: QMatMul,
     /// One cell per state slot, each behind a mutex because a layer runs on a
@@ -634,6 +641,12 @@ struct LayerWeights {
     out_scale: Option<f64>,
     /// The layer's hyper-connection sites.
     hc: Option<Box<hyper::HcLayer>>,
+    /// The layer's gated residual sites
+    /// ([`Behavior::gated_residual`](super::arch::Behavior)).
+    gated: Option<Box<gated::Layer>>,
+    /// The n-gram embedding the layer adds before its block
+    /// ([`Behavior::ngram_embd`](super::arch::Behavior)).
+    ngram: Option<Box<ngram::NgramLayer>>,
 }
 
 /// The weights a [`Behavior::dual_branch_moe`](super::arch::Behavior) layer
@@ -664,6 +677,16 @@ struct PleWeights {
 struct RopeTable {
     cos: Tensor,
     sin: Tensor,
+}
+
+/// What turns the residual stream into the rows the LM head reads.
+enum FinalNorm {
+    /// `output_norm`.
+    Rms(Tensor),
+    /// The head site of a gated-residual model (`output_hc_*`).
+    Gated(gated::Site),
+    /// A stage that ends before the last layer: no head.
+    Absent,
 }
 
 /// The key and value tensors of one contiguous K/V cache: the in-trunk
@@ -1174,7 +1197,7 @@ pub(crate) struct Transformer {
     /// One past the last layer it runs; `n_layer` unless it is an earlier
     /// stage.
     end: usize,
-    output_norm: Tensor,
+    final_norm: FinalNorm,
     /// `None` on a stage that ends before the last layer: its layers hand
     /// their output to the stage that holds the head.
     lm_head: Option<QMatMul>,
@@ -1188,6 +1211,15 @@ pub(crate) struct Transformer {
     /// The hyper-connection path's state: compressed-row pools, rotary
     /// tables, compressor state ([`Behavior::hyper_connections`](super::arch::Behavior)).
     hyper: Option<hyper::HyperModel>,
+    /// The index rows of every sparse-attention layer of the range
+    /// ([`Behavior::sparse_attention`](super::arch::Behavior)), indexed by
+    /// layer.
+    index: Vec<Option<Arc<KvLayer>>>,
+    /// Host copies of the rotary tables, for the indexer of a model with
+    /// sparse attention (empty otherwise).
+    host_ropes: Vec<CosSin>,
+    /// The n-gram embedding's table, when the range holds its layer.
+    table: Option<Arc<dyn RowSource>>,
     layout: KvLayout,
     /// One state slot per sequence the model can run at once (hybrid models
     /// only; empty otherwise).
@@ -1236,6 +1268,12 @@ pub(crate) enum Hidden {
     /// residual streams of what enters the layer (after its Engram lookup),
     /// the rows a multi-token drafter of that model reads.
     Layers(LayerSet),
+    /// The residual stream entering the final norm (or the head site of a
+    /// gated-residual model), every row of the call: `tokens *
+    /// stream_width()` floats. It changes nothing else: the logits `want`
+    /// selects are bit-equal to what `PostNorm` computes. The in-trunk head of
+    /// a gated-residual model reads these rows.
+    Residual,
 }
 
 /// A set of decoder layer indices (at most 128 layers), for
@@ -1322,6 +1360,8 @@ struct AttnCall<'a> {
     rope_start: usize,
     t: usize,
     kv: KvAccess<'a>,
+    /// The index rows of a sparse-attention layer.
+    index: Option<qsa::IndexAccess<'a>>,
 }
 
 /// What a stage's layers start from: the embedded tokens of the stage that
@@ -1620,7 +1660,25 @@ impl Transformer {
         } else {
             return Err(err("the token embedding table is missing"));
         };
-        let output_norm = loader.vector(name::OUTPUT_NORM, n_embd)?;
+        // A gated-residual model's head site is its only output norm; a
+        // stage without the head has none.
+        let final_norm = if hp.behavior.gated_residual {
+            if heads {
+                FinalNorm::Gated(gated::load_head_site(
+                    &mut loader,
+                    &hp,
+                    [
+                        name::OUTPUT_HC_NORM,
+                        name::OUTPUT_HC_DOWN,
+                        name::OUTPUT_HC_UP,
+                    ],
+                )?)
+            } else {
+                FinalNorm::Absent
+            }
+        } else {
+            FinalNorm::Rms(loader.vector(name::OUTPUT_NORM, n_embd)?)
+        };
 
         // Only the stage that embeds computes the per-layer inputs; the
         // stages after it receive them.
@@ -1657,6 +1715,7 @@ impl Transformer {
         let mut layers = Vec::with_capacity(range.len());
         let mut kv_layers = Vec::with_capacity(hp.n_layer);
         let mut compressed = Vec::with_capacity(hp.n_layer);
+        let mut index = Vec::with_capacity(hp.n_layer);
         for (il, spec) in hp.layers.iter().enumerate() {
             let in_range = range.contains(il);
             // The pools of the layers the range reads from before it exist
@@ -1673,6 +1732,14 @@ impl Transformer {
                 ) {
                     (Some(c), Some(g)) => {
                         Some(KvLayer::compressed(c.row_width, kv_layout.blocks[g]))
+                    }
+                    _ => None,
+                },
+            );
+            index.push(
+                match (spec.qsa.filter(|_| in_range), kv_layout.csa_group[il]) {
+                    (Some(q), Some(g)) => {
+                        Some(KvLayer::compressed(q.row_width(), kv_layout.blocks[g]))
                     }
                     _ => None,
                 },
@@ -1699,17 +1766,29 @@ impl Transformer {
             None
         };
 
-        // The table opens only for a range that runs an Engram layer.
-        let engram_rows = match part.and_then(|p| p.engram.clone()) {
+        // The table opens only for a range that runs an Engram layer or the
+        // n-gram layer.
+        let rows = match part.and_then(|p| p.engram.clone()) {
             Some(shared) => Some(shared),
             None if hp
                 .engram
                 .as_ref()
-                .is_some_and(|es| es.layers.iter().any(|&il| range.contains(il))) =>
+                .is_some_and(|es| es.layers.iter().any(|&il| range.contains(il)))
+                || hp.ngram.as_ref().is_some_and(|ng| range.contains(ng.layer)) =>
             {
                 engram::open_table(content, &hp, engram)?
             }
             None => None,
+        };
+        let (engram_rows, table) = if hp.hyper.is_some() {
+            (rows, None)
+        } else {
+            (None, rows)
+        };
+        let host_ropes = if hp.behavior.sparse_attention {
+            rope_tables.clone()
+        } else {
+            Vec::new()
         };
         let hyper = hyper::HyperModel::new(
             &hp,
@@ -1723,6 +1802,9 @@ impl Transformer {
         for lw in &mut layers {
             if let Mixer::Delta(dw) = &mut lw.mixer {
                 dw.set_slots(sizing.max_sequences);
+            }
+            if let Some(ng) = &mut lw.ngram {
+                ng.set_slots(sizing.max_sequences);
             }
         }
         let passes = passes(&hp, range);
@@ -1738,12 +1820,15 @@ impl Transformer {
             layers,
             first: range.first,
             end: range.end,
-            output_norm,
+            final_norm,
             lm_head,
             nextn,
             ropes,
             kv: kv_layers,
             hyper,
+            index,
+            host_ropes,
+            table,
             layout: kv_layout,
             #[cfg(test)]
             solo,
@@ -1937,7 +2022,7 @@ impl Transformer {
         let hp = &self.hp;
         let rows: usize = segs.iter().map(|s| s.t).sum();
         let streams = self.hyper.as_ref().map_or(1, |hy| hy.spec.streams);
-        let width = streams * hp.n_embd;
+        let width = hp.stream_width();
         if carry.hidden.len() != rows * width {
             return Err(err(format!(
                 "the hidden state holds {} values for {rows} rows of {width}",
@@ -2056,7 +2141,7 @@ impl Transformer {
                         .ok_or_else(|| candle_core::Error::msg("the pre weights are missing"))?;
                     self.hyper_trunk_from(carry.hidden, pre, segs)?
                 } else {
-                    let x = Tensor::from_vec(carry.hidden, (1, rows, hp.n_embd), dev)?;
+                    let x = Tensor::from_vec(carry.hidden, (1, rows, hp.stream_width()), dev)?;
                     let ple = match (carry.per_layer, hp.ple_dim) {
                         (Some(values), Some(dim)) => {
                             Some(Tensor::from_vec(values, (1, rows, hp.n_layer, dim), dev)?)
@@ -2101,15 +2186,12 @@ impl Transformer {
         }))
     }
 
-    /// Copies of the recurrent state of every delta-net layer for `slot`
-    /// (after its last forward call); `None` for an attention-only model or a
-    /// slot out of range.
+    /// Copies of the recurrent state of every recurrent cell for `slot`
+    /// (after its last forward call; [`Transformer::state_cells`] order);
+    /// `None` for an attention-only model or a slot out of range.
     pub(crate) fn snapshot(&self, slot: usize) -> Option<Vec<DeltaState>> {
-        (self.hybrid && slot < self.slots.len()).then(|| {
-            self.delta_layers()
-                .map(|dw| dw.with_cell(slot, |cell| cell.snapshot()))
-                .collect()
-        })
+        (self.hybrid && slot < self.slots.len())
+            .then(|| self.state_cells().map(|c| c.snapshot(slot)).collect())
     }
 
     /// The block pools' layout: groups and blocks per group.
@@ -2267,7 +2349,6 @@ impl Transformer {
         }
         let run = || -> candle_core::Result<(Vec<f32>, Vec<f32>)> {
             let dev = &Device::Cpu;
-            let eps = hp.eps as f32;
             let input = Tensor::from_vec(input.to_vec(), (1, 1, input.len()), dev)?;
             let mut x = nextn.pre.forward(&input)?;
             for il in 0..hp.n_layer {
@@ -2285,7 +2366,7 @@ impl Transformer {
                 };
                 x = self.layer(il, &x, None, &[seg], Some((ext, len)))?;
             }
-            let normed = rms(&x, &self.output_norm, eps)?;
+            let normed = self.final_rows(&x)?;
             let logits = self.head(&normed)?;
             let next_hidden = nextn.post.forward(&normed)?;
             Ok((
@@ -2340,8 +2421,12 @@ impl Transformer {
         }
         match state.verify {
             Some((first, rows)) if len >= first && len < first + rows => {
-                for dw in self.delta_layers() {
-                    dw.restore_prefix(slot, len - first);
+                let restored = self
+                    .state_cells()
+                    .all(|c| c.restore_prefix(slot, len - first));
+                if !restored {
+                    self.reset_slot(slot);
+                    return 0;
                 }
                 self.slots[slot].len = len;
                 len
@@ -2353,7 +2438,7 @@ impl Transformer {
         }
     }
 
-    /// Make `snapshot` (one [`DeltaState`] per delta-net layer, from a
+    /// Make `snapshot` (one [`DeltaState`] per recurrent cell, from a
     /// [`Forward`] that took it) the state of `slot`, which then sits at
     /// position `len`.
     ///
@@ -2367,13 +2452,16 @@ impl Transformer {
         snapshot: &[DeltaState],
         len: usize,
     ) -> Result<(), CucaError> {
-        if slot >= self.slots.len() || snapshot.len() != self.delta_layers().count() {
+        if slot >= self.slots.len()
+            || snapshot.len() != self.state_cells().count()
+            || !self.state_cells().zip(snapshot).all(|(c, s)| c.fits(s))
+        {
             return Err(err(
                 "the snapshot does not fit this model's recurrent state",
             ));
         }
-        for (dw, state) in self.delta_layers().zip(snapshot) {
-            dw.with_cell(slot, |cell| cell.load(state));
+        for (cell, state) in self.state_cells().zip(snapshot) {
+            cell.load(slot, state);
         }
         self.slots[slot] = Slot { len, verify: None };
         Ok(())
@@ -2397,10 +2485,24 @@ impl Transformer {
     }
 
     /// The delta-net layers' weights and state.
+    #[cfg(test)]
     fn delta_layers(&self) -> impl Iterator<Item = &DeltaWeights> {
         self.layers.iter().filter_map(|l| match &l.mixer {
             Mixer::Delta(dw) => Some(dw.as_ref()),
             Mixer::Attention(_) | Mixer::Mla(_) | Mixer::Csa(_) => None,
+        })
+    }
+
+    /// Every recurrent cell of the layers this model holds, ascending by
+    /// layer, a layer's n-gram cell before its delta-net cell: the order of
+    /// a snapshot.
+    fn state_cells(&self) -> impl Iterator<Item = Cell<'_>> {
+        self.layers.iter().flat_map(|l| {
+            let delta = match &l.mixer {
+                Mixer::Delta(dw) => Some(Cell::Delta(dw)),
+                Mixer::Attention(_) | Mixer::Mla(_) | Mixer::Csa(_) => None,
+            };
+            l.ngram.as_deref().map(Cell::Ngram).into_iter().chain(delta)
         })
     }
 
@@ -2413,8 +2515,8 @@ impl Transformer {
         if !self.hybrid || slot >= self.slots.len() {
             return;
         }
-        for dw in self.delta_layers() {
-            dw.with_cell(slot, DeltaCell::reset);
+        for cell in self.state_cells() {
+            cell.reset(slot);
         }
         self.slots[slot] = Slot::default();
     }
@@ -2439,6 +2541,11 @@ impl Transformer {
         let eps = hp.eps as f32;
         let t = embeddings.len() / hp.n_embd;
         let x = Tensor::from_vec(embeddings, (1, t, hp.n_embd), dev)?;
+        // A gated-residual stream starts as copies of the embedding.
+        let x = match hp.gated {
+            Some(g) => x.repeat((1, 1, g.streams))?,
+            None => x,
+        };
 
         // Gemma 4 per-layer inputs: projected embeddings merged with the
         // token-identity rows, `(ctx + tok) / sqrt(2)`.
@@ -2499,7 +2606,6 @@ impl Transformer {
         segs: &[Seg<'_>],
     ) -> candle_core::Result<Vec<Forward>> {
         let hp = &self.hp;
-        let eps = hp.eps as f32;
 
         // The final norm runs over every row of a sequence that wants all
         // logits or every position's hidden row, else over its last row
@@ -2508,8 +2614,19 @@ impl Transformer {
         // pass: the head is the largest matrix of a small model.
         let mut outs: Vec<Forward> = (0..segs.len()).map(|_| Forward::default()).collect();
         for ((seg, layers), out) in segs.iter().zip(captured).zip(&mut outs) {
-            if matches!(seg.hidden, Hidden::Layers(_)) {
-                out.hidden = Some(interleave_rows(layers, seg.t, hp.n_embd));
+            match seg.hidden {
+                Hidden::Layers(_) => {
+                    let width = layers.first().map_or(hp.n_embd, |l| l.len() / seg.t);
+                    out.hidden = Some(interleave_rows(layers, seg.t, width));
+                }
+                Hidden::Residual => {
+                    out.hidden = Some(
+                        x.narrow(1, seg.offset, seg.t)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?,
+                    );
+                }
+                Hidden::None | Hidden::PostNorm | Hidden::PostNormAll => {}
             }
         }
         let mut parts = Vec::new();
@@ -2537,7 +2654,7 @@ impl Transformer {
             return Ok(outs);
         }
         let rows = Tensor::cat(&parts, 1)?.contiguous()?;
-        let normed = rms(&rows, &self.output_norm, eps)?;
+        let normed = self.final_rows(&rows)?;
         let mut logit_parts = Vec::new();
         // Per sequence: first logits row, row count.
         let mut spans = Vec::with_capacity(segs.len());
@@ -2632,14 +2749,65 @@ impl Transformer {
     ) -> candle_core::Result<Tensor> {
         let lw = &self.layers[il - self.first];
         let t = x.dim(1)?;
-        self.block(lw, x, ple.map(|p| (p, il)), t, |h| match &lw.mixer {
+        let mix = |h: &Tensor| match &lw.mixer {
             Mixer::Attention(aw) => self.attention_in(&self.attn_calls(il, segs, ext)?, aw, h),
             Mixer::Mla(mw) => self.mla_in(&self.attn_calls(il, segs, ext)?, mw, h),
             Mixer::Delta(dw) => dw.forward_segs(h, segs),
             Mixer::Csa(_) => Err(candle_core::Error::msg(
                 "a hyper-connection layer runs through `hyper_trunk`",
             )),
-        })
+        };
+        match &lw.gated {
+            Some(g) => self.block_gated(lw, g, x, Some(segs), mix),
+            None => self.block(lw, x, ple.map(|p| (p, il)), t, mix),
+        }
+    }
+
+    /// The block `lw` of a gated-residual model over the stream `x` `(1, t,
+    /// S * D)`: the n-gram term when the layer has one (`ngram` gives the
+    /// sequences; the prediction head passes `None`), then the mixer `mix`
+    /// and the FFN, each between its site's mix and write-back.
+    fn block_gated(
+        &self,
+        lw: &LayerWeights,
+        g: &gated::Layer,
+        x: &Tensor,
+        ngram: Option<&[Seg<'_>]>,
+        mix: impl FnOnce(&Tensor) -> candle_core::Result<Tensor>,
+    ) -> candle_core::Result<Tensor> {
+        let hp = &self.hp;
+        let spec = hp
+            .gated
+            .ok_or_else(|| candle_core::Error::msg("gated sites without a gated spec"))?;
+        let eps = hp.eps as f32;
+        let x = match (&lw.ngram, ngram) {
+            (Some(layer), Some(segs)) => self.ngram(layer, x, segs)?,
+            _ => x.clone(),
+        };
+        let (h, w) = g.attn.mix(&x, spec, eps)?;
+        let w = w.ok_or_else(|| candle_core::Error::msg("a block site without weights"))?;
+        let x = gated::combine(&x, &mix(&h)?, &w, spec)?;
+        let (f, w) = g.ffn.mix(&x, spec, eps)?;
+        let w = w.ok_or_else(|| candle_core::Error::msg("a block site without weights"))?;
+        gated::combine(&x, &lw.ffn.forward(&f, hp.act())?, &w, spec)
+    }
+
+    /// The final norm (or head site) over residual rows `(1, n, width)`.
+    fn final_rows(&self, rows: &Tensor) -> candle_core::Result<Tensor> {
+        let eps = self.hp.eps as f32;
+        match &self.final_norm {
+            FinalNorm::Rms(w) => rms(rows, w, eps),
+            FinalNorm::Gated(site) => {
+                let spec = self
+                    .hp
+                    .gated
+                    .ok_or_else(|| candle_core::Error::msg("a head site without a gated spec"))?;
+                Ok(site.mix(rows, spec, eps)?.0)
+            }
+            FinalNorm::Absent => Err(candle_core::Error::msg(
+                "this model holds the first layers only: no final norm",
+            )),
+        }
     }
 
     /// The block `lw` over `x` `(1, t, n_embd)`: the normed input goes
@@ -2802,6 +2970,19 @@ impl Transformer {
                         read_len: Some(len),
                     }
                 };
+                // A sparse-attention layer's index rows sit in the
+                // compressed group of its own layer.
+                let index = match (spec.qsa, self.index.get(il).and_then(Option::as_deref)) {
+                    (Some(_), Some(layer)) => {
+                        let table = self.layout.csa_group[il]
+                            .and_then(|g| seg.tables.get(g))
+                            .ok_or_else(|| {
+                                candle_core::Error::msg("the sequence has no index block table")
+                            })?;
+                        Some(qsa::IndexAccess::Paged { layer, table })
+                    }
+                    _ => None,
+                };
                 Ok(AttnCall {
                     spec,
                     offset: seg.offset,
@@ -2809,6 +2990,7 @@ impl Transformer {
                     rope_start: seg.start,
                     t: seg.t,
                     kv,
+                    index,
                 })
             })
             .collect()
@@ -2891,12 +3073,25 @@ impl Transformer {
         if let Some((k, v)) = &projected {
             self.store_kv(calls, aw, k, v)?;
         }
+        // A sparse-attention layer's selection: `None` for a call whose rows
+        // all attend densely.
+        let selection = match &aw.indexer {
+            Some(ix) => self.index_rows(calls, ix, h)?,
+            None => vec![None; calls.len()],
+        };
 
         let mut outs = calls
             .iter()
-            .map(|call| match calls {
-                [_] => self.attend_call(call, &q),
-                _ => self.attend_call(call, &q.narrow(2, call.offset, call.t)?),
+            .zip(&selection)
+            .map(|(call, runs)| {
+                let q = match calls {
+                    [_] => q.clone(),
+                    _ => q.narrow(2, call.offset, call.t)?,
+                };
+                match runs {
+                    Some(runs) => self.attend_runs(call, &q, runs),
+                    None => self.attend_call(call, &q),
+                }
             })
             .collect::<candle_core::Result<Vec<_>>>()?;
         let attn = if outs.len() == 1 {
@@ -3118,7 +3313,7 @@ fn load_layer(
     let blk = |part: &str| name::blk(il, part);
     let dense_ffn = hp.behavior.dual_branch_moe;
     let mixer = match (spec.delta(), spec.mla) {
-        (Some(delta), _) => Mixer::Delta(Box::new(load_delta(loader, hp, il, delta)?)),
+        (Some(delta), _) => Mixer::Delta(Box::new(load_delta(loader, hp, il, delta, layout)?)),
         (None, Some(mla)) => Mixer::Mla(Box::new(load_mla(loader, hp, il, spec, &mla)?)),
         (None, None) if hp.behavior.compressed_attention => {
             Mixer::Csa(Box::new(hyper::load_csa(loader, hp, il, spec)?))
@@ -3262,6 +3457,15 @@ fn load_layer(
         } else {
             None
         },
+        gated: if hp.behavior.gated_residual {
+            Some(Box::new(gated::load_layer_sites(loader, hp, il, layout)?))
+        } else {
+            None
+        },
+        ngram: match &hp.ngram {
+            Some(ng) if ng.layer == il => Some(Box::new(ngram::load(loader, hp, il)?)),
+            _ => None,
+        },
     })
 }
 
@@ -3351,6 +3555,16 @@ fn load_attention(
             None
         },
         wo: loader.linear(il, name::ATTN_OUTPUT, [n_embd, q_width], layout.biases.o)?,
+        indexer: match spec.qsa {
+            Some(q) => Some(Box::new(qsa::Indexer {
+                q_proj: loader.matmul(&blk(name::INDEXER_Q_PROJ), &[q.heads * q.dim, n_embd])?,
+                k_proj: loader.matmul(&blk(name::INDEXER_K_PROJ), &[q.dim, n_embd])?,
+                q_norm: loader.floats(&blk(name::INDEXER_Q_NORM), &[q.dim])?,
+                k_norm: loader.floats(&blk(name::INDEXER_K_NORM), &[q.dim])?,
+                spec: q,
+            })),
+            None => None,
+        },
     })
 }
 
@@ -3389,6 +3603,7 @@ fn load_delta(
     hp: &Hparams,
     il: usize,
     delta: &DeltaSpec,
+    layout: &LayerLayout,
 ) -> Result<DeltaWeights, CucaError> {
     let n_embd = hp.n_embd;
     let (nv, dv) = (delta.n_v_heads, delta.head_v_dim);
@@ -3404,18 +3619,86 @@ fn load_delta(
         loader.floats(&name::blk_bare(il, name::SSM_A), &[nv])?,
         loader.floats(&name::blk_bias(il, name::SSM_DT), &[nv])?,
     );
+    let blk = |part: &str| name::blk(il, part);
     Ok(DeltaWeights {
         kernel,
-        qkv: loader.matmul(&name::blk(il, name::ATTN_QKV), &[delta.conv_dim(), n_embd])?,
-        gate: loader.matmul(
-            &name::blk(il, name::ATTN_GATE),
-            &[delta.value_dim(), n_embd],
+        qkv_gate: gated::load_pair(
+            loader,
+            layout.qkv_gate_merged,
+            [
+                &blk(name::ATTN_QKV_GATE),
+                &blk(name::ATTN_QKV),
+                &blk(name::ATTN_GATE),
+            ],
+            [delta.conv_dim(), delta.value_dim()],
+            n_embd,
         )?,
-        beta: loader.matmul(&name::blk(il, name::SSM_BETA), &[nv, n_embd])?,
-        alpha: loader.matmul(&name::blk(il, name::SSM_ALPHA), &[nv, n_embd])?,
-        out: loader.matmul(&name::blk(il, name::SSM_OUT), &[n_embd, delta.value_dim()])?,
+        beta_alpha: gated::load_pair(
+            loader,
+            layout.beta_alpha_merged,
+            [
+                &blk(name::SSM_BETA_ALPHA),
+                &blk(name::SSM_BETA),
+                &blk(name::SSM_ALPHA),
+            ],
+            [nv, nv],
+            n_embd,
+        )?,
+        out: loader.matmul(&blk(name::SSM_OUT), &[n_embd, delta.value_dim()])?,
         cells: vec![Mutex::new(DeltaCell::new(delta))],
     })
+}
+
+/// One recurrent cell kind of a layer (see [`Transformer::state_cells`]).
+enum Cell<'a> {
+    Ngram(&'a ngram::NgramLayer),
+    Delta(&'a DeltaWeights),
+}
+
+impl Cell<'_> {
+    fn snapshot(&self, slot: usize) -> DeltaState {
+        match self {
+            Cell::Ngram(ng) => ng.with_cell(slot, |c| c.snapshot()),
+            Cell::Delta(dw) => dw.with_cell(slot, |c| c.snapshot()),
+        }
+    }
+
+    /// Whether `state` is a state of this cell.
+    fn fits(&self, state: &DeltaState) -> bool {
+        match self {
+            Cell::Ngram(ng) => ng.with_cell(0, |c| c.len()) == state.conv().len(),
+            Cell::Delta(dw) => {
+                let zero = DeltaState::zeros(dw.kernel.spec());
+                zero.bytes() == state.bytes() && zero.conv().len() == state.conv().len()
+            }
+        }
+    }
+
+    fn load(&self, slot: usize, state: &DeltaState) {
+        match self {
+            Cell::Ngram(ng) => ng.with_cell(slot, |c| c.load(state)),
+            Cell::Delta(dw) => dw.with_cell(slot, |c| c.load(state)),
+        }
+    }
+
+    fn reset(&self, slot: usize) {
+        match self {
+            Cell::Ngram(ng) => ng.with_cell(slot, super::ngram::NgramCell::reset),
+            Cell::Delta(dw) => dw.with_cell(slot, DeltaCell::reset),
+        }
+    }
+
+    /// Rebuild the state after the first `n` rows of the slot's recorded
+    /// call; `false` when the record does not hold them.
+    fn restore_prefix(&self, slot: usize, n: usize) -> bool {
+        match self {
+            Cell::Ngram(ng) => ng.with_cell(slot, |c| c.restore_prefix(n).is_ok()),
+            Cell::Delta(dw) => {
+                dw.restore_prefix(slot, n);
+                true
+            }
+        }
+    }
 }
 
 impl DeltaWeights {
@@ -3451,12 +3734,16 @@ impl DeltaWeights {
     /// all rows at once, the recurrence per sequence.
     fn forward_segs(&self, h: &Tensor, segs: &[Seg<'_>]) -> candle_core::Result<Tensor> {
         let t = h.dim(1)?;
-        let rows = |w: &QMatMul| -> candle_core::Result<Vec<f32>> {
-            w.forward(h)?.flatten_all()?.to_vec1::<f32>()
-        };
-        let mixed = rows(&self.qkv)?;
-        let z = rows(&self.gate)?;
-        let (beta, decay) = self.kernel.gates(&rows(&self.beta)?, &rows(&self.alpha)?);
+        let (mixed, z) = self.qkv_gate.forward(h)?;
+        let (mixed, z) = (
+            mixed.flatten_all()?.to_vec1::<f32>()?,
+            z.flatten_all()?.to_vec1::<f32>()?,
+        );
+        let (beta, alpha) = self.beta_alpha.forward(h)?;
+        let (beta, decay) = self.kernel.gates(
+            &beta.flatten_all()?.to_vec1::<f32>()?,
+            &alpha.flatten_all()?.to_vec1::<f32>()?,
+        );
         let spec = self.kernel.spec();
         let (cd, nv, vd) = (spec.conv_dim(), spec.n_v_heads, spec.value_dim());
         let mut out = vec![0.0f32; t * vd];
@@ -4109,6 +4396,9 @@ mod tests {
         let mut seqs: Vec<_> = (0..3).map(|_| pools.seq()).collect();
         let mut solo: Vec<Transformer> = (0..3).map(|_| load(model, 32)).collect();
         let mut lens = [0usize; 3];
+        // The tokens before each step (the n-gram layer of `qwen4exp` reads
+        // them).
+        let mut history: [Vec<u32>; 3] = Default::default();
         for (n, step) in steps.iter().enumerate() {
             for &(i, tokens, ..) in *step {
                 pools.reserve(&mut seqs[i], lens[i] + tokens.len()).unwrap();
@@ -4117,7 +4407,7 @@ mod tests {
                 rows: step
                     .iter()
                     .map(|&(i, tokens, want, hidden)| super::super::SeqRows {
-                        history: &[],
+                        history: &history[i],
                         tokens,
                         start_pos: lens[i],
                         tables: &seqs[i].tables,
@@ -4137,6 +4427,9 @@ mod tests {
                 assert_eq!(out.hidden, alone.hidden, "{what}: step {n}, sequence {i}");
                 lens[i] += tokens.len();
             }
+            for &(i, tokens, ..) in *step {
+                history[i].extend_from_slice(tokens);
+            }
         }
     }
 
@@ -4148,6 +4441,10 @@ mod tests {
         check_batched(&write_tiny_model(), "gemma4");
         check_batched(&write_gemma4_moe(&TinyGemma4Moe::default()), "gemma4 moe");
         check_batched(&write_qwen35(&TinyQwen35::default()), "qwen35");
+        check_batched(
+            &super::super::tiny::write_qwen4(&super::super::tiny::TinyQwen4::default()),
+            "qwen4exp",
+        );
     }
 
     #[test]

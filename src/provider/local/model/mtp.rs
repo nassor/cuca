@@ -707,6 +707,7 @@ impl Drafter {
         match self {
             Self::Dflash(net, _) => Some(Hidden::Layers(net.features())),
             Self::Dspark(net, _) => Some(Hidden::Layers(net.features())),
+            Self::InTrunk(head, _) => head.features(),
             _ => None,
         }
     }

@@ -188,6 +188,7 @@ impl Pre {
                 words(QWEN2_STAGES, false, false)
             }
             "qwen35" => words(QWEN35_STAGES, false, false),
+            "qwen4" => words(QWEN35_STAGES, true, false),
             "gpt-2" | "gigachat" | "a.x-4.0" | "mellum" | "modern-bert" | "olmo" | "trillion"
             | "granite-docling" | "exaone4" => words(GPT2_STAGES, false, false),
             "starcoder" | "refact" | "command-r" | "exaone" | "mellum2" => {

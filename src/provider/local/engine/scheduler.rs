@@ -2077,6 +2077,12 @@ mod tests {
                 ..TinyQwen35::default()
             }),
         ));
+        models.push((
+            "qwen4exp",
+            crate::provider::local::model::tiny::write_qwen4(
+                &crate::provider::local::model::tiny::TinyQwen4::default(),
+            ),
+        ));
         for (name, model) in &models {
             let prompts = [prompt(18, 0), prompt(35, 2), prompt(9, 4)];
             let mut e = engine_sized(model, 96, 0.0, None, 3, None);

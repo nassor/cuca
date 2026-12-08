@@ -169,6 +169,7 @@ impl EagleHead {
                 table: &self.table,
                 read_len: None,
             },
+            index: None,
         }
     }
 }

@@ -18,7 +18,8 @@
 //! - [`deepseek41`]: DeepSeek-V4.1, whose FP8 32x32 / FP4 / Engram checkpoint
 //!   has its own planner and streaming writers and converts to a split set
 //!   (and its DSpark drafter to a `dflash` file); [`engram`] holds the
-//!   numpy-compatible hash constants of its Engram layers.
+//!   numpy-compatible hash constants of its Engram layers;
+//! - [`qwen4`]: the tensors and `ple.*` keys Qwen4 adds to the Qwen 3.5 rules.
 //!
 //! The header (metadata plus every tensor's name, shape and type) is known
 //! before any weight is read, so the writer streams. A tensor that needs no
@@ -48,8 +49,11 @@ mod oracle_ds41;
 #[cfg(test)]
 mod oracle_local;
 #[cfg(test)]
+mod oracle_qwen4;
+#[cfg(test)]
 mod quant_e2e;
 pub(crate) mod quantmix;
+mod qwen4;
 mod refquant;
 pub(crate) mod safetensors;
 pub(crate) mod spm;
@@ -67,7 +71,7 @@ use sha2::{Digest, Sha256};
 
 use self::arch::ConvArch;
 pub(crate) use self::deepseek41::plan::Role;
-use self::gguf_writer::GgufWriter;
+use self::gguf_writer::{Dtype, GgufWriter};
 use self::hf::CheckpointDir;
 use self::safetensors::Shards;
 use self::tensors::Plan;
@@ -83,6 +87,52 @@ fn cfg_err(msg: impl Into<String>) -> CucaError {
 
 /// Write buffer of the output file.
 const WRITE_BUFFER: usize = 1 << 20;
+
+/// Slack on top of the tensor data for the metadata and the GGUF headers.
+const HEADER_SLACK: u64 = 256 << 20;
+
+/// The storage type of an n-gram (Engram) table under `quant`.
+fn engram_dtype(quant: EngramQuant) -> Dtype {
+    match quant {
+        EngramQuant::Q8_0 => Dtype::Q8_0,
+        EngramQuant::Q4_0 => Dtype::Q4_0,
+        EngramQuant::Bf16 => Dtype::Bf16,
+    }
+}
+
+/// Free bytes of the volume holding `dir`, if the platform can tell.
+fn available_space(dir: &Path) -> Option<u64> {
+    fs4::available_space(dir).ok()
+}
+
+/// Fail before writing when `dir` (created when missing) cannot hold `need`
+/// bytes of the conversion of `what`; a platform that cannot report free
+/// space skips the check.
+///
+/// # Errors
+///
+/// [`CucaError::Config`] naming the sizes and what to change.
+fn preflight(dir: &Path, need: u64, what: &str) -> Result<(), CucaError> {
+    std::fs::create_dir_all(dir)?;
+    let Some(free) = available_space(dir) else {
+        return Ok(());
+    };
+    check_space(free, need, dir, what)
+}
+
+fn check_space(free: u64, need: u64, dir: &Path, what: &str) -> Result<(), CucaError> {
+    if free >= need {
+        return Ok(());
+    }
+    let gb = |b: u64| b as f64 / 1e9;
+    Err(cfg_err(format!(
+        "converting {what} writes {:.1} GB into `{}`, which has {:.1} GB free; free {:.1} GB more, choose another cache directory, or convert with a smaller precision (`ConvertConfig::quant`, `engram_quant: q4_0` halves an Engram or n-gram table)",
+        gb(need),
+        dir.display(),
+        gb(free),
+        gb(need - free)
+    )))
+}
 
 /// Where the converted GGUF of `source` under `convert` lives under `cache_dir`:
 /// `<cache>/converted/<repo / as -->/<revision>/model-<quant>.gguf` for a
@@ -253,7 +303,7 @@ pub(crate) fn convert_set(
         };
     }
     write_atomically(out, |partial| {
-        convert_locked(checkpoint, partial, convert.quant, progress)
+        convert_locked(checkpoint, partial, convert, progress)
     })?;
     Ok(out.to_path_buf())
 }
@@ -285,7 +335,8 @@ pub(crate) fn write_atomically(
 /// Stream the GGUF file `partial`: the metadata `kv`, then every plan's
 /// tensor read from `shards`, stored as [`quantmix::assign`] chooses for
 /// `quant` and `info`. `progress` receives the plans written so far and their
-/// count.
+/// count. Before anything is written, the volume of `partial` must hold the
+/// tensors' bytes ([`preflight`], naming the model by `general.name`).
 pub(super) fn write_plans(
     partial: &Path,
     kv: &[(String, Value)],
@@ -303,6 +354,20 @@ pub(super) fn write_plans(
     let info = quantmix::ModelInfo { n_layer, ..*info };
     let dtypes = quantmix::assign(plans, quant, &info)?;
     let specs: Vec<_> = plans.iter().zip(dtypes).map(|(p, d)| p.spec(d)).collect();
+    let bytes: u64 = specs.iter().map(|s| s.byte_len() as u64).sum();
+    let what = kv
+        .iter()
+        .find(|(k, _)| k == "general.name")
+        .and_then(|(_, v)| match v {
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap_or("the model");
+    preflight(
+        partial.parent().unwrap_or(Path::new(".")),
+        bytes + HEADER_SLACK,
+        what,
+    )?;
     let file = File::create(partial)?;
     let mut writer = GgufWriter::start(BufWriter::with_capacity(WRITE_BUFFER, file), kv, &specs)?;
     let total = plans.len() as u64;
@@ -320,9 +385,10 @@ pub(super) fn write_plans(
 fn convert_locked(
     ck: &CheckpointDir,
     partial: &Path,
-    quant: WeightQuant,
+    convert: ConvertConfig,
     progress: Option<&DownloadProgressCallback>,
 ) -> Result<(), CucaError> {
+    let quant = convert.quant;
     // A DFlash drafter checkpoint has its own tensor set, no tokenizer and no
     // `ConvArch`: it converts on its own path.
     if dflash::is_dflash(&ck.config) {
@@ -331,12 +397,15 @@ fn convert_locked(
     let arch = ConvArch::from_config(&ck.config)?;
     let hp = config::Hp::new(&ck.config)?.with_defaults(arch);
     let shards = Shards::open(&ck.shards)?;
-    let n_mtp = if arch.is_qwen35() {
+    let n_mtp = if arch.is_qwen_hybrid() {
         tensors::mtp_blocks(&shards)
     } else {
         0
     };
-    let meta = config::build(arch, &hp, &model_name(&ck.dir), quant, n_mtp)?;
+    let mut meta = config::build(arch, &hp, &model_name(&ck.dir), quant, n_mtp)?;
+    if arch == ConvArch::Qwen4Exp {
+        meta.kv.extend(qwen4::ple_kv(&hp, &shards)?);
+    }
     let vocab = vocab::build(arch, ck, &hp)?;
     // Gemma 3 and 4 drop the embedding rows past the real vocabulary.
     let n_vocab = vocab
@@ -374,6 +443,8 @@ fn convert_locked(
     };
     let info = quantmix::ModelInfo {
         llama_70b,
+        // Qwen4's n-gram table is stored like DeepSeek-V4.1's Engram table.
+        table: (arch == ConvArch::Qwen4Exp).then(|| engram_dtype(convert.engram_quant)),
         ..Default::default()
     };
     write_plans(partial, &kv, &plans, &shards, (quant, &info), progress)
@@ -448,5 +519,35 @@ mod tests {
             .join(&rev);
         assert_eq!(model_name(&dir), "Qwen3-0.6B");
         assert_eq!(model_name(Path::new("some/My Model")), "My Model");
+    }
+
+    #[test]
+    fn too_little_space_is_refused_with_the_sizes() {
+        let dir = Path::new("cache");
+        assert!(check_space(10, 10, dir, "x").is_ok());
+        let e = check_space(100_000_000_000, 298_000_000_000, dir, "DeepSeek-V4.1")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("298.0 GB") && e.contains("100.0 GB free"), "{e}");
+        assert!(
+            e.contains("198.0 GB more") && e.contains("engram_quant"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_free_space_of_the_output_volume_is_read_and_enforced() {
+        let dir = safetensors::tests::temp_dir("space");
+        let free = available_space(&dir).expect("this platform reports free space");
+        assert!(free > 0);
+        assert!(preflight(&dir, 1, "a test model").is_ok());
+        let e = preflight(&dir, u64::MAX, "a test model")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("a test model") && e.contains("GB free"), "{e}");
+        // The directory is created when it is missing.
+        let nested = dir.join("a").join("b");
+        assert!(preflight(&nested, 1, "x").is_ok() && nested.is_dir());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

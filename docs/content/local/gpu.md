@@ -108,9 +108,10 @@ Other load errors are on [Limits and errors](@/local/limits-and-errors.md).
 ## What runs on the GPU
 
 - Every supported model architecture runs on the GPU, except the Gemma 4 mixture of experts (26B-A4B). It runs on the CPU only, and a GPU load of it fails with a `CucaError::Provider`.
-- The Gemma 4 assistant drafter runs on the GPU. The Qwen 3.5 in-trunk head, EAGLE, DFlash and DSpark drafters are CPU only. See [Speculative decoding](@/local/drafting.md).
+- The Gemma 4 assistant drafter runs on the GPU. The in-trunk head (Qwen 3.5, Qwen 4), EAGLE, DFlash and DSpark drafters are CPU only. See [Speculative decoding](@/local/drafting.md).
 - A model larger than the card splits between the GPU and the CPU. See [Fit a large model](@/local/placement.md).
 - DeepSeek-V4.1 on a GPU has its own steps and limits: see [Run DeepSeek-V4.1](@/local/deepseek-v41.md).
+- Qwen 4 (`qwen4exp`) runs whole on one GPU: no `gpu_layers` split between the CPU and the GPU, no layer stages, no K/V transfer and no drafter. Each is refused with a `CucaError::Config`.
 - The GPU keeps activations in f32, so its logits differ slightly from the CPU's. A batch of rows equals single-token steps only to float rounding, so a speculative greedy run on a GPU can differ from plain decoding where two choices are that close.
 
 ## GPU memory

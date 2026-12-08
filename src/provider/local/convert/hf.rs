@@ -12,7 +12,7 @@ use crate::provider::local::DownloadProgressCallback;
 use crate::provider::local::download;
 
 /// Optional files of a checkpoint, fetched when the repository has them.
-const OPTIONAL_FILES: [&str; 8] = [
+const OPTIONAL_FILES: [&str; 11] = [
     "generation_config.json",
     "tekken.json",
     "tokenizer.json",
@@ -21,7 +21,13 @@ const OPTIONAL_FILES: [&str; 8] = [
     "added_tokens.json",
     "chat_template.jinja",
     "chat_template.json",
+    "tokenizer-compat/tokenizer.json",
+    "tokenizer-compat/tokenizer_config.json",
+    "tokenizer-compat/chat_template.jinja",
 ];
+/// Where a checkpoint without a root `tokenizer.json` keeps its Hugging Face
+/// tokenizer files (Qwen4 ships a tiktoken file at the root).
+const TOKENIZER_COMPAT: &str = "tokenizer-compat";
 /// The shard index of a sharded checkpoint.
 const INDEX_FILE: &str = "model.safetensors.index.json";
 /// The weights of an unsharded checkpoint.
@@ -97,6 +103,10 @@ impl CheckpointDir {
     /// Read the checkpoint in `dir`: `config.json` is required; the shards
     /// are the `weight_map` values of `model.safetensors.index.json` when
     /// present, else `model.safetensors`, else every `*.safetensors` file.
+    /// Without a `tokenizer.json` in `dir`, the tokenizer files
+    /// (`tokenizer.json`, `tokenizer_config.json`, `added_tokens.json`,
+    /// `chat_template.jinja`) come from `tokenizer-compat/` when it has a
+    /// `tokenizer.json`.
     pub(crate) fn open(dir: &Path) -> Result<Self, CucaError> {
         let config = read_config(dir)?;
         let shards = if let Some(index) = read_json_opt(&dir.join(INDEX_FILE))? {
@@ -125,16 +135,23 @@ impl CheckpointDir {
                 });
             }
         }
-        let template = dir.join("chat_template.jinja");
+        let tok_dir = if !dir.join("tokenizer.json").is_file()
+            && dir.join(TOKENIZER_COMPAT).join("tokenizer.json").is_file()
+        {
+            dir.join(TOKENIZER_COMPAT)
+        } else {
+            dir.to_path_buf()
+        };
+        let template = tok_dir.join("chat_template.jinja");
         let model = dir.join("tokenizer.model");
         Ok(Self {
             dir: dir.to_path_buf(),
             config,
             generation_config: read_json_opt(&dir.join("generation_config.json"))?,
-            tokenizer_json: read_json_opt(&dir.join("tokenizer.json"))?,
-            tokenizer_config: read_json_opt(&dir.join("tokenizer_config.json"))?,
+            tokenizer_json: read_json_opt(&tok_dir.join("tokenizer.json"))?,
+            tokenizer_config: read_json_opt(&tok_dir.join("tokenizer_config.json"))?,
             tokenizer_model: model.is_file().then_some(model),
-            added_tokens: read_json_opt(&dir.join("added_tokens.json"))?,
+            added_tokens: read_json_opt(&tok_dir.join("added_tokens.json"))?,
             chat_template_file: if template.is_file() {
                 Some(std::fs::read_to_string(&template)?)
             } else {
@@ -317,6 +334,35 @@ mod tests {
         .unwrap();
         let c = CheckpointDir::open(&dir).unwrap();
         assert_eq!(ConvArch::from_config(&c.config).unwrap(), ConvArch::Llama);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Qwen4 has no root `tokenizer.json`: the tokenizer files come from
+    /// `tokenizer-compat/`, and a root `tokenizer.json` wins over them.
+    #[test]
+    fn tokenizer_files_fall_back_to_tokenizer_compat() {
+        let dir = temp_dir("hf-compat");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures":["Qwen4MoeForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.safetensors"), b"x").unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), r#"{"root": true}"#).unwrap();
+        let compat = dir.join(TOKENIZER_COMPAT);
+        std::fs::create_dir_all(&compat).unwrap();
+        std::fs::write(compat.join("tokenizer.json"), r#"{"compat": 1}"#).unwrap();
+        std::fs::write(compat.join("tokenizer_config.json"), r#"{"compat": 2}"#).unwrap();
+        std::fs::write(compat.join("chat_template.jinja"), "{{ compat }}").unwrap();
+        let c = CheckpointDir::open(&dir).unwrap();
+        assert_eq!(c.tokenizer_json, Some(serde_json::json!({"compat": 1})));
+        assert_eq!(c.tokenizer_config, Some(serde_json::json!({"compat": 2})));
+        assert_eq!(c.chat_template_file.as_deref(), Some("{{ compat }}"));
+        std::fs::write(dir.join("tokenizer.json"), r#"{"root": 1}"#).unwrap();
+        let c = CheckpointDir::open(&dir).unwrap();
+        assert_eq!(c.tokenizer_json, Some(serde_json::json!({"root": 1})));
+        assert_eq!(c.tokenizer_config, Some(serde_json::json!({"root": true})));
+        assert!(c.chat_template_file.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

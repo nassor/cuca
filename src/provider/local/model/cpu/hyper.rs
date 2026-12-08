@@ -891,6 +891,12 @@ impl Transformer {
     /// look up, so that they are in the cache by then. A hint: a model without
     /// an engram table, or a bad id, does nothing.
     pub(crate) fn engram_prefetch(&self, history: &[u32], tokens: &[u32]) {
+        if let (Some(ng), Some(table)) = (self.hp.ngram.as_ref(), self.table.as_deref()) {
+            let mut ids = vec![0u64; tokens.len() * ng.cols()];
+            super::super::ngram::sequence_row_ids(ng, tokens, history, &mut ids);
+            table.prefetch(&ids);
+            return;
+        }
         let (Some(hy), Some(es)) = (self.hyper.as_ref(), self.hp.engram.as_ref()) else {
             return;
         };
@@ -908,8 +914,11 @@ impl Transformer {
         }
     }
 
-    /// The counters of the engram table, when the model has one.
+    /// The counters of the engram (or n-gram) table, when the model has one.
     pub(crate) fn engram_counters(&self) -> Option<std::sync::Arc<EngramCounters>> {
+        if let Some(table) = self.table.as_deref() {
+            return table.counters();
+        }
         self.hyper.as_ref()?.engram.as_deref()?.counters()
     }
 

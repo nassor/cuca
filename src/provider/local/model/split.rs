@@ -118,6 +118,12 @@ pub(crate) fn plan(hp: &Hparams, gpu_layers: usize) -> Result<Placement, CucaErr
             hp.arch.name()
         )));
     }
+    if hp.behavior.gated_residual && gpu_layers > 0 && gpu_layers < n_layer {
+        return Err(CucaError::Config(format!(
+            "gpu_layers {gpu_layers}: `{}` runs on one device: its gated residual streams and recurrent layers are not split between the CPU and a GPU",
+            hp.arch.name()
+        )));
+    }
     if gpu_layers > 0 && gpu_layers < n_layer && !legal_cut(hp, n_layer - gpu_layers) {
         let legal = legal_gpu_layers(hp);
         return Err(CucaError::Config(format!(
@@ -168,6 +174,9 @@ pub(crate) fn legal_cut(hp: &Hparams, first: usize) -> bool {
 /// layer count and every cut [`legal_cut`] allows.
 pub(crate) fn legal_gpu_layers(hp: &Hparams) -> Vec<usize> {
     let n = hp.n_layer;
+    if hp.behavior.gated_residual {
+        return vec![0, n];
+    }
     let mut legal: Vec<usize> = std::iter::once(0)
         .chain(
             (1..n)
@@ -1306,6 +1315,13 @@ mod tests {
                 dtype,
                 tol,
             ));
+            worst = worst.max(check_stages_as(
+                &super::super::tiny::write_qwen4(&super::super::tiny::TinyQwen4::default()),
+                96,
+                "qwen4exp",
+                dtype,
+                tol,
+            ));
             assert!(worst > 0.0, "{dtype:?}: rounding left no trace");
         }
     }
@@ -1349,5 +1365,10 @@ mod tests {
                 "deepseek41",
             );
         }
+        check_stages(
+            &super::super::tiny::write_qwen4(&super::super::tiny::TinyQwen4::default()),
+            96,
+            "qwen4exp",
+        );
     }
 }

@@ -20,7 +20,8 @@ use crate::error::CucaError;
 /// the tag of the type it is written in.
 /// 4: `open` is answered with the worker's rollback rows, and a forward call
 /// can rewind a slot's state before its pass.
-pub(crate) const WIRE_VERSION: u32 = 4;
+/// 5: a forward call can ask for the residual rows (`Hidden::Residual`).
+pub(crate) const WIRE_VERSION: u32 = 5;
 
 impl CarryDtype {
     /// The byte a frame names the type with.

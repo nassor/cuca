@@ -954,7 +954,8 @@ mod tests {
             .hidden
             .unwrap();
         let t = Tensor::from_vec(last, (1, n, N_EMBD), &Device::Cpu).unwrap();
-        let expect = rms(&t, &post.output_norm, post.hp.eps as f32)
+        let expect = post
+            .final_rows(&t)
             .unwrap()
             .flatten_all()
             .unwrap()

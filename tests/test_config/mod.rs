@@ -154,6 +154,21 @@ pub struct OracleSection {
     pub ds41: Ds41,
     /// Gemma 4 26B-A4B mixture of experts.
     pub g4moe: G4Moe,
+    /// Qwen4 MoE (`qwen4exp`).
+    pub qwen4: Qwen4,
+}
+
+/// `oracle { qwen4 { ... } }`.
+#[cfg(feature = "provider-local")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Qwen4 {
+    /// The tiny transformers oracle (`make_ref.py --out <dir>`): `target/`
+    /// and `expected.json`.
+    pub oracle_dir: Option<PathBuf>,
+    /// The real GGUF (part 1 of a split set) and its llama.cpp reference.
+    pub real: Option<PathBuf>,
+    pub real_ref: Option<PathBuf>,
 }
 
 /// `oracle { ds41 { ... } }`.

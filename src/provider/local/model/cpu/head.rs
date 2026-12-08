@@ -57,6 +57,17 @@
 //! that norm; the pre-norm row collapses acceptance from step 2 on. Step 1
 //! reads the trunk's own final-norm row.
 //!
+//! # Gated residual head (Qwen4 MoE)
+//!
+//! A `qwen4exp` head reads the trunk's residual stream before the head site
+//! ([`Hidden::Residual`](super::Hidden): `S * n_embd` floats per row), not a
+//! final-norm row. `hnorm` runs over the whole row; `eh_proj` maps the
+//! embedding and each stream to that stream, `S` rows of `2 * n_embd`; the
+//! block mixes them through its gated sites, attends sparsely over its own
+//! slots (an index row per slot, ranked by slot) and runs its experts; the
+//! logits come from `nextn.hc_head_*`. The row a step hands to the next is the
+//! block's residual stream (llama.cpp `graph_mtp`), not the head site's output.
+//!
 //! # Proposal vocabulary
 //!
 //! The head's LM head is the trunk's, a full-vocabulary matmul per step. A
@@ -75,10 +86,12 @@
 //! The head's weights stay quantized as in the file; the token embedding and
 //! LM head are the trunk's. The K/V cache is preallocated for
 //! `context_length` slots of `2 * 4 * n_kv_head * head_dim` bytes, and the
-//! bookkeeping is 8 bytes per slot plus one hidden row (`4 * n_embd` bytes).
+//! bookkeeping is 8 bytes per slot plus one hidden row (`4 * n_embd` bytes,
+//! `4 * S * n_embd` for a gated-residual head, which also keeps an index row
+//! of `2 * dim` floats per slot when its block attends sparsely).
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::provider::local::gguf;
 use candle_core::{DType, Device, Tensor};
@@ -87,10 +100,20 @@ use super::super::layout::{LayerLayout, name};
 use super::super::params::LayerSpec;
 use super::super::{candle_err, err};
 use super::pairs::PairLog;
+use super::qsa::{IndexAccess, IndexSlab};
 use super::{
-    AttnCall, KvAccess, LayerWeights, Loader, Mixer, QMatMul, Transformer, load_layer, rms,
+    AttnCall, Hidden, KvAccess, LayerWeights, Loader, Mixer, QMatMul, Transformer, gated,
+    load_layer, rms,
 };
 use crate::error::CucaError;
+
+/// What turns the head block's output into the rows its LM head reads.
+enum HeadNorm {
+    /// `nextn.shared_head_norm`.
+    Rms(Tensor),
+    /// The head site of a gated-residual model (`nextn.hc_head_*`).
+    Gated(gated::Site),
+}
 
 /// Token ids a draft step ranks (the first ones of the vocabulary): see
 /// "Proposal vocabulary" in the [module docs](self).
@@ -99,17 +122,22 @@ const PROPOSAL_ROWS: usize = 65_536;
 /// The weights of a multi-token-prediction head, shared by every fork of it
 /// ([`NextnHead::fork`]).
 pub(crate) struct NextnWeights {
-    /// `nextn.eh_proj`: `2 * n_embd -> n_embd`.
+    /// `nextn.eh_proj`: `2 * n_embd -> n_embd` (per residual stream of a
+    /// gated-residual model).
     eh_proj: QMatMul,
     enorm: Tensor,
+    /// Over the whole hidden row the head reads (`width` floats).
     hnorm: Tensor,
-    shared_head_norm: Tensor,
+    out: HeadNorm,
     /// The block's attention and FFN weights.
     block: LayerWeights,
     spec: LayerSpec,
     /// Rows of the LM head the draft steps rank: the first `vocab_rows` token
     /// ids.
     vocab_rows: usize,
+    /// Floats of the hidden row a pair carries: `n_embd`, or the residual
+    /// stream width of a gated-residual model.
+    width: usize,
 }
 
 /// A multi-token-prediction head and its K/V cache; see the [module
@@ -119,6 +147,8 @@ pub(crate) struct NextnHead {
     /// K and V `(1, n_kv_head, context_length, head_dim)`: slot `s` holds the
     /// entry of pair `pairs[s]`; slots past `pairs.len()` are scratch.
     kv: (Tensor, Tensor),
+    /// The index rows of a sparse-attention head block, one per slot.
+    index: Option<Mutex<IndexSlab>>,
     /// The committed pairs and the tail; its capacity is the number of K/V
     /// slots.
     log: PairLog,
@@ -157,8 +187,24 @@ impl NextnHead {
         Ok(Self {
             w: Arc::clone(&self.w),
             kv: (self.kv.0.zeros_like()?, self.kv.1.zeros_like()?),
+            index: self
+                .w
+                .spec
+                .qsa
+                .map(|q| Mutex::new(IndexSlab::new(self.log.capacity, &q))),
             log: PairLog::new(self.log.capacity),
         })
+    }
+
+    /// The trunk rows the head reads when they are not the final-norm rows:
+    /// the residual stream of a gated-residual model.
+    pub(crate) fn features(&self) -> Option<Hidden> {
+        matches!(self.w.out, HeadNorm::Gated(_)).then_some(Hidden::Residual)
+    }
+
+    /// The index rows of the head's cache, when its block attends sparsely.
+    fn index_access(&self) -> Option<IndexAccess<'_>> {
+        self.index.as_ref().map(IndexAccess::Slab)
     }
 }
 
@@ -190,7 +236,8 @@ impl Transformer {
                 n = hp.nextn_predict_layers
             )));
         };
-        if hp.moe.is_some() {
+        let gated = hp.behavior.gated_residual;
+        if hp.moe.is_some() && !gated {
             return Err(CucaError::Config(format!(
                 "the in-trunk multi-token-prediction head of `{}` has a mixture-of-experts FFN, which the head does not support; run without a drafter",
                 hp.arch.name()
@@ -212,10 +259,23 @@ impl Transformer {
             ));
         }
         let blk = |part: &str| name::blk(il, part);
+        let width = hp.stream_width();
         let eh_proj = loader.matmul(&blk(name::NEXTN_EH_PROJ), &[n_embd, 2 * n_embd])?;
         let enorm = loader.vector(&blk(name::NEXTN_ENORM), n_embd)?;
-        let hnorm = loader.vector(&blk(name::NEXTN_HNORM), n_embd)?;
-        let shared_head_norm = loader.vector(&blk(name::NEXTN_SHARED_HEAD_NORM), n_embd)?;
+        let hnorm = loader.vector(&blk(name::NEXTN_HNORM), width)?;
+        let out = if gated {
+            HeadNorm::Gated(gated::load_head_site(
+                &mut loader,
+                hp,
+                [
+                    &blk(name::NEXTN_HC_HEAD_NORM),
+                    &blk(name::NEXTN_HC_HEAD_DOWN),
+                    &blk(name::NEXTN_HC_HEAD_UP),
+                ],
+            )?)
+        } else {
+            HeadNorm::Rms(loader.vector(&blk(name::NEXTN_SHARED_HEAD_NORM), n_embd)?)
+        };
         let capacity = self.context_length;
         let shape = (1, spec.n_kv_head, capacity, spec.head_dim);
         let zeros = || Tensor::zeros(shape, DType::F32, &Device::Cpu).map_err(candle_err);
@@ -224,19 +284,23 @@ impl Transformer {
                 eh_proj,
                 enorm,
                 hnorm,
-                shared_head_norm,
+                out,
                 block,
                 spec: spec.clone(),
                 vocab_rows: self.vocab.min(PROPOSAL_ROWS),
+                width,
             }),
             kv: (zeros()?, zeros()?),
+            index: spec.qsa.map(|q| Mutex::new(IndexSlab::new(capacity, &q))),
             log: PairLog::new(capacity),
         })
     }
 
     /// The head inputs `eh_proj(cat(enorm(emb), hnorm(hidden)))` of `m` pairs:
-    /// `emb` holds the `m` embedding rows and `hidden` the `m` final-norm
-    /// hidden rows, `(1, m, n_embd)` each.
+    /// `emb` holds the `m` embedding rows `(1, m, n_embd)` and `hidden` the
+    /// `m` hidden rows of `width` floats. A gated-residual model's `hnorm`
+    /// runs over the whole row, then `eh_proj` maps the embedding and each
+    /// stream to that stream: `(1, m, S * n_embd)`.
     fn head_input(
         &self,
         head: &NextnHead,
@@ -244,16 +308,23 @@ impl Transformer {
         hidden: &[f32],
     ) -> candle_core::Result<Tensor> {
         let d = self.hp.n_embd;
+        let width = head.w.width;
         let m = emb.len() / d;
         let eps = self.hp.eps as f32;
         let dev = &Device::Cpu;
         let e = rms(&Tensor::from_vec(emb, (1, m, d), dev)?, &head.w.enorm, eps)?;
         let h = rms(
-            &Tensor::from_vec(hidden.to_vec(), (1, m, d), dev)?,
+            &Tensor::from_vec(hidden.to_vec(), (1, m, width), dev)?,
             &head.w.hnorm,
             eps,
         )?;
-        head.w.eh_proj.forward(&Tensor::cat(&[&e, &h], 2)?)
+        if width == d {
+            return head.w.eh_proj.forward(&Tensor::cat(&[&e, &h], 2)?);
+        }
+        let s = width / d;
+        let e = e.reshape((1, m, 1, d))?.repeat((1, 1, s, 1))?;
+        let rows = Tensor::cat(&[&e, &h.reshape((1, m, s, d))?], 3)?.reshape((1, m * s, 2 * d))?;
+        head.w.eh_proj.forward(&rows)?.reshape((1, m, width))
     }
 
     /// Commit the trunk rows `tokens[i]` at positions `pos + i`, whose
@@ -273,7 +344,7 @@ impl Transformer {
         tokens: &[u32],
         hidden: &[f32],
     ) -> Result<(), CucaError> {
-        let d = self.hp.n_embd;
+        let d = head.w.width;
         let (first, rows, ids) = head.log.begin("head", d, pos, tokens, hidden)?;
         if !ids.is_empty() {
             let emb = self.embedding_rows(ids)?;
@@ -301,9 +372,16 @@ impl Transformer {
         let spec = &head.w.spec;
         let m = emb.len() / self.hp.n_embd;
         let x = self.head_input(head, emb, hidden)?;
-        let h = match &head.w.block.attn_norm {
-            Some(w) => rms(&x, w, self.hp.eps as f32)?,
-            None => x.clone(),
+        let h = match (&head.w.block.gated, &head.w.block.attn_norm) {
+            (Some(g), _) => {
+                let gs = self
+                    .hp
+                    .gated
+                    .ok_or_else(|| candle_core::Error::msg("gated sites without a gated spec"))?;
+                g.attn.mix(&x, gs, self.hp.eps as f32)?.0
+            }
+            (None, Some(w)) => rms(&x, w, self.hp.eps as f32)?,
+            (None, None) => x.clone(),
         };
         let (k, v) = aw.project_kv(&h, spec.n_head, spec.n_kv_head, spec.head_dim)?;
         let call = AttnCall {
@@ -313,8 +391,14 @@ impl Transformer {
             rope_start: first + 1,
             t: m,
             kv: KvAccess::Slab(&head.kv),
+            index: head.index_access(),
         };
-        self.store_kv(std::slice::from_ref(&call), aw, &k, &v)
+        let calls = std::slice::from_ref(&call);
+        self.store_kv(calls, aw, &k, &v)?;
+        if let Some(ix) = &aw.indexer {
+            self.index_rows(calls, ix, &h)?;
+        }
+        Ok(())
     }
 
     /// Draft at most `k` tokens after the pending token `first`: `hidden` is
@@ -338,7 +422,7 @@ impl Transformer {
         k: usize,
         pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
     ) -> Result<Vec<u32>, CucaError> {
-        if len == 0 || hidden.len() != self.hp.n_embd {
+        if len == 0 || hidden.len() != head.w.width {
             return Err(err("head draft: needs the hidden row of the last position"));
         }
         let slot = head.log.reserve("head", k)?;
@@ -380,15 +464,34 @@ impl Transformer {
             rope_start: j + 1,
             t: 1,
             kv: KvAccess::Slab(&head.kv),
+            index: head.index_access(),
         };
-        let y = self.block(&head.w.block, &x, None, 1, |h| {
-            self.attention_in(std::slice::from_ref(&call), aw, h)
-        })?;
-        let normed = rms(&y, &head.w.shared_head_norm, self.hp.eps as f32)?;
+        let attend = |h: &Tensor| self.attention_in(std::slice::from_ref(&call), aw, h);
+        let (y, normed) = match (&head.w.block.gated, &head.w.out) {
+            (Some(g), HeadNorm::Gated(site)) => {
+                let gs = self
+                    .hp
+                    .gated
+                    .ok_or_else(|| candle_core::Error::msg("gated sites without a gated spec"))?;
+                let y = self.block_gated(&head.w.block, g, &x, None, attend)?;
+                let normed = site.mix(&y, gs, self.hp.eps as f32)?.0;
+                // The next step reads the block's residual stream.
+                (y, normed)
+            }
+            (_, HeadNorm::Rms(w)) => {
+                let y = self.block(&head.w.block, &x, None, 1, attend)?;
+                let normed = rms(&y, w, self.hp.eps as f32)?;
+                // The next step reads the normed row, as the trunk's.
+                (normed.clone(), normed)
+            }
+            (None, HeadNorm::Gated(_)) => {
+                return Err(candle_core::Error::msg("a head site without block sites"));
+            }
+        };
         let logits = self.head_rows(&normed, head.w.vocab_rows)?;
         Ok((
             logits.flatten_all()?.to_vec1::<f32>()?,
-            normed.flatten_all()?.to_vec1::<f32>()?,
+            y.flatten_all()?.to_vec1::<f32>()?,
         ))
     }
 }

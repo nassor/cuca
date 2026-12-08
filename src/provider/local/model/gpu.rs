@@ -90,9 +90,14 @@
 //!   only checks that every block a pass touches is present.
 //! - A hybrid model keeps one recurrent state per sequence slot
 //!   (`Sizing::max_sequences` of them): per delta-net layer a conv history
-//!   and the delta-rule matrix, immutable device tensors, so
+//!   and the delta-rule matrix (and, for `qwen4exp`, the n-gram layer's
+//!   `history() x S * D` convolution rows), immutable device tensors, so
 //!   [`GpuTransformer::snapshot`] and [`GpuTransformer::restore`] only move
 //!   handles.
+//! - A block-sparse attention layer (`qwen4exp`, see [`gated`]) keeps beside
+//!   its K/V pool two index pools `[blocks * 16, dim]` (raw and pooled
+//!   indexer keys) in the blocks of its index group. Its model's K/V
+//!   transfer, layer stages and `gpu_layers` splits run on the CPU only.
 //! - RoPE cos/sin tables for `context_length` positions, one pair per distinct
 //!   rotary embedding, live on the device.
 //! - During load the host holds the read buffer of the whole tensor (its file
@@ -315,6 +320,7 @@ use candle_core::quantized::GgmlDType;
 use super::arch::{Act, Arch};
 use super::cpu::{CpuExpert, Forward, Hidden, HostExperts, open_expert_store};
 use super::csa::Gating;
+use super::delta_kernel;
 use super::engram::{self, RowSource};
 use super::layout::{Ffn, LayerLayout, Qkv, ffn_norm_part, name, tensor_info};
 use super::moe::Routing;
@@ -338,6 +344,7 @@ use crate::provider::local::{
     EngramCache, ExpertHeat, ExpertPlacement, ExpertTiers, GpuInfo, LocalDevice, device_unavailable,
 };
 
+mod gated;
 mod hyper;
 
 /// The burn device for `device`, opened now so that a missing adapter or
@@ -480,10 +487,6 @@ const MAX_PART_BYTES: usize = 1 << 30;
 /// nearly full card cannot place the next one. Chunks of 256 MiB keep the
 /// pages that size.
 const MAX_WEIGHT_CHUNK_BYTES: usize = 256 << 20;
-
-/// Tokens of a delta-net scan between two waits for the device (see
-/// [`DeltaWeights::forward`]).
-const SCAN_DRAIN: usize = 16;
 
 /// A `[rows, cols]` matmul weight on the device as one or more row chunks
 /// (one unless the weight would exceed [`MAX_WEIGHT_CHUNK_BYTES`], as a large
@@ -1213,6 +1216,9 @@ struct AttnWeights {
     /// Its rows follow the shard's heads like the query's.
     gate: Option<Proj>,
     wo: Proj,
+    /// The indexer of a block-sparse attention layer
+    /// ([`Behavior::sparse_attention`](super::arch::Behavior)).
+    indexer: Option<Box<gated::GIndexer>>,
 }
 
 /// Gate and up projections of a dense FFN.
@@ -1271,10 +1277,9 @@ struct GpuShared {
 /// algorithm; this is its device form).
 struct DeltaWeights {
     spec: DeltaSpec,
-    /// `attn_qkv`: the convolution inputs `[q | k | v]`.
-    qkv: Weight,
-    /// `attn_gate`: the output gate `z`.
-    gate: Weight,
+    /// `attn_qkv` and `attn_gate`: the convolution inputs `[q | k | v]` and
+    /// the output gate `z`, merged (`attn_qkv_gate`) or split.
+    qkv_gate: gated::GPair,
     /// `ssm_beta` rows then `ssm_alpha` rows, held as one f32 weight
     /// `[2 * n_v_heads, n_embd]`: two tiny matmuls (a narrow `vecmat` shape
     /// that burn runs by dequantizing the whole weight) become one.
@@ -1755,6 +1760,11 @@ struct LayerWeights {
     out_scale: Option<f64>,
     /// The layer's hyper-connection sites.
     hc: Option<Box<hyper::GHc>>,
+    /// The layer's gated residual sites
+    /// ([`Behavior::gated_residual`](super::arch::Behavior)).
+    gated: Option<Box<gated::GLayer>>,
+    /// The hashed n-gram term of the one layer that has it.
+    ngram: Option<Box<gated::GNgram>>,
 }
 
 /// Model-level per-layer-embedding weights (Gemma 4).
@@ -1777,6 +1787,8 @@ struct KvPool {
     /// `None` for a latent-attention layer, whose value is the leading
     /// columns of its key row: the pool holds one row per position.
     v: Option<Tensor<4>>,
+    /// The index rows of a block-sparse attention layer.
+    index: Option<gated::IndexPool>,
 }
 
 /// The pool of every layer (`None` for layers that share another layer's
@@ -2038,10 +2050,15 @@ struct SeqPass {
     /// First row among the pass's rows, and the row count.
     off: usize,
     t: usize,
+    /// Position of the first row.
+    start: usize,
     /// The recurrent-state slot (hybrid models).
     slot: usize,
     /// One entry per distinct layer window.
     masks: Vec<MaskInput>,
+    /// The sequence's block tables, one per group of the layout; empty
+    /// unless a layer attends sparsely.
+    tables: Vec<BlockTable>,
 }
 
 impl SeqPass {
@@ -2097,11 +2114,24 @@ struct Pass {
     /// then one entry per window with K/V blocks, replacing the sequences'
     /// own reads.
     stacked: Vec<StackedDecode>,
+    /// The n-gram table rows of every row, `[t, width]`, when the load holds
+    /// the n-gram layer.
+    ngram: Option<Tensor<2>>,
+    /// The block layout the sequences' tables follow, when a layer attends
+    /// sparsely.
+    qsa_layout: Option<KvLayout>,
+}
+
+/// The final norm of a model: an RMSNorm, or the head site of a
+/// gated-residual model.
+enum GFinalNorm {
+    Rms(Tensor<1>),
+    Gated(gated::GSite),
 }
 
 /// The final norm and the LM head, held by the first shard only.
 struct Head {
-    norm: Tensor<1>,
+    norm: GFinalNorm,
     lm_head: Weight,
 }
 
@@ -2127,34 +2157,47 @@ struct Weights {
     ropes: Vec<RopeTable>,
     /// The hyper-connection path's model-level weights.
     hyper: Option<hyper::HyperWeights>,
+    /// The n-gram table, when this load holds the n-gram layer.
+    table: Option<Arc<dyn RowSource>>,
 }
 
 /// One sequence's recurrent state: every delta-net layer's state (`None` for
-/// attention layers) and the position it sits at (where the sequence's next
-/// forward call must start). Device tensors are immutable values, so a pass
-/// builds the next state and a [`GpuSnapshot`] is just more handles to the
-/// current one.
+/// attention layers), the n-gram layer's convolution history and the
+/// position it sits at (where the sequence's next forward call must start).
+/// Device tensors are immutable values, so a pass builds the next state and
+/// a [`GpuSnapshot`] is just more handles to the current one.
 struct DeltaSlot {
     len: usize,
     layers: Vec<Option<DeltaState>>,
+    /// The last `history()` normed n-gram rows `[history, S * D]`, when the
+    /// model has an n-gram layer.
+    ngram: Option<Tensor<2>>,
 }
 
 /// The recurrent state of a hybrid model at one position: a handle to every
-/// delta-net layer's state tensors (`None` for attention layers), taken by
-/// [`GpuTransformer::snapshot`] and put back by [`GpuTransformer::restore`].
-/// Free to take (the tensors are immutable) and sized by the state alone.
+/// delta-net layer's state tensors (`None` for attention layers) and to the
+/// n-gram history, taken by [`GpuTransformer::snapshot`] and put back by
+/// [`GpuTransformer::restore`]. Free to take (the tensors are immutable) and
+/// sized by the state alone.
 pub(crate) struct GpuSnapshot {
     layers: Vec<Option<DeltaState>>,
+    ngram: Option<Tensor<2>>,
 }
 
 impl GpuSnapshot {
     /// Bytes of f32 state the snapshot keeps alive on the device.
     pub(crate) fn bytes(&self) -> usize {
-        self.layers
+        let delta: usize = self
+            .layers
             .iter()
             .flatten()
             .map(|d| (d.conv.shape().num_elements() + d.s.shape().num_elements()) * 4)
-            .sum()
+            .sum();
+        delta
+            + self
+                .ngram
+                .as_ref()
+                .map_or(0, |n| n.shape().num_elements() * 4)
     }
 }
 
@@ -2186,6 +2229,8 @@ pub(crate) struct GpuTransformer {
     slots: Vec<DeltaSlot>,
     /// The zero state of every delta-net layer, shared by every empty slot.
     zero: Vec<Option<DeltaState>>,
+    /// The zero n-gram history, shared by every empty slot.
+    zero_ngram: Option<Tensor<2>>,
     /// The model has delta-net layers.
     hybrid: bool,
     /// The pools and compressor state of a hyper-connection model.
@@ -2236,15 +2281,31 @@ impl Drop for GpuTransformer {
 }
 
 impl Weights {
-    /// Drop the device tensors (all but the final norm vector), so that
-    /// [`return_device_memory`] finds their pages free.
+    /// Drop the device tensors, so that [`return_device_memory`] finds their
+    /// pages free.
     fn release(&mut self) {
         self.layers.clear();
         self.ple = None;
-        if let Some(head) = &mut self.head {
-            head.lm_head.parts.clear();
-        }
+        self.head = None;
         self.ropes.clear();
+    }
+
+    /// The final norm (or the head site) over the residual rows `x`.
+    ///
+    /// # Errors
+    ///
+    /// [`CucaError::Provider`] on a shard that holds no LM head.
+    fn final_norm(&self, x: Tensor<2>) -> Result<Tensor<2>, CucaError> {
+        Ok(match &self.head_parts()?.norm {
+            GFinalNorm::Rms(w) => rms(x, Some(w), self.hp.eps),
+            GFinalNorm::Gated(site) => {
+                let spec = self
+                    .hp
+                    .gated
+                    .ok_or_else(|| err("a head site without a gated residual spec"))?;
+                site.mix(x, spec, self.hp.eps).0
+            }
+        })
     }
 
     /// The final norm and the LM head.
@@ -2293,7 +2354,19 @@ impl Weights {
             };
             Some(Head {
                 lm_head: reader.matrix(head, vocab, n_embd)?,
-                norm: reader.vector(name::OUTPUT_NORM, n_embd)?,
+                norm: if hp.behavior.gated_residual {
+                    GFinalNorm::Gated(gated::load_head_site(
+                        reader,
+                        hp,
+                        [
+                            name::OUTPUT_HC_NORM,
+                            name::OUTPUT_HC_DOWN,
+                            name::OUTPUT_HC_UP,
+                        ],
+                    )?)
+                } else {
+                    GFinalNorm::Rms(reader.vector(name::OUTPUT_NORM, n_embd)?)
+                },
             })
         } else {
             None
@@ -2337,7 +2410,8 @@ impl Weights {
             ropes,
             hyper: hp
                 .hyper
-                .map(|spec| hyper::HyperWeights::new(hp, spec, engram)),
+                .map(|spec| hyper::HyperWeights::new(hp, spec, engram.clone())),
+            table: engram.filter(|_| hp.ngram.as_ref().is_some_and(|ng| range.contains(ng.layer))),
         })
     }
 }
@@ -2399,9 +2473,21 @@ fn alloc_pools(
             .map(|g| layout.blocks[g])
             .ok_or_else(|| err(format!("layer {il} owns K/V but belongs to no block group")))?;
         let shape = [blocks, spec.n_kv_head, BLOCK_SIZE, spec.head_dim];
+        let index = match spec.qsa {
+            Some(q) => {
+                let g = layout.csa_group[il].ok_or_else(|| {
+                    err(format!(
+                        "layer {il} attends sparsely but has no index group"
+                    ))
+                })?;
+                Some(gated::IndexPool::zeros(layout.blocks[g], q.dim, device))
+            }
+            None => None,
+        };
         kv.push(Some(KvPool {
             k: Tensor::zeros(shape, device),
             v: spec.mla.is_none().then(|| Tensor::zeros(shape, device)),
+            index,
         }));
     }
     Ok(kv)
@@ -2702,6 +2788,12 @@ impl GpuTransformer {
                 hp.arch.name()
             )));
         }
+        if part.is_some() && hp.behavior.gated_residual {
+            return Err(CucaError::Config(format!(
+                "layer stages of `{}` run on the CPU: set `device \"cpu\"` on this node",
+                hp.arch.name()
+            )));
+        }
         let hybrid = hp.behavior.hybrid_delta_net;
         check_context(&hp, context_length)?;
         let world = 1 + shards.len();
@@ -2855,11 +2947,20 @@ impl GpuTransformer {
                     .map(|d| DeltaState::zeros(d, &weights[0].device))
             })
             .collect();
+        // The zero n-gram history, when the range holds the n-gram layer.
+        let zero_ngram = match (&weights[0].hp.ngram, weights[0].hp.gated) {
+            (Some(ng), Some(g)) if range.contains(ng.layer) => Some(Tensor::<2>::zeros(
+                [ng.history(), g.streams * weights[0].hp.n_embd],
+                &weights[0].device,
+            )),
+            _ => None,
+        };
         let slots = if hybrid {
             (0..sizing.max_sequences)
                 .map(|_| DeltaSlot {
                     len: 0,
                     layers: zero.clone(),
+                    ngram: zero_ngram.clone(),
                 })
                 .collect()
         } else {
@@ -2881,6 +2982,7 @@ impl GpuTransformer {
             solo_ids: Vec::new(),
             slots,
             zero,
+            zero_ngram,
             hybrid,
             hyper,
             range,
@@ -3369,20 +3471,32 @@ impl GpuTransformer {
         })
     }
 
-    /// Start reading, in the background, the engram table rows of the next
-    /// `tokens` of a sequence whose earlier tokens are `history`. A hint: a
-    /// model without an engram table does nothing.
+    /// Start reading, in the background, the engram (or n-gram) table rows
+    /// of the next `tokens` of a sequence whose earlier tokens are `history`.
+    /// A hint: a model without such a table does nothing.
     pub(crate) fn engram_prefetch(&self, history: &[u32], tokens: &[u32]) {
-        if let Some(w) = self.weights.first() {
-            w.engram_prefetch(history, tokens);
+        let Some(w) = self.weights.first() else {
+            return;
+        };
+        if let (Some(ng), Some(table)) = (w.hp.ngram.as_ref(), w.table.as_deref()) {
+            let mut ids = vec![0u64; tokens.len() * ng.cols()];
+            super::ngram::sequence_row_ids(ng, tokens, history, &mut ids);
+            table.prefetch(&ids);
+            return;
         }
+        w.engram_prefetch(history, tokens);
     }
 
-    /// The counters of the engram table this device reads, when it has one.
+    /// The counters of the engram (or n-gram) table this device reads, when
+    /// it has one.
     pub(crate) fn engram_counters(
         &self,
     ) -> Option<std::sync::Arc<super::engram_io::EngramCounters>> {
-        self.weights.first()?.engram_counters()
+        let w = self.weights.first()?;
+        match w.table.as_deref() {
+            Some(table) => table.counters(),
+            None => w.engram_counters(),
+        }
     }
 
     /// The block pools' layout: groups and blocks per group.
@@ -3443,16 +3557,19 @@ impl GpuTransformer {
         }
         if let Some(state) = self.slots.get_mut(slot) {
             state.layers.clone_from(&self.zero);
+            state.ngram.clone_from(&self.zero_ngram);
             state.len = 0;
         }
     }
 
-    /// Handles to the recurrent state of every delta-net layer for `slot`
-    /// (after its last forward call): `None` for an attention-only model or
-    /// a slot out of range. Free: the states are immutable device tensors.
+    /// Handles to the recurrent state of every delta-net layer (and the
+    /// n-gram history) for `slot` (after its last forward call): `None` for
+    /// an attention-only model or a slot out of range. Free: the states are
+    /// immutable device tensors.
     pub(crate) fn snapshot(&self, slot: usize) -> Option<GpuSnapshot> {
         self.slots.get(slot).map(|state| GpuSnapshot {
             layers: state.layers.clone(),
+            ngram: state.ngram.clone(),
         })
     }
 
@@ -3477,6 +3594,7 @@ impl GpuTransformer {
             .filter(|_| fits)
             .ok_or_else(|| err(SNAPSHOT_MISMATCH))?;
         state.layers.clone_from(&snapshot.layers);
+        state.ngram.clone_from(&snapshot.ngram);
         state.len = len;
         Ok(())
     }
@@ -3671,6 +3789,7 @@ impl GpuTransformer {
         to: usize,
         end: usize,
     ) -> Result<Vec<PoolRows>, CucaError> {
+        self.refuse_transfer()?;
         let w = self.transfer_weights()?;
         let mut out = Vec::new();
         for e in self.transfer_entries(tables, (from, to, end), w.first)? {
@@ -3749,6 +3868,7 @@ impl GpuTransformer {
         end: usize,
         rows: &[PoolRows],
     ) -> Result<Vec<usize>, CucaError> {
+        self.refuse_transfer()?;
         let device = self.transfer_weights()?.device.clone();
         let plan = self.transfer_entries(tables, (from, to, end), 0)?;
         for e in &plan {
@@ -3794,6 +3914,28 @@ impl GpuTransformer {
         Ok(())
     }
 
+    /// K/V transfer of a model with sparse-attention index pools is the CPU
+    /// engine's only.
+    ///
+    /// # Errors
+    ///
+    /// [`CucaError::Config`] for such a model.
+    fn refuse_transfer(&self) -> Result<(), CucaError> {
+        let indexed = self
+            .kv
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|p| p.index.is_some());
+        if indexed {
+            return Err(CucaError::Config(format!(
+                "K/V transfer of `{}` is available on the CPU only",
+                self.arch().name()
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether `snapshot` has this model's recurrent layers.
     fn snapshot_fits(&self, snapshot: &GpuSnapshot) -> bool {
         snapshot.layers.len() == self.zero.len()
@@ -3802,6 +3944,13 @@ impl GpuTransformer {
                 .iter()
                 .zip(&self.zero)
                 .all(|(a, b)| a.is_some() == b.is_some())
+            && snapshot.ngram.is_some() == self.zero_ngram.is_some()
+    }
+
+    /// The layer of the n-gram history, when the model keeps one.
+    fn ngram_layer(&self) -> Option<usize> {
+        self.zero_ngram.as_ref()?;
+        self.weights.first()?.hp.ngram.as_ref().map(|ng| ng.layer)
     }
 
     /// The delta-net layers before the first layer this device runs: the CPU
@@ -3816,10 +3965,11 @@ impl GpuTransformer {
         })
     }
 
-    /// The state of every delta-net layer of `snapshot`, ascending, read off
-    /// the device: the convolution window `[conv_kernel - 1, conv_dim]` and
-    /// the matrices of the value heads, flat, as the CPU engine lays them
-    /// out.
+    /// The state of every recurrent cell of `snapshot` in the CPU engine's
+    /// order, read off the device: per layer ascending, the n-gram history
+    /// `[history, S * D]` (with an empty `s`) before the layer's delta-net
+    /// state, the convolution window `[conv_kernel - 1, conv_dim]` and the
+    /// matrices of the value heads, flat, as the CPU engine lays them out.
     ///
     /// # Errors
     ///
@@ -3832,21 +3982,30 @@ impl GpuTransformer {
         if !self.snapshot_fits(snapshot) {
             return Err(err(SNAPSHOT_MISMATCH));
         }
-        snapshot
-            .layers
-            .iter()
-            .flatten()
-            .map(|state| {
-                Ok(DeltaRows {
+        let ngram_layer = self.ngram_layer();
+        let mut out = Vec::new();
+        for (il, state) in snapshot.layers.iter().enumerate() {
+            if ngram_layer == Some(il)
+                && let Some(history) = &snapshot.ngram
+            {
+                out.push(DeltaRows {
+                    conv: read_f32(history.clone(), "the n-gram history")?,
+                    s: Vec::new(),
+                });
+            }
+            if let Some(state) = state {
+                out.push(DeltaRows {
                     conv: read_f32(state.conv.clone(), "the convolution state")?,
                     s: read_f32(state.s.clone(), "the recurrent state")?,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        Ok(out)
     }
 
-    /// A snapshot holding `rows`, one per delta-net layer, ascending,
-    /// uploaded with the dimensions of the zero states.
+    /// A snapshot holding `rows`, one per recurrent cell in the order of
+    /// [`GpuTransformer::snapshot_export`], uploaded with the dimensions of
+    /// the zero states.
     ///
     /// # Errors
     ///
@@ -3858,9 +4017,21 @@ impl GpuTransformer {
             .first()
             .ok_or_else(|| err("the model holds no weights"))?
             .device;
+        let ngram_layer = self.ngram_layer();
         let mut rows = rows.into_iter();
         let mut layers = Vec::with_capacity(self.zero.len());
-        for zero in &self.zero {
+        let mut ngram = None;
+        for (il, zero) in self.zero.iter().enumerate() {
+            if ngram_layer == Some(il)
+                && let Some(zero) = &self.zero_ngram
+            {
+                let row = rows.next().ok_or_else(|| err(SNAPSHOT_MISMATCH))?;
+                let dims = zero.dims();
+                if row.conv.len() != dims.iter().product::<usize>() || !row.s.is_empty() {
+                    return Err(err(SNAPSHOT_MISMATCH));
+                }
+                ngram = Some(Tensor::from_data(TensorData::new(row.conv, dims), device));
+            }
             let Some(zero) = zero else {
                 layers.push(None);
                 continue;
@@ -3880,7 +4051,7 @@ impl GpuTransformer {
         if rows.next().is_some() {
             return Err(err(SNAPSHOT_MISMATCH));
         }
-        Ok(GpuSnapshot { layers })
+        Ok(GpuSnapshot { layers, ngram })
     }
 }
 
@@ -4161,7 +4332,6 @@ impl GpuDrafter {
             }],
         )?;
         let mut no_cache: KvLayers = Vec::new();
-        let head = self.net.head_parts()?;
         let mut drafts = Vec::with_capacity(k);
         let mut hidden = hidden.to_vec();
         let mut token = first;
@@ -4176,7 +4346,7 @@ impl GpuDrafter {
                     .net
                     .layer(il, x, &pass, &mut no_cache, &mut [], Some(&ext))?;
             }
-            let normed = rms(x, Some(&head.norm), hp.eps);
+            let normed = self.net.final_norm(x)?;
             let next = linear(normed.clone(), &self.post);
             let mut logits = read_f32(self.net.head(normed)?, "drafter logits")?;
             let Some(next_token) = pick(&mut logits) else {
@@ -4274,6 +4444,10 @@ fn load_attention(
             [n_embd, q_width],
             layout.biases.o,
         )?,
+        indexer: match spec.qsa {
+            Some(q) => Some(Box::new(gated::load_indexer(reader, hp, il, q)?)),
+            None => None,
+        },
     })
 }
 
@@ -4330,12 +4504,14 @@ fn load_mla(
     })
 }
 
-/// Read the gated delta-net weights of layer `il`.
+/// Read the gated delta-net weights of layer `il` (`layout` says whether its
+/// pairs are merged).
 fn load_delta(
     reader: &mut WeightReader<'_>,
     hp: &Hparams,
     il: usize,
     spec: &DeltaSpec,
+    layout: &LayerLayout,
 ) -> Result<DeltaWeights, CucaError> {
     let n_embd = hp.n_embd;
     let (cd, taps, nv) = (spec.conv_dim(), spec.conv_kernel, spec.n_v_heads);
@@ -4349,8 +4525,13 @@ fn load_delta(
             conv[i * cd + c] = stored[c * taps + i];
         }
     }
-    let mut beta_alpha = reader.host_floats(&blk(name::SSM_BETA), &[nv, n_embd])?;
-    beta_alpha.extend(reader.host_floats(&blk(name::SSM_ALPHA), &[nv, n_embd])?);
+    let beta_alpha = if layout.beta_alpha_merged {
+        reader.host_floats(&blk(name::SSM_BETA_ALPHA), &[2 * nv, n_embd])?
+    } else {
+        let mut values = reader.host_floats(&blk(name::SSM_BETA), &[nv, n_embd])?;
+        values.extend(reader.host_floats(&blk(name::SSM_ALPHA), &[nv, n_embd])?);
+        values
+    };
     let beta_alpha = Weight {
         parts: vec![Part::Float(Tensor::from_data(
             TensorData::new(beta_alpha, [2 * nv, n_embd]),
@@ -4368,8 +4549,17 @@ fn load_delta(
     let dt_bias = head_row(name::blk_bias(il, name::SSM_DT))?;
     Ok(DeltaWeights {
         spec: *spec,
-        qkv: reader.matrix(&blk(name::ATTN_QKV), cd, n_embd)?,
-        gate: reader.matrix(&blk(name::ATTN_GATE), spec.value_dim(), n_embd)?,
+        qkv_gate: gated::load_pair(
+            reader,
+            layout.qkv_gate_merged,
+            [
+                &blk(name::ATTN_QKV_GATE),
+                &blk(name::ATTN_QKV),
+                &blk(name::ATTN_GATE),
+            ],
+            [cd, spec.value_dim()],
+            n_embd,
+        )?,
         beta_alpha,
         out: reader.matrix(&blk(name::SSM_OUT), n_embd, spec.value_dim())?,
         conv: Tensor::from_data(TensorData::new(conv, [taps, cd]), reader.device),
@@ -4399,7 +4589,7 @@ fn load_layer(
     };
 
     let mixer = match (spec.delta(), spec.mla) {
-        (Some(delta), _) => Mixer::Delta(Box::new(load_delta(reader, hp, il, delta)?)),
+        (Some(delta), _) => Mixer::Delta(Box::new(load_delta(reader, hp, il, delta, layout)?)),
         (None, Some(mla)) => Mixer::Mla(Box::new(load_mla(reader, hp, il, spec, &mla)?)),
         (None, None) if hp.behavior.compressed_attention => {
             Mixer::Csa(Box::new(hyper::load_csa(reader, hp, il, spec)?))
@@ -4521,6 +4711,15 @@ fn load_layer(
         } else {
             None
         },
+        gated: if hp.behavior.gated_residual {
+            Some(Box::new(gated::load_layer_sites(reader, hp, il, layout)?))
+        } else {
+            None
+        },
+        ngram: match &hp.ngram {
+            Some(ng) if ng.layer == il => Some(Box::new(gated::load_ngram(reader, hp, il)?)),
+            _ => None,
+        },
     })
 }
 
@@ -4607,6 +4806,11 @@ impl Weights {
                 Some((ctx + tokens).mul_scalar(FRAC_1_SQRT_2))
             }
             _ => None,
+        };
+        // A gated-residual stream starts as copies of the embedding.
+        let x = match hp.gated {
+            Some(g) => Tensor::cat(vec![x; g.streams], 1),
+            None => x,
         };
         (x, ple)
     }
@@ -4777,7 +4981,8 @@ impl Weights {
             _ => None,
         };
         let seqs = trunk_seqs(layout, segs);
-        let pass = self.pass(ple, &seqs)?;
+        let mut pass = self.pass(ple, &seqs)?;
+        pass.ngram = self.ngram_rows(segs)?;
         self.write_mirror(&pass, kv, mirror)?;
         for il in self.first..self.end {
             x = self.layer(il, x, &pass, kv, slots, None)?;
@@ -4802,6 +5007,9 @@ impl Weights {
     /// (it is row-independent). The selected rows of all sequences share
     /// one norm and one LM head matmul, so the head weight is read once.
     fn finish(&self, x: Tensor<2>, segs: &[Seg<'_>]) -> Result<Vec<Forward>, CucaError> {
+        if segs.iter().any(|s| s.hidden == Hidden::Residual) {
+            return Err(err("the GPU engine returns no residual rows"));
+        }
         let n_embd = self.hp.n_embd;
         let mut outs: Vec<Forward> = segs.iter().map(|_| Forward::default()).collect();
         let mut ranges: Vec<Range<usize>> = Vec::new();
@@ -4828,8 +5036,7 @@ impl Weights {
         if ranges.is_empty() {
             return Ok(outs);
         }
-        let head = self.head_parts()?;
-        let normed = rms(take_rows(x, &ranges), Some(&head.norm), self.hp.eps);
+        let normed = self.final_norm(take_rows(x, &ranges))?;
 
         // The logits rows among the normed rows, per sequence: first row
         // among the head's rows and row count.
@@ -4975,14 +5182,27 @@ impl Weights {
             && seqs
                 .iter()
                 .all(|s| s.t == 1 && matches!(s.kv, PassKv::Trunk { .. }));
+        // A sparse-attention layer finds its index rows and its selected
+        // blocks through the sequences' tables.
+        let sparse = self.hp.layers.iter().any(|l| l.qsa.is_some());
+        let mut qsa_layout = None;
         let mut passes = Vec::with_capacity(seqs.len());
         let mut off = 0;
         for seq in seqs {
+            let tables = match &seq.kv {
+                PassKv::Trunk { layout, tables } if sparse => {
+                    qsa_layout.get_or_insert_with(|| (*layout).clone());
+                    tables.to_vec()
+                }
+                _ => Vec::new(),
+            };
             passes.push(SeqPass {
                 off,
                 t: seq.t,
+                start: seq.start,
                 slot: seq.slot,
                 masks: self.masks(seq, stack)?,
+                tables,
             });
             off += seq.t;
         }
@@ -4998,6 +5218,8 @@ impl Weights {
             q_scale,
             seqs: passes,
             stacked,
+            ngram: None,
+            qsa_layout,
         })
     }
 
@@ -5031,7 +5253,11 @@ impl Weights {
             });
             let blocks = match &seq.kv {
                 PassKv::Trunk { layout, tables } => {
-                    match layout.groups.iter().position(|g| g.window == spec.window) {
+                    match layout
+                        .groups
+                        .iter()
+                        .position(|g| g.window == spec.window && !g.compressed)
+                    {
                         Some(g) => {
                             let table = tables.get(g).ok_or_else(|| {
                                 err(format!("the sequence has no block table for group {g}"))
@@ -5135,6 +5361,10 @@ impl Weights {
         slots: &mut [DeltaSlot],
         ext: Option<&GpuExtKv>,
     ) -> Result<Tensor<2>, CucaError> {
+        let lw = &self.layers[il - self.first];
+        if let Some(g) = &lw.gated {
+            return self.gated_layer(il, lw, g, x, pass, kv, slots);
+        }
         let attn = self.mixer(il, &x, pass, kv, slots, ext)?;
         let x = self.attn_tail(il, x, attn);
         let f = self.ffn_half(il, &x)?;
@@ -5229,6 +5459,8 @@ impl Weights {
 
         // A gate projection of its own reads the same normed input.
         let own_gate = aw.gate.as_ref().map(|g| g.forward(h.clone()));
+        // A sparse-attention layer's indexer reads the same input.
+        let index_h = aw.indexer.as_ref().map(|_| h.clone());
         let (q, kv_proj) = aw.project(h, nh, nkv, d);
         let full_qk = hp.behavior.qk_norm_full;
         let q = match &aw.q_norm {
@@ -5283,6 +5515,9 @@ impl Weights {
             }
             kv[il] = Some(pool);
         }
+        if let (Some(ix), Some(h)) = (aw.indexer.as_deref(), &index_h) {
+            self.index_rows(il, ix, h.clone(), pass, kv)?;
+        }
 
         let src = spec.kv_source;
         let (pool_k, pool_v) = if src == usize::MAX {
@@ -5315,8 +5550,15 @@ impl Weights {
             scale: spec.scale,
             v_width: None,
         };
-        let attn =
-            attend_pass(pass, il, spec.window, &q, pool_k, pool_v, &call)?.reshape([t, nh * d]);
+        let sparse = match (aw.indexer.as_deref(), index_h) {
+            (Some(ix), Some(h)) => self.sparse_attend(il, ix, h, &q, pool_k, pool_v, pass, kv)?,
+            _ => None,
+        };
+        let attn = match sparse {
+            Some(attn) => attn,
+            None => attend_pass(pass, il, spec.window, &q, pool_k, pool_v, &call)?,
+        }
+        .reshape([t, nh * d]);
         let attn = match gate {
             Some(gate) => attn * activation::sigmoid(gate),
             None => attn,
@@ -5596,19 +5838,6 @@ impl FfnWeights {
     }
 }
 
-/// `x` scaled to unit length per head (the last dimension), with the
-/// reference's epsilon inside the root.
-fn l2_normalise(x: Tensor<3>) -> Tensor<3> {
-    let inv = x
-        .clone()
-        .square()
-        .sum_dim(2)
-        .add_scalar(1e-6)
-        .sqrt()
-        .recip();
-    x * inv
-}
-
 /// Rows `rows` of the `total` rows of `m` (the tensor itself when they are
 /// all of them: no operation to queue).
 fn row_range<const D: usize>(m: Tensor<D>, rows: &Range<usize>, total: usize) -> Tensor<D> {
@@ -5619,26 +5848,15 @@ fn row_range<const D: usize>(m: Tensor<D>, rows: &Range<usize>, total: usize) ->
     }
 }
 
-/// Row `ti` of the `t` rows of `m` (the tensor itself for a single row: no
-/// operation to queue).
-fn token_row<const D: usize>(m: Tensor<D>, ti: usize, t: usize) -> Tensor<D> {
-    if t == 1 { m } else { m.narrow(0, ti, 1) }
-}
-
 impl DeltaWeights {
     /// The layer's output `[T, n_embd]` for the normed rows `h [T, n_embd]`
     /// of the step's sequences, and the state of each sequence after its
     /// rows. `seqs` holds, per sequence, its row range in `h` and its state
-    /// before them (see [`super::delta`]: the same recurrence, run per token
-    /// on the device). The projections, the gate and the output matmul run
-    /// over all rows at once (each weight is read once per step); the
-    /// convolution and the recurrence run per sequence.
-    ///
-    /// Decode is host-bound (every queued operation costs the host time),
-    /// so a single token runs few, wide operations: the convolution
-    /// is one product and sum over the window, the key and query heads are
-    /// normalised together, and the value heads that share a key head
-    /// broadcast it instead of repeating it.
+    /// before them (see [`super::delta`]: the same recurrence on the device).
+    /// The projections and the output matmul run over all rows at once
+    /// (each weight is read once per step); the convolution, the recurrence
+    /// and the gated norm of a sequence are one launch of
+    /// [`delta_kernel::delta_step`].
     fn forward(
         &self,
         h: Tensor<2>,
@@ -5647,118 +5865,50 @@ impl DeltaWeights {
     ) -> (Tensor<2>, Vec<DeltaState>) {
         let d = &self.spec;
         let [total, _] = h.dims();
-        let (nv, dv, vd) = (d.n_v_heads, d.head_v_dim, d.value_dim());
+        let (nk, nv, dk, dv) = (d.n_k_heads, d.n_v_heads, d.head_k_dim, d.head_v_dim);
 
-        let mixed = linear(h.clone(), &self.qkv);
-        let z = linear(h.clone(), &self.gate);
+        let (mixed, z) = self.qkv_gate.forward(h.clone());
         let ba = linear(h, &self.beta_alpha);
-        let beta = activation::sigmoid(ba.clone().narrow(1, 0, nv));
-        // exp(ssm_a * softplus(alpha + dt_bias)), softplus linear above 20.
-        let pre = ba.narrow(1, nv, nv) + self.dt_bias.clone();
-        let soft = pre.clone().exp().log1p();
-        let soft = soft.mask_where(pre.clone().greater_elem(20.0), pre);
-        let decay = (soft * self.a.clone()).exp();
+        let a = self.a.clone().reshape([nv]);
+        let dt_bias = self.dt_bias.clone().reshape([nv]);
 
         let mut outs = Vec::with_capacity(seqs.len());
         let mut states = Vec::with_capacity(seqs.len());
         for (rows, state) in seqs {
-            let (o, next) = self.scan(
+            let call = delta_kernel::DeltaCall {
+                tokens: rows.len(),
+                n_k_heads: nk,
+                n_v_heads: nv,
+                head_k_dim: dk,
+                head_v_dim: dv,
+                conv_kernel: d.conv_kernel,
+                eps: eps as f32,
+                sigmoid_gate: d.sigmoid_gate,
+            };
+            let (y, s, conv) = delta_kernel::delta_step(
                 row_range(mixed.clone(), rows, total),
-                row_range(beta.clone(), rows, total),
-                row_range(decay.clone(), rows, total),
-                state,
+                row_range(z.clone(), rows, total),
+                row_range(ba.clone(), rows, total),
+                state.conv.clone(),
+                self.conv.clone(),
+                state.s.clone().reshape([nv, dk, dv]),
+                a.clone(),
+                dt_bias.clone(),
+                self.norm.clone(),
+                call,
             );
-            outs.push(o);
-            states.push(next);
+            outs.push(y);
+            states.push(DeltaState {
+                conv,
+                s: s.reshape([nv / nk, nk, dk, dv]),
+            });
         }
-        let o = if outs.len() == 1 {
+        let y = if outs.len() == 1 {
             outs.swap_remove(0)
         } else {
             Tensor::cat(outs, 0)
         };
-
-        // Gated RMSNorm per head: rms(o) * weight * silu(z).
-        let z = z.reshape([total, nv, dv]);
-        let y = rms(o, Some(&self.norm), eps) * activation::silu(z);
-        let out = linear(y.reshape([total, vd]), &self.out);
-        (out, states)
-    }
-
-    /// The convolution and the delta rule over the `t` rows of one sequence:
-    /// `mixed [t, conv_dim]` (the projected `[q | k | v]`), `beta` and
-    /// `decay` `[t, n_v_heads]`, from the sequence's `state`. Returns the
-    /// outputs `[t, n_v_heads, head_v_dim]` and the state after the rows.
-    fn scan(
-        &self,
-        mixed: Tensor<2>,
-        beta: Tensor<2>,
-        decay: Tensor<2>,
-        state: &DeltaState,
-    ) -> (Tensor<3>, DeltaState) {
-        let d = &self.spec;
-        let [t, _] = mixed.dims();
-        let device = mixed.device();
-        let (nk, nv, dk, dv) = (d.n_k_heads, d.n_v_heads, d.head_k_dim, d.head_v_dim);
-        let (kd, vd, taps) = (d.key_dim(), d.value_dim(), d.conv_kernel);
-        let rep = nv / nk;
-
-        // Causal depthwise convolution over `history ++ mixed`, then silu.
-        let padded = Tensor::cat(vec![state.conv.clone(), mixed], 0);
-        let conv = if t == 1 {
-            // The window is the whole padded history.
-            (padded.clone() * self.conv.clone()).sum_dim(0)
-        } else {
-            let tap = |i: usize| padded.clone().narrow(0, i, t) * self.conv.clone().narrow(0, i, 1);
-            let mut conv = tap(0);
-            for i in 1..taps {
-                conv = conv + tap(i);
-            }
-            conv
-        };
-        let x = activation::silu(conv);
-        let next_conv = padded.narrow(0, t, taps - 1);
-
-        // Queries and keys are adjacent in `x`: one normalisation of `2 * nk`
-        // heads.
-        let qk = l2_normalise(x.clone().narrow(1, 0, 2 * kd).reshape([t, 2 * nk, dk]));
-        let q = qk
-            .clone()
-            .narrow(1, 0, nk)
-            .mul_scalar(1.0 / (dk as f64).sqrt());
-        let k = qk.narrow(1, nk, nk);
-        let v = x.narrow(1, 2 * kd, vd).reshape([t, nv, dv]);
-
-        // The delta rule, one token at a time: decay the state, read what
-        // it predicts for `k`, write the correction, read the output. The
-        // state is `[rep, nk, dk, dv]`; value head `r * nk + j` reads key
-        // head `j`, which broadcasts over the leading axis.
-        let mut s = state.s.clone();
-        let mut rows = Vec::with_capacity(t);
-        for ti in 0..t {
-            let kt = token_row(k.clone(), ti, t).reshape([1, nk, dk, 1]);
-            let qt = token_row(q.clone(), ti, t).reshape([1, nk, dk, 1]);
-            let vt = token_row(v.clone(), ti, t).reshape([rep, nk, 1, dv]);
-            let bt = token_row(beta.clone(), ti, t).reshape([rep, nk, 1, 1]);
-            let gt = token_row(decay.clone(), ti, t).reshape([rep, nk, 1, 1]);
-            s = s * gt;
-            let kv_mem = (s.clone() * kt.clone()).sum_dim(2);
-            let delta = (vt - kv_mem) * bt;
-            s = s + kt * delta;
-            rows.push((s.clone() * qt).sum_dim(2).reshape([1, nv, dv]));
-            // Each token queues a few state-sized temporaries; without a
-            // periodic drain a long prefill chunk holds hundreds of MB of
-            // them at once. Best effort: a failed wait surfaces at the next
-            // readback.
-            if (ti + 1) % SCAN_DRAIN == 0 && ti + 1 < t {
-                let _ = device.sync();
-            }
-        }
-        let o = if t == 1 {
-            rows.swap_remove(0)
-        } else {
-            Tensor::cat(rows, 0)
-        };
-        (o, DeltaState { conv: next_conv, s })
+        (linear(y, &self.out), states)
     }
 }
 
@@ -6092,10 +6242,11 @@ mod tests {
     use super::super::cpu::Transformer;
     use super::super::paged::{KvPools, SeqBlocks};
     use super::super::split::SplitModel;
+    use super::super::tiny::qwen4::{Q4_CONTEXT, Q4_EOS};
     use super::super::tiny::{
-        Lcg, PROMPT, TinyDeepseek41, TinyMistral4, TinyModel, TinyMoe, TinyOptions, TinyQwen35,
-        TinySpec, VOCAB, write_deepseek41, write_mistral4, write_qwen35, write_spec,
-        write_tiny_model_with,
+        Lcg, PROMPT, TinyDeepseek41, TinyMistral4, TinyModel, TinyMoe, TinyOptions, TinyQwen4,
+        TinyQwen35, TinySpec, VOCAB, write_deepseek41, write_mistral4, write_qwen4, write_qwen35,
+        write_spec, write_tiny_model_with,
     };
     use super::super::{Model, SeqRows, StateSlot};
     use super::*;
@@ -6308,6 +6459,9 @@ mod tests {
         }
         for (label, spec) in [("qwen35", tiny_qwen35()), ("qwen35moe", tiny_qwen35moe())] {
             check_hybrid_model(&write_qwen35(&spec), device, label);
+        }
+        for (label, spec) in qwen4_variants() {
+            check_hybrid_model(&write_qwen4(&spec), device, label);
         }
         for (label, spec) in hyper_variants() {
             check_hyper_model(&write_deepseek41(&spec), device, label);
@@ -7138,6 +7292,140 @@ mod tests {
         TinyQwen35::default()
     }
 
+    /// The tiny Qwen4 MoE models of the GPU tests: merged pairs and split
+    /// ones.
+    fn qwen4_variants() -> Vec<(&'static str, TinyQwen4)> {
+        vec![
+            ("qwen4exp", TinyQwen4::default()),
+            (
+                "qwen4exp split",
+                TinyQwen4 {
+                    merged: false,
+                    ..TinyQwen4::default()
+                },
+            ),
+        ]
+    }
+
+    /// A prompt over the tiny vocabulary that holds the EOS id twice (the
+    /// n-gram windows cut there).
+    fn qwen4_prompt(n: usize) -> Vec<u32> {
+        let mut p: Vec<u32> = (0..n as u32)
+            .map(|i| {
+                let t = (i * 7 + 3 + i / 5) % VOCAB as u32;
+                if t == Q4_EOS { 2 } else { t }
+            })
+            .collect();
+        for at in [5, 23] {
+            if at < n {
+                p[at] = Q4_EOS;
+            }
+        }
+        p
+    }
+
+    /// Past twelve positions the tiny Qwen4's attention layer selects groups
+    /// (two of up to nine) plus its tail: the GPU's every-position logits of
+    /// a 40-token prompt equal the CPU's in one call, in chunks of 16 (the
+    /// groups and the n-gram history straddle the chunks) and token by token.
+    #[test]
+    fn gpu_qwen4_sparse_attention_matches_cpu() {
+        let Some(device) = test_device() else {
+            return;
+        };
+        let model = write_qwen4(&TinyQwen4::default());
+        let content = content_of(&model);
+        let p = qwen4_prompt(40);
+        let cpu = Transformer::load_dequantized(&content, Q4_CONTEXT)
+            .unwrap()
+            .forward(&p, 0, Want::All)
+            .unwrap()
+            .unwrap();
+        let vocab = cpu.len() / p.len();
+        let load = || GpuTransformer::load(&content, Q4_CONTEXT, device).unwrap();
+
+        let whole = load().forward(&p, 0, Want::All).unwrap().unwrap();
+        assert_matches_cpu(&cpu, &whole, LOOSE, "qwen4exp one call");
+
+        let mut gpu = load();
+        let mut chunked = Vec::new();
+        for start in (0..p.len()).step_by(16) {
+            let end = (start + 16).min(p.len());
+            chunked.extend(
+                gpu.forward(&p[start..end], start, Want::All)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_matches_cpu(&cpu, &chunked, LOOSE, "qwen4exp chunks of 16");
+
+        let mut gpu = load();
+        for (i, &token) in p.iter().enumerate() {
+            let row = gpu.forward(&[token], i, Want::Last).unwrap().unwrap();
+            assert_matches_cpu(
+                &cpu[i * vocab..(i + 1) * vocab],
+                &row,
+                LOOSE,
+                &format!("qwen4exp token {i}"),
+            );
+        }
+    }
+
+    /// The recurrent state of the tiny Qwen4 (the n-gram history before each
+    /// layer's delta-net state) exported by one engine and imported by the
+    /// other continues as that engine's own state does: GPU to CPU and CPU
+    /// to GPU. A state in another order is rejected.
+    #[test]
+    fn gpu_qwen4_snapshot_moves_to_the_cpu_and_back() {
+        let Some(device) = test_device() else {
+            return;
+        };
+        let model = write_qwen4(&TinyQwen4::default());
+        let content = content_of(&model);
+        let p = qwen4_prompt(30);
+        let (head, rest) = p.split_at(20);
+        let cpu_engine = || {
+            let mut cpu = Transformer::load_dequantized(&content, Q4_CONTEXT).unwrap();
+            cpu.forward(head, 0, Want::None).unwrap();
+            cpu
+        };
+        let (mut cpu, mut cpu_import) = (cpu_engine(), cpu_engine());
+        let mut gpu = GpuTransformer::load(&content, Q4_CONTEXT, device).unwrap();
+        assert!(gpu.forward(head, 0, Want::None).unwrap().is_none());
+
+        let from_gpu = gpu.snapshot_export(&gpu.snapshot(0).unwrap()).unwrap();
+        let from_cpu = cpu.snapshot_export(&cpu.snapshot(0).unwrap()).unwrap();
+        assert_eq!(
+            from_gpu.len(),
+            from_cpu.len(),
+            "one entry per recurrent cell"
+        );
+        for (i, (g, c)) in from_gpu.iter().zip(&from_cpu).enumerate() {
+            assert_matches_cpu(&c.conv, &g.conv, LOOSE, &format!("cell {i} conv"));
+            assert_matches_cpu(&c.s, &g.s, LOOSE, &format!("cell {i} state"));
+        }
+        let mut swapped = from_gpu.clone();
+        swapped.swap(0, 1);
+        assert!(gpu.snapshot_import(swapped).is_err(), "cells out of order");
+
+        let cpu_next = cpu.forward(rest, 20, Want::All).unwrap().unwrap();
+        let gpu_next = gpu.forward(rest, 20, Want::All).unwrap().unwrap();
+        assert_matches_cpu(&cpu_next, &gpu_next, LOOSE, "own states");
+
+        // GPU state into the CPU.
+        let states = cpu_import.snapshot_import(from_gpu).unwrap();
+        cpu_import.restore(0, &states, 20).unwrap();
+        let moved = cpu_import.forward(rest, 20, Want::All).unwrap().unwrap();
+        assert_matches_cpu(&cpu_next, &moved, LOOSE, "the GPU state on the CPU");
+
+        // CPU state into the GPU, over its own K/V rows of the prefix.
+        assert_eq!(gpu.solo.truncate(20), 20);
+        let snapshot = gpu.snapshot_import(from_cpu).unwrap();
+        gpu.restore(0, &snapshot, 20).unwrap();
+        let moved = gpu.forward(rest, 20, Want::All).unwrap().unwrap();
+        assert_matches_cpu(&cpu_next, &moved, LOOSE, "the CPU state on the GPU");
+    }
+
     fn tiny_qwen35moe() -> TinyQwen35 {
         TinyQwen35 {
             moe: Some(TinyMoe {
@@ -7426,7 +7714,7 @@ mod tests {
         batched.restore(3, &snapshot, pos).unwrap();
         for (k, st) in (3..).zip(steps[3..].iter().flatten().filter(|st| st.seq == 1)) {
             let rows = vec![SeqRows {
-                history: &[],
+                history: &tokens[1][..pos],
                 tokens: &tokens[1][pos..pos + st.n],
                 start_pos: pos,
                 tables: &seqs[1].tables,
@@ -7529,6 +7817,9 @@ mod tests {
         }
         for (label, spec) in [("qwen35", tiny_qwen35()), ("qwen35moe", tiny_qwen35moe())] {
             check_batched(&write_qwen35(&spec), device, label);
+        }
+        for (label, spec) in qwen4_variants() {
+            check_batched(&write_qwen4(&spec), device, label);
         }
         for (label, spec) in mistral4_variants() {
             check_batched(&write_mistral4(&spec), device, label);

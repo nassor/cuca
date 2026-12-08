@@ -916,6 +916,9 @@ fn guard(arch: ConvArch, hp: &Hp) -> Result<(), CucaError> {
             "block-scaled FP8 checkpoints (quantization_config.weight_block_size) are not supported",
         ));
     }
+    if arch == ConvArch::Qwen4Exp && hp.get("quantization_config").is_some() {
+        return Err(cfg_err("pre-quantized Qwen4 checkpoints are not supported"));
+    }
     match arch {
         ConvArch::Olmo2 if sliding_layers() => {
             return Err(cfg_err(
@@ -1004,7 +1007,7 @@ pub(crate) fn build(
     kv.raw("general.type", Value::String("model".into()));
     kv.raw("general.name", Value::String(name.to_string()));
     let n_layer = hp.n_layer()?;
-    let n_block = if arch.is_qwen35() {
+    let n_block = if arch.is_qwen_hybrid() {
         n_layer + n_mtp
     } else {
         n_layer
@@ -1047,55 +1050,11 @@ pub(crate) fn build(
             )?;
         }
         ConvArch::Qwen35 | ConvArch::Qwen35Moe => {
-            base(arch, hp, &mut kv, n_block)?;
-            kv.u32_opt(
-                "expert_feed_forward_length",
-                hp.uint(&["moe_intermediate_size"]),
-            )?;
-            kv.u32_opt(
-                "expert_shared_feed_forward_length",
-                hp.uint(&["shared_expert_intermediate_size"]),
-            )?;
-            if n_mtp > 0 {
-                kv.u32("nextn_predict_layers", n_mtp)?;
-            }
-            kv.u32("ssm.conv_kernel", hp.req_uint(&["linear_conv_kernel_dim"])?)?;
-            kv.u32("ssm.state_size", hp.req_uint(&["linear_key_head_dim"])?)?;
-            kv.u32("ssm.group_count", hp.req_uint(&["linear_num_key_heads"])?)?;
-            let n_v = hp.req_uint(&["linear_num_value_heads"])?;
-            kv.u32("ssm.time_step_rank", n_v)?;
-            kv.u32(
-                "ssm.inner_size",
-                hp.req_uint(&["linear_value_head_dim"])? * n_v,
-            )?;
-            if let Some(Json::Array(types)) = hp.get("layer_types") {
-                if types.len() != n_layer {
-                    return Err(cfg_err(format!(
-                        "layer_types has {} entries, expected num_hidden_layers ({n_layer})",
-                        types.len()
-                    )));
-                }
-                let mut rec: Vec<bool> = types
-                    .iter()
-                    .map(|t| t.as_str() == Some("linear_attention"))
-                    .collect();
-                rec.resize(n_block, false);
-                kv.bools("attention.recurrent_layers", &rec);
-            }
-            kv.u32(
-                "full_attention_interval",
-                hp.uint(&["full_attention_interval"]).unwrap_or(4),
-            )?;
-            let rope_dim = hp.head_dim()?;
-            let partial = hp
-                .rope_all()
-                .get("partial_rotary_factor")
-                .and_then(Json::as_f64)
-                .unwrap_or(0.25);
-            kv.u32("rope.dimension_count", (rope_dim as f64 * partial) as usize)?;
-            if !hp.rope_all().contains_key("mrope_section") {
-                kv.i32s("rope.dimension_sections", &[11, 11, 10, 0]);
-            }
+            qwen_hybrid(arch, hp, &mut kv, n_block, n_layer, n_mtp)?;
+        }
+        ConvArch::Qwen4Exp => {
+            qwen_hybrid(arch, hp, &mut kv, n_block, n_layer, n_mtp)?;
+            qwen4(hp, &mut kv, n_block, n_layer)?;
         }
         ConvArch::Mistral4 => mla(arch, hp, &mut kv, n_block)?,
         // Converted by `deepseek41`, which writes its own metadata.
@@ -1154,6 +1113,107 @@ pub(crate) fn build(
         kv: kv.items,
         extra,
     })
+}
+
+/// `Qwen3NextModel.set_gguf_parameters` as the Qwen 3.5 and Qwen4 converters
+/// inherit it: the MoE widths, the delta-net sizes, the recurrent layer
+/// pattern and the partial rotary width. `n_block` counts the `n_mtp`
+/// multi-token-prediction blocks after the `n_layer` trunk layers.
+fn qwen_hybrid(
+    arch: ConvArch,
+    hp: &Hp,
+    kv: &mut Kv,
+    n_block: usize,
+    n_layer: usize,
+    n_mtp: usize,
+) -> Result<(), CucaError> {
+    base(arch, hp, kv, n_block)?;
+    kv.u32_opt(
+        "expert_feed_forward_length",
+        hp.uint(&["moe_intermediate_size"]),
+    )?;
+    kv.u32_opt(
+        "expert_shared_feed_forward_length",
+        hp.uint(&["shared_expert_intermediate_size"]),
+    )?;
+    if n_mtp > 0 {
+        kv.u32("nextn_predict_layers", n_mtp)?;
+    }
+    kv.u32("ssm.conv_kernel", hp.req_uint(&["linear_conv_kernel_dim"])?)?;
+    kv.u32("ssm.state_size", hp.req_uint(&["linear_key_head_dim"])?)?;
+    kv.u32("ssm.group_count", hp.req_uint(&["linear_num_key_heads"])?)?;
+    let n_v = hp.req_uint(&["linear_num_value_heads"])?;
+    kv.u32("ssm.time_step_rank", n_v)?;
+    kv.u32(
+        "ssm.inner_size",
+        hp.req_uint(&["linear_value_head_dim"])? * n_v,
+    )?;
+    if let Some(types) = layer_types(hp, n_layer)? {
+        let mut rec: Vec<bool> = types.iter().map(|t| *t == "linear_attention").collect();
+        rec.resize(n_block, false);
+        kv.bools("attention.recurrent_layers", &rec);
+    }
+    kv.u32(
+        "full_attention_interval",
+        hp.uint(&["full_attention_interval"]).unwrap_or(4),
+    )?;
+    let rope_dim = hp.head_dim()?;
+    let partial = hp
+        .rope_all()
+        .get("partial_rotary_factor")
+        .and_then(Json::as_f64)
+        .unwrap_or(0.25);
+    kv.u32("rope.dimension_count", (rope_dim as f64 * partial) as usize)?;
+    if !hp.rope_all().contains_key("mrope_section") {
+        kv.i32s("rope.dimension_sections", &[11, 11, 10, 0]);
+    }
+    Ok(())
+}
+
+/// `layer_types`, one entry per trunk layer, when the config has it.
+fn layer_types(hp: &Hp, n_layer: usize) -> Result<Option<Vec<&str>>, CucaError> {
+    let Some(Json::Array(types)) = hp.get("layer_types") else {
+        return Ok(None);
+    };
+    if types.len() != n_layer {
+        return Err(cfg_err(format!(
+            "layer_types has {} entries, expected num_hidden_layers ({n_layer})",
+            types.len()
+        )));
+    }
+    Ok(Some(
+        types.iter().map(|t| t.as_str().unwrap_or("")).collect(),
+    ))
+}
+
+/// The keys `Qwen4ExpTextModel.set_gguf_parameters` adds over Qwen 3.5: the
+/// gated residual streams and the sparse-attention indexer, whose compress
+/// ratio is 0 on the linear-attention layers (and `indexer_compress_ratio` on
+/// every other layer and every multi-token-prediction block). The n-gram keys
+/// come from the checkpoint's tensors ([`super::qwen4::ple_kv`]).
+fn qwen4(hp: &Hp, kv: &mut Kv, n_block: usize, n_layer: usize) -> Result<(), CucaError> {
+    kv.u32("hyper_connection.count", hp.req_uint(&["hc_count"])?)?;
+    kv.u32("hyper_connection.low_rank", hp.req_uint(&["hc_lowrank"])?)?;
+    kv.u32(
+        "attention.indexer.head_count",
+        hp.req_uint(&["indexer_n_heads"])?,
+    )?;
+    kv.u32(
+        "attention.indexer.key_length",
+        hp.req_uint(&["indexer_head_dim"])?,
+    )?;
+    kv.u32("attention.indexer.top_k", hp.req_uint(&["indexer_budget"])?)?;
+    let ratio = hp.req_uint(&["indexer_compress_ratio"])? as i64;
+    let types = layer_types(hp, n_layer)?
+        .ok_or_else(|| cfg_err("a Qwen4 config.json needs `layer_types`"))?;
+    let ratios: Vec<i64> = (0..n_block)
+        .map(|i| match types.get(i) {
+            Some(&"linear_attention") => 0,
+            _ => ratio,
+        })
+        .collect();
+    kv.i32s("attention.compress_ratios", &ratios);
+    Ok(())
 }
 
 /// `general.sampling.*` (and `tokenizer.ggml.suppress_tokens`) from
@@ -1571,5 +1631,148 @@ mod tests {
                 .iter()
                 .all(|(k, _)| k != "tokenizer.ggml.suppress_tokens")
         );
+    }
+
+    /// The `text_config` of `Qwen/Qwen4-35B-A3B` at
+    /// `c93e56b88723044caa5fb44d752795e41f7a0cc8`.
+    fn qwen4_config() -> Json {
+        let types: Vec<&str> = (0..40usize)
+            .map(|i| {
+                if (i + 1).is_multiple_of(4) {
+                    "full_attention"
+                } else {
+                    "linear_attention"
+                }
+            })
+            .collect();
+        serde_json::json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "image_token_id": 248056,
+            "text_config": {
+                "eos_token_id": 248044, "full_attention_interval": 4, "hc_count": 4,
+                "hc_lowrank": 256, "head_dim": 256, "heads_per_ngram": 8, "hidden_size": 2048,
+                "indexer_budget": 2048, "indexer_compress_ratio": 4, "indexer_head_dim": 128,
+                "indexer_kv_heads": 1, "indexer_n_heads": 4, "layer_types": types,
+                "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128, "max_position_embeddings": 1048576,
+                "moe_intermediate_size": 512, "mtp_num_hidden_layers": 1, "ngram_size": 3,
+                "num_attention_heads": 16, "num_experts": 256, "num_experts_per_tok": 8,
+                "num_hidden_layers": 40, "num_key_value_heads": 2, "output_gate_type": "sigmoid",
+                "partial_rotary_factor": 0.25, "ple_conv_kernel_size": 4, "ple_layer_ids": [2],
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10],
+                    "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"},
+                "shared_expert_intermediate_size": 512, "split_ngram_parts": 128,
+                "tie_word_embeddings": false, "vocab_size": 248320
+            }
+        })
+    }
+
+    /// The metadata the unsloth GGUF of the same checkpoint carries (its
+    /// tokenizer and n-gram keys aside).
+    #[test]
+    fn qwen4_metadata_matches_the_published_gguf() {
+        let m = build(
+            ConvArch::Qwen4Exp,
+            &hp(qwen4_config()),
+            "t",
+            WeightQuant::Q8_0,
+            1,
+        )
+        .unwrap();
+        let u32s = |key: &str| match get(&m, &format!("qwen4exp.{key}")) {
+            Value::U32(n) => *n,
+            other => panic!("{key}: {other:?}"),
+        };
+        for (key, want) in [
+            ("block_count", 41),
+            ("nextn_predict_layers", 1),
+            ("context_length", 1048576),
+            ("embedding_length", 2048),
+            ("attention.head_count", 16),
+            ("attention.head_count_kv", 2),
+            ("attention.key_length", 256),
+            ("attention.value_length", 256),
+            ("rope.dimension_count", 64),
+            ("expert_count", 256),
+            ("expert_used_count", 8),
+            ("expert_feed_forward_length", 512),
+            ("expert_shared_feed_forward_length", 512),
+            ("ssm.conv_kernel", 4),
+            ("ssm.state_size", 128),
+            ("ssm.group_count", 16),
+            ("ssm.time_step_rank", 32),
+            ("ssm.inner_size", 4096),
+            ("full_attention_interval", 4),
+            ("hyper_connection.count", 4),
+            ("hyper_connection.low_rank", 256),
+            ("attention.indexer.head_count", 4),
+            ("attention.indexer.key_length", 128),
+            ("attention.indexer.top_k", 2048),
+        ] {
+            assert_eq!(u32s(key), want, "{key}");
+        }
+        assert!(matches!(get(&m, "qwen4exp.rope.freq_base"), Value::F32(f) if *f == 1e7));
+        assert!(
+            matches!(get(&m, "qwen4exp.attention.layer_norm_rms_epsilon"), Value::F32(f) if *f == 1e-6)
+        );
+        let Value::Array(sections) = get(&m, "qwen4exp.rope.dimension_sections") else {
+            panic!("sections");
+        };
+        assert!(matches!(
+            sections[..],
+            [
+                Value::I32(11),
+                Value::I32(11),
+                Value::I32(10),
+                Value::I32(0)
+            ]
+        ));
+        let attention = |i: usize| (i + 1).is_multiple_of(4) || i == 40;
+        let Value::Array(rec) = get(&m, "qwen4exp.attention.recurrent_layers") else {
+            panic!("recurrent_layers");
+        };
+        let rec: Vec<bool> = rec.iter().map(|v| matches!(v, Value::Bool(true))).collect();
+        assert_eq!(rec, (0..41).map(|i| !attention(i)).collect::<Vec<_>>());
+        let Value::Array(ratios) = get(&m, "qwen4exp.attention.compress_ratios") else {
+            panic!("compress_ratios");
+        };
+        let ratios: Vec<i32> = ratios
+            .iter()
+            .map(|v| match v {
+                Value::I32(r) => *r,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ratios,
+            (0..41)
+                .map(|i| if attention(i) { 4 } else { 0 })
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            m.kv.iter()
+                .all(|(k, _)| !k.contains("feed_forward_length") || k.contains("expert"))
+        );
+    }
+
+    #[test]
+    fn qwen4_needs_layer_types_and_refuses_pre_quantized_checkpoints() {
+        let mut cfg = qwen4_config();
+        cfg["text_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("layer_types");
+        let err = build(ConvArch::Qwen4Exp, &hp(cfg), "t", WeightQuant::F16, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("layer_types"), "{err}");
+        let mut cfg = qwen4_config();
+        cfg["quantization_config"] = serde_json::json!({"quant_method": "fp8"});
+        let err = build(ConvArch::Qwen4Exp, &hp(cfg), "t", WeightQuant::F16, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pre-quantized Qwen4"), "{err}");
     }
 }
