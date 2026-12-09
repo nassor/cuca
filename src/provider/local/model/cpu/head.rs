@@ -71,15 +71,21 @@
 //! # Proposal vocabulary
 //!
 //! The head's LM head is the trunk's, a full-vocabulary matmul per step. A
-//! draft is only a proposal, so a step ranks just the first [`PROPOSAL_ROWS`]
-//! token ids: byte-level BPE vocabularies number their pieces in merge order,
-//! which puts the frequent ones first (a tokenizer-specific heuristic that
-//! only affects proposal quality). Tokens beyond (rare pieces, the
-//! end-of-generation and other special tokens) are never proposed. The logits
-//! a step passes to `pick` cover those ids only, so an index is a token id;
-//! drafting from a distribution over a subset keeps speculative sampling
-//! exact, because the acceptance rule uses the distribution the draft was
-//! really drawn from and resamples a rejection from `max(0, p - q)`.
+//! draft is only a proposal, so by default ([`DraftVocab::Prefix`]) a step
+//! ranks just the first [`PREFIX_ROWS`] token ids: byte-level BPE
+//! vocabularies number their pieces in merge order, which puts the frequent
+//! ones first (a tokenizer-specific heuristic that only affects proposal
+//! quality). Tokens beyond (rare pieces, the end-of-generation and other
+//! special tokens) are never proposed. The logits a step passes to `pick`
+//! cover those ids only, so an index is a token id. [`DraftVocab::Full`]
+//! ranks every id; a list ([`DraftVocab::Qwen4`], [`DraftVocab::File`]) ranks
+//! its rows and the conversation's tokens it lacks
+//! ([`draft_vocab`](super::super::draft_vocab)), through the LM head's
+//! indexed product, and hands `pick` one logit per token id, `-inf` outside
+//! them. Drafting from a distribution over a subset keeps speculative
+//! sampling exact, because the acceptance rule uses the distribution the
+//! draft was really drawn from and resamples a rejection from `max(0, p -
+//! q)`.
 //!
 //! # Memory
 //!
@@ -91,11 +97,12 @@
 //! of `2 * dim` floats per slot when its block attends sparsely).
 
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::provider::local::gguf;
 use candle_core::{DType, Device, Tensor};
 
+use super::super::draft_vocab::{DraftList, DraftRows, PREFIX_ROWS};
 use super::super::layout::{LayerLayout, name};
 use super::super::params::LayerSpec;
 use super::super::{candle_err, err};
@@ -106,6 +113,7 @@ use super::{
     load_layer, rms,
 };
 use crate::error::CucaError;
+use crate::provider::local::DraftVocab;
 
 /// What turns the head block's output into the rows its LM head reads.
 enum HeadNorm {
@@ -115,9 +123,14 @@ enum HeadNorm {
     Gated(gated::Site),
 }
 
-/// Token ids a draft step ranks (the first ones of the vocabulary): see
-/// "Proposal vocabulary" in the [module docs](self).
-const PROPOSAL_ROWS: usize = 65_536;
+/// The token ids a draft step ranks: see "Proposal vocabulary" in the
+/// [module docs](self).
+enum Proposals {
+    /// The first `n` ids.
+    First(usize),
+    /// A list's tiers and context rows, over a vocabulary of `vocab` ids.
+    List { list: DraftList, vocab: usize },
+}
 
 /// The weights of a multi-token-prediction head, shared by every fork of it
 /// ([`NextnHead::fork`]).
@@ -132,9 +145,8 @@ pub(crate) struct NextnWeights {
     /// The block's attention and FFN weights.
     block: LayerWeights,
     spec: LayerSpec,
-    /// Rows of the LM head the draft steps rank: the first `vocab_rows` token
-    /// ids.
-    vocab_rows: usize,
+    /// The token ids the draft steps rank.
+    proposals: Proposals,
     /// Floats of the hidden row a pair carries: `n_embd`, or the residual
     /// stream width of a gated-residual model.
     width: usize,
@@ -152,6 +164,8 @@ pub(crate) struct NextnHead {
     /// The committed pairs and the tail; its capacity is the number of K/V
     /// slots.
     log: PairLog,
+    /// A list's context rows and the recency of its added tier.
+    rows: Option<Mutex<DraftRows>>,
 }
 
 impl NextnHead {
@@ -176,9 +190,17 @@ impl NextnHead {
             .collect()
     }
 
-    /// See [`PairLog::truncate`].
+    /// See [`PairLog::truncate`]; `truncate(0)` also forgets a list's
+    /// context rows (a new conversation).
     pub(crate) fn truncate(&mut self, shared: usize) {
         self.log.truncate(shared);
+        if shared == 0
+            && let Some(rows) = &mut self.rows
+        {
+            rows.get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reset();
+        }
     }
 
     /// A head over the same weights with an empty cache of its own: what a
@@ -193,6 +215,7 @@ impl NextnHead {
                 .qsa
                 .map(|q| Mutex::new(IndexSlab::new(self.log.capacity, &q))),
             log: PairLog::new(self.log.capacity),
+            rows: self.w.fresh_rows(),
         })
     }
 
@@ -208,25 +231,54 @@ impl NextnHead {
     }
 }
 
+impl NextnWeights {
+    /// The context rows of a new fork, when the head ranks a list.
+    fn fresh_rows(&self) -> Option<Mutex<DraftRows>> {
+        match &self.proposals {
+            Proposals::List { list, vocab } => Some(Mutex::new(DraftRows::new(list, *vocab))),
+            Proposals::First(_) => None,
+        }
+    }
+}
+
 impl Transformer {
     /// Load the multi-token-prediction head of this model from the GGUF file
     /// at `path` (index `content`): the first prediction block, block
-    /// `n_layer`.
+    /// `n_layer`, ranking the token ids `vocab` selects.
     ///
     /// # Errors
     ///
     /// [`CucaError::Provider`] when the file declares no prediction block or
-    /// lacks one of its tensors.
-    pub(crate) fn load_head(&self, content: &gguf::Content) -> Result<NextnHead, CucaError> {
-        self.load_head_with(content, false)
+    /// lacks one of its tensors; [`CucaError::Config`] for a draft
+    /// vocabulary list that does not fit the model, [`CucaError::Io`] for one
+    /// that cannot be read.
+    pub(crate) fn load_head(
+        &self,
+        content: &gguf::Content,
+        vocab: &DraftVocab,
+    ) -> Result<NextnHead, CucaError> {
+        self.load_head_ranking(content, false, vocab)
     }
 
-    /// [`Transformer::load_head`], with every matmul weight dequantized to
-    /// f32 when `dequantize` is set (the test reference).
+    /// [`Transformer::load_head`] with the default draft vocabulary, every
+    /// matmul weight dequantized to f32 when `dequantize` is set (the test
+    /// reference).
+    #[cfg(test)]
     pub(crate) fn load_head_with(
         &self,
         content: &gguf::Content,
         dequantize: bool,
+    ) -> Result<NextnHead, CucaError> {
+        self.load_head_ranking(content, dequantize, &DraftVocab::Prefix)
+    }
+
+    /// [`Transformer::load_head`], with every matmul weight dequantized to
+    /// f32 when `dequantize` is set (the test reference).
+    pub(crate) fn load_head_ranking(
+        &self,
+        content: &gguf::Content,
+        dequantize: bool,
+        vocab: &DraftVocab,
     ) -> Result<NextnHead, CucaError> {
         let hp = &self.hp;
         let Some(spec) = &hp.nextn else {
@@ -279,17 +331,27 @@ impl Transformer {
         let capacity = self.context_length;
         let shape = (1, spec.n_kv_head, capacity, spec.head_dim);
         let zeros = || Tensor::zeros(shape, DType::F32, &Device::Cpu).map_err(candle_err);
+        let proposals = match DraftList::resolve(vocab, self.vocab)? {
+            Some(list) => Proposals::List {
+                list,
+                vocab: self.vocab,
+            },
+            None if *vocab == DraftVocab::Full => Proposals::First(self.vocab),
+            None => Proposals::First(self.vocab.min(PREFIX_ROWS)),
+        };
+        let w = Arc::new(NextnWeights {
+            eh_proj,
+            enorm,
+            hnorm,
+            out,
+            block,
+            spec: spec.clone(),
+            proposals,
+            width,
+        });
         Ok(NextnHead {
-            w: Arc::new(NextnWeights {
-                eh_proj,
-                enorm,
-                hnorm,
-                out,
-                block,
-                spec: spec.clone(),
-                vocab_rows: self.vocab.min(PROPOSAL_ROWS),
-                width,
-            }),
+            rows: w.fresh_rows(),
+            w,
             kv: (zeros()?, zeros()?),
             index: spec.qsa.map(|q| Mutex::new(IndexSlab::new(capacity, &q))),
             log: PairLog::new(capacity),
@@ -353,6 +415,11 @@ impl Transformer {
                 .map_err(candle_err)?;
         }
         head.log.finish(first, ids.len(), d, pos, hidden);
+        if let Some(rows) = &mut head.rows {
+            rows.get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .note(tokens);
+        }
         Ok(())
     }
 
@@ -426,13 +493,36 @@ impl Transformer {
             return Err(err("head draft: needs the hidden row of the last position"));
         }
         let slot = head.log.reserve("head", k)?;
+        // The ids this round's steps rank, when the head ranks a list.
+        let ranked: Option<Vec<u32>> = match (&head.w.proposals, &head.rows) {
+            (Proposals::List { list, .. }, Some(rows)) => {
+                let mut rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
+                let added = rows.take_round();
+                Some(
+                    list.base
+                        .iter()
+                        .chain(if added { &list.added[..] } else { &[] })
+                        .chain(rows.context())
+                        .copied()
+                        .collect(),
+                )
+            }
+            _ => None,
+        };
         let mut drafts = Vec::with_capacity(k);
         let mut hidden = Cow::Borrowed(hidden);
         let mut token = first;
         for step in 0..k {
             let emb = self.embedding_rows(&[token])?;
             let (mut logits, next_hidden) = self
-                .head_step(head, emb, &hidden, slot + step, len - 1 + step)
+                .head_step(
+                    head,
+                    emb,
+                    &hidden,
+                    slot + step,
+                    len - 1 + step,
+                    ranked.as_deref(),
+                )
                 .map_err(candle_err)?;
             let Some(next) = pick(&mut logits) else { break };
             token = next;
@@ -443,8 +533,10 @@ impl Transformer {
     }
 
     /// One draft step: the pair `(hidden, embedded token)` of pair index `j`
-    /// goes into slot `slot`; returns the logits of the following token and
-    /// the hidden row the next step takes.
+    /// goes into slot `slot`; returns the logits of the following token (one
+    /// per token id the head ranks, or, with a list's `ranked` ids, one per
+    /// token id of the vocabulary, `-inf` outside them) and the hidden row
+    /// the next step takes.
     fn head_step(
         &self,
         head: &NextnHead,
@@ -452,6 +544,7 @@ impl Transformer {
         hidden: &[f32],
         slot: usize,
         j: usize,
+        ranked: Option<&[u32]>,
     ) -> candle_core::Result<(Vec<f32>, Vec<f32>)> {
         let Mixer::Attention(aw) = &head.w.block.mixer else {
             return Err(candle_core::Error::msg("the head block is not attention"));
@@ -473,7 +566,7 @@ impl Transformer {
                     .hp
                     .gated
                     .ok_or_else(|| candle_core::Error::msg("gated sites without a gated spec"))?;
-                let y = self.block_gated(&head.w.block, g, &x, None, attend)?;
+                let y = self.block_gated(&head.w.block, g, &x, None, attend, None)?;
                 let normed = site.mix(&y, gs, self.hp.eps as f32)?.0;
                 // The next step reads the block's residual stream.
                 (y, normed)
@@ -488,11 +581,27 @@ impl Transformer {
                 return Err(candle_core::Error::msg("a head site without block sites"));
             }
         };
-        let logits = self.head_rows(&normed, head.w.vocab_rows)?;
-        Ok((
-            logits.flatten_all()?.to_vec1::<f32>()?,
-            y.flatten_all()?.to_vec1::<f32>()?,
-        ))
+        let logits = match (ranked, &head.w.proposals) {
+            (Some(ids), Proposals::List { vocab, .. }) => {
+                let values = self
+                    .head_indexed(&normed, ids)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let mut logits = vec![f32::NEG_INFINITY; *vocab];
+                for (&id, v) in ids.iter().zip(values) {
+                    logits[id as usize] = v;
+                }
+                logits
+            }
+            (_, Proposals::First(n)) => self
+                .head_rows(&normed, *n)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            (None, Proposals::List { .. }) => {
+                return Err(candle_core::Error::msg("a list head step without its ids"));
+            }
+        };
+        Ok((logits, y.flatten_all()?.to_vec1::<f32>()?))
     }
 }
 
@@ -526,7 +635,9 @@ mod tests {
     /// The trunk and its head as the engine loads them (quantized).
     fn production(model: &TinyModel) -> (Transformer, NextnHead) {
         let m = load(model, CONTEXT);
-        let head = m.load_head(&content_of(model)).unwrap();
+        let head = m
+            .load_head(&content_of(model), &DraftVocab::Prefix)
+            .unwrap();
         (m, head)
     }
 
@@ -818,8 +929,8 @@ mod tests {
         let model = write_qwen35(&TinyQwen35::default());
         let (m, mut full) = production(&model);
         let (_, mut part) = production(&model);
-        assert_eq!(full.w.vocab_rows, VOCAB);
-        Arc::get_mut(&mut part.w).unwrap().vocab_rows = 5;
+        assert!(matches!(full.w.proposals, Proposals::First(VOCAB)));
+        Arc::get_mut(&mut part.w).unwrap().proposals = Proposals::First(5);
         let n = 6;
         let (tokens, hidden) = rows(n, 12);
         for head in [&mut full, &mut part] {
@@ -839,6 +950,54 @@ mod tests {
         .unwrap();
         assert_eq!(drafted.len(), 4);
         assert!(drafted.iter().all(|&t| t < 5), "{drafted:?}");
+    }
+
+    /// A draft vocabulary list: a step's logits are the whole vocabulary's at
+    /// the list's base ids and at the observed tokens the list lacks (its
+    /// context rows), bit for bit, and `-inf` everywhere else; the added
+    /// tier joins for a while once the trunk commits one of its ids; a
+    /// list for another vocabulary is refused.
+    #[test]
+    fn a_draft_vocabulary_list_ranks_its_rows_and_the_conversation() {
+        let model = write_qwen35(&TinyQwen35::default());
+        let content = content_of(&model);
+        let path =
+            std::env::temp_dir().join(format!("cuca-cpu-draft-vocab-{}.txt", std::process::id()));
+        std::fs::write(&path, format!("# n_vocab={VOCAB}\n11 12 13\n9 14\n")).unwrap();
+        let list = DraftVocab::File(path.clone());
+        let (m, mut full) = production(&model);
+        let mut head = m.load_head(&content, &list).unwrap();
+        let n = 6;
+        // Tokens 3, 8, 13, 5, 10, 15: all but 13 are outside the list.
+        let (tokens, hidden) = rows(n, 12);
+        assert!(tokens.contains(&3) && tokens.contains(&8), "{tokens:?}");
+        m.head_observe(&mut full, 0, &tokens, &hidden).unwrap();
+        m.head_observe(&mut head, 0, &tokens, &hidden).unwrap();
+        let last = &hidden[(n - 1) * D..];
+        let whole = chain(&m, &full, last, 4, n, 1);
+        let ranked = chain(&m, &head, last, 4, n, 1);
+        assert_eq!(ranked[0].len(), VOCAB);
+        let context: Vec<u32> = tokens
+            .iter()
+            .copied()
+            .filter(|t| ![9, 11, 12, 13, 14].contains(t))
+            .collect();
+        for id in 0..VOCAB as u32 {
+            let (got, want) = (ranked[0][id as usize], whole[0][id as usize]);
+            if [11, 12, 13].contains(&id) || context.contains(&id) {
+                assert_eq!(got, want, "id {id}");
+            } else {
+                assert_eq!(got, f32::NEG_INFINITY, "id {id}");
+            }
+        }
+        // An added-tier token (9) turns that tier on for the next rounds.
+        m.head_observe(&mut head, n, &[9], &hidden[..D]).unwrap();
+        let ranked = chain(&m, &head, &hidden[..D], 4, n + 1, 1);
+        assert!(ranked[0][9].is_finite() && ranked[0][14].is_finite());
+        std::fs::write(&path, "# n_vocab=99\n1 2\n").unwrap();
+        let e = m.load_head(&content, &list).err().unwrap().to_string();
+        assert!(e.contains("vocabulary of 99"), "{e}");
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// A cache that cannot hold the entries is an error naming the limit.
@@ -862,7 +1021,11 @@ mod tests {
             ..TinyQwen35::default()
         });
         let m = load(&model, CONTEXT);
-        let e = m.load_head(&content_of(&model)).err().unwrap().to_string();
+        let e = m
+            .load_head(&content_of(&model), &DraftVocab::Prefix)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(e.contains("no in-trunk multi-token-prediction head"), "{e}");
     }
 

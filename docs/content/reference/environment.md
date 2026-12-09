@@ -201,6 +201,7 @@ batching max_sequences=4
 | `engram` | `ram_bytes="2g" reader_threads=8` |
 | `convert` | `quant="q4_0" engram_quant="q8_0"` |
 | `drafter`, `draft_tokens` | `"in-trunk"` or any `source` form; an integer |
+| `draft_vocab` | `"prefix"`, `"full"`, `"qwen4"` or `file="ids.txt"` |
 
 - An unset `cache_dir` means the platform cache directory (next table). An unset or empty `hf_token` means anonymous access, so `"${HF_TOKEN:-}"` is a safe spelling.
 - `chat_template` wins over `chat_template_file`, which wins over the template a preset pins. An unreadable file is a `CucaError::Io`.

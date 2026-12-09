@@ -102,7 +102,7 @@ Found from the configuration alone:
 - `gpu_layers` with `shards`: ``gpu_layers cannot be combined with tensor parallelism (`shards`)``
 - `gpu_layers` with a `drafter`: ``gpu_layers cannot be combined with a `drafter` ``
 - `experts` `host` with a CPU device: `ExpertPlacement::Host keeps the experts on the CPU for a GPU device; ...`
-- `drafter "in-trunk"` with a GPU device: `DrafterSource::InTrunk runs on the CPU only, not on ...`
+- `draft_vocab` other than `"prefix"` without a drafter: ``draft_vocab ... needs a drafter that ranks a vocabulary (`drafter "in-trunk"` or a DFlash 2 drafter)``
 
 Found once the file header is read:
 
@@ -114,13 +114,17 @@ Found once the file header is read:
 - A Qwen 4 layer stage on a GPU: ``layer stages of `qwen4exp` run on the CPU: set `device "cpu"` on this node``
 - `host` or `tiered` experts on a model without experts: ``host experts need a mixture-of-experts model; `<architecture>` has no experts``, or the same with `expert tiers need`
 
+- `draft_vocab` other than `"prefix"` with another drafter (the Gemma 4 assistant, EAGLE, DFlash, DSpine, DSpark): `draft_vocab ... needs a drafter that ranks a vocabulary (the in-trunk head or a DFlash 2 drafter), not <drafter>`
+
 `gpu_layers` combines with batching, with `tiered` and with `host`. `shards` combines with batching and prefix reuse.
 
-The EAGLE, DFlash and DSpark drafters fail on a GPU device, each with its own message:
+The EAGLE, DFlash, DSpine and DSpark drafters and the in-trunk head of a Qwen 3.5 file fail on a GPU device, each with its own message (the in-trunk head of a Qwen 4 file and the DFlash 2 drafter run there):
 
 - EAGLE, `CucaError::Config`: `the EAGLE drafter runs on the CPU only, not on <device>`
-- DFlash, `CucaError::Provider`: `the DFlash drafter runs on the CPU only`
+- DFlash and DSpine, `CucaError::Config`: `the DFlash and DSpine drafters run on the CPU only: on a GPU only DFlash 2 runs`
+- DFlash 2 with `shards`, `CucaError::Config`: `the DFlash 2 drafter needs the whole model on one device`
 - DSpark, `CucaError::Provider`: `the DSpark drafter runs on the CPU only: use LocalDevice::Cpu`
+- Qwen 3.5 in-trunk head, `CucaError::Config`: ``the in-trunk head of `qwen35` runs on the CPU only: on a GPU only the gated-residual head of `qwen4exp` runs``
 
 ## Errors
 

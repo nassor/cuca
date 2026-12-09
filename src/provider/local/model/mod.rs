@@ -41,8 +41,9 @@
 //!   the file for the head ([`layout::name`] `nextn.*`), which
 //!   [`mtp::Drafter::InTrunk`] drives (module docs of [`cpu::NextnHead`]). The
 //!   final-norm hidden rows it reads, one per position, come from
-//!   `forward_ext(.., Hidden::PostNormAll, ..)`. The GPU engine does not run
-//!   it: `DrafterSource::InTrunk` on a GPU is a configuration error.
+//!   `forward_ext(.., Hidden::PostNormAll, ..)`. The GPU engine runs only the
+//!   gated-residual head of `qwen4exp` ([`gpu::GpuNextnHead`]); a Qwen 3.5
+//!   head asked for on a GPU fails to load.
 //!
 //! # Cache rollback
 //!
@@ -73,11 +74,11 @@
 //! A snapshot ([`Model::snapshot`], [`Model::restore`]) is a copy of one
 //! slot's state, which the engine's prefix store keeps next to the K/V
 //! blocks of the same prefix. The GPU engine follows the same rules for the
-//! live state and the snapshots (its states are immutable device tensors, so
-//! a snapshot is a set of handles and costs nothing) but keeps no verify
-//! record ([`Model::rollback_rows`] is 1 for a hybrid GPU model): on a GPU the
-//! batched rows equal single steps only up to float rounding, and no drafter
-//! can pair with a hybrid model there.
+//! live state, the snapshots (its states are immutable device tensors, so
+//! a snapshot is a set of handles and costs nothing) and the verify record:
+//! it keeps handles to the state before the call and to the call's projected
+//! rows, and replays the first rows of the call with the recurrence kernel,
+//! which computes them bit for bit as the call did.
 //!
 //! The engine consumes the returned length: it truncates its sequence's block
 //! tables to the retained prefix, prefills from there and reports that as the
@@ -179,6 +180,10 @@ pub(crate) mod csa_kernel;
 pub(crate) mod delta;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod delta_kernel;
+pub(crate) mod dflash2;
+#[cfg(feature = "provider-local-gpu")]
+pub(crate) mod dflash_kernel;
+pub(crate) mod draft_vocab;
 pub(crate) mod engram;
 pub(crate) mod engram_io;
 pub(crate) mod gated;
@@ -1182,8 +1187,9 @@ impl Model {
 
     /// Most rows of one `Want::All` forward call after which every
     /// intermediate length can still be returned to with
-    /// [`Model::rewind`]: unbounded unless the model is hybrid. A hybrid GPU
-    /// model keeps no verify record (1: only the end of a call).
+    /// [`Model::rewind`]: unbounded unless the model is hybrid
+    /// ([`cpu::MAX_VERIFY_ROWS`] then, on either device). A layer stage's
+    /// answer follows its workers' (see `chain`).
     pub(crate) fn rollback_rows(&self) -> usize {
         on_model!(self, m => m.rollback_rows())
     }

@@ -186,6 +186,7 @@ A `model` node holds a [`LocalModelConfig`](@/local/configuration.md). Its keys 
 - `kv_export`: none by default. Lets this model serve the K/V rows of prompts to decode nodes; takes `max_exports=2` (1 to 16 exports at once), or write it bare. Not with `shards`. See [K/V transfer](#k-v-transfer-between-servers).
 - `kv_import`: none by default. Lets the model take a prompt's K/V rows from a prefill node a [balancer](@/server/balancer.md#disaggregated-prefill) names. Takes `peers` (one or more base URLs, at most 16; the model only accepts a node listed here), `min_tokens` (default 1024, at least 16: shorter prompts are prefilled locally) and `timeout` (default `"120s"`, 1 s to 1 h). It is a server key, not part of the `LocalModelConfig`, and cannot be combined with `shards`.
 - `drafter`, `draft_tokens`: none by default. `"in-trunk"` or a source for a drafter file; tokens drafted per round, 1 to 16.
+- `draft_vocab`: `"prefix"` by default. What the draft steps of an in-trunk head or a DFlash 2 drafter rank: `"prefix"`, `"full"`, `"qwen4"` or `file="ids.txt"`; see [Draft vocabulary](@/local/drafting.md#draft-vocabulary).
 
 A device whose Cargo feature is off fails the load with a configuration error. The other keys (`sampling`, `engram`, `hf_token`, `shard_dirs`, `chat_template`) are listed on [Configuration files](@/reference/environment.md).
 

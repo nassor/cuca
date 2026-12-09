@@ -108,11 +108,12 @@ Other load errors are on [Limits and errors](@/local/limits-and-errors.md).
 ## What runs on the GPU
 
 - Every supported model architecture runs on the GPU, except the Gemma 4 mixture of experts (26B-A4B). It runs on the CPU only, and a GPU load of it fails with a `CucaError::Provider`.
-- The Gemma 4 assistant drafter runs on the GPU. The in-trunk head (Qwen 3.5, Qwen 4), EAGLE, DFlash and DSpark drafters are CPU only. See [Speculative decoding](@/local/drafting.md).
+- The Gemma 4 assistant drafter, the in-trunk head of a Qwen 4 file and the DFlash 2 drafter of Qwen4-35B-A3B run on the GPU. The in-trunk head of a Qwen 3.5 file, EAGLE, DFlash, DSpine and DSpark are CPU only. See [Speculative decoding](@/local/drafting.md).
 - A model larger than the card splits between the GPU and the CPU. See [Fit a large model](@/local/placement.md).
 - DeepSeek-V4.1 on a GPU has its own steps and limits: see [Run DeepSeek-V4.1](@/local/deepseek-v41.md).
-- Qwen 4 (`qwen4exp`) runs whole on one GPU: no `gpu_layers` split between the CPU and the GPU, no layer stages, no K/V transfer and no drafter. Each is refused with a `CucaError::Config`.
-- The GPU keeps activations in f32, so its logits differ slightly from the CPU's. A batch of rows equals single-token steps only to float rounding, so a speculative greedy run on a GPU can differ from plain decoding where two choices are that close.
+- Qwen 4 (`qwen4exp`) runs whole on one GPU: no `gpu_layers` split between the CPU and the GPU, no layer stages and no K/V transfer, each refused with a `CucaError::Config`. Its in-trunk head drafts on the same GPU.
+- The GPU keeps activations in f32, so its logits differ slightly from the CPU's. A batch of rows equals single-token steps only to float rounding, so a speculative greedy run on a GPU can differ from plain decoding where two choices are that close. A verification pass (up to 17 rows) runs most of its work through the same kernels as single-token steps, so such differences are rare there.
+- A prompt chunk of more than 64 tokens multiplies most quantized weights on the card's matrix cores (cooperative matrices on Vulkan, WMMA on ROCm): f16 inputs, f32 sums. Each product then rounds its inputs to f16, about 0.05 % per value, so a long prompt's logits differ from reading it token by token by more than f32 rounding. A card without f16 matrix cores runs the same products in f32.
 
 ## GPU memory
 

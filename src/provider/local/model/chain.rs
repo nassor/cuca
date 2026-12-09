@@ -617,9 +617,8 @@ impl ChainModel {
     /// # Errors
     ///
     /// [`CucaError::Config`] when a stage of the chain can roll back only one
-    /// row: it holds recurrent or compressor state on a device that keeps no
-    /// verification record (a GPU stage), so a rejected draft cannot be
-    /// undone there.
+    /// row: it holds recurrent or compressor state and answered that it keeps
+    /// no verification record, so a rejected draft cannot be undone there.
     pub(crate) fn check_drafter(&self, what: &str) -> Result<(), CucaError> {
         if self.rollback_rows() < 2 {
             return Err(CucaError::Config(format!(
@@ -630,7 +629,7 @@ impl ChainModel {
     }
 
     /// Make every worker answer that it can roll back `rows` rows (tests:
-    /// the answer of a stage on a device with no verification record).
+    /// the answer of a stage that keeps no verification record).
     #[cfg(test)]
     pub(crate) fn limit_rollback(&mut self, rows: usize) {
         for remote in &mut self.remotes {

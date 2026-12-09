@@ -252,6 +252,7 @@ The first load downloads the shards and converts them. Later loads open the cach
 | `MuseGlimmerAssistantModel` | `dflash`, the Muse Glimmer drafter |
 | `DFlashDraftModel` | `dflash`, standard block or block-causal DFlash drafter |
 | `DSpineDraftModel` | `dflash`, block-causal DFlash drafter with selected-prefix code bridge |
+| `DFlash2DraftModel` | `dflash`, causal DFlash 2 drafter with convolutions and a candidate selector |
 | `Ministral3ForCausalLM`, or `Mistral3ForConditionalGeneration` whose `text_config.model_type` is `ministral3` or `mistral` | `mistral3` |
 | `Mistral3ForConditionalGeneration` whose `text_config.model_type` is `mistral4` | `mistral4` |
 | `EagleMistralLarge3ForCausalLM` (read from `params.json` and `consolidated.safetensors`) | `mistral4-eagle`, a drafter |

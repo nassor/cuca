@@ -25,15 +25,29 @@
 //! launch, one per output row, read consecutive blocks:
 //!
 //! - [`MoeKernels::dense_gemv`]: `x . w` for a few input rows (decode,
-//!   batched decode, verification);
+//!   batched decode, verification); a Q8_0 weight serves up to
+//!   [`GEMV_TOKENS`] rows per block read;
 //! - [`MoeKernels::dense_dequant`]: a slice of rows of the weight as f32,
-//!   which a prefill multiplies with burn's float matmul.
+//!   which a prefill multiplies with burn's float matmul when [`mma`] does
+//!   not decode the format.
+//!
+//! The prefill's products of many rows run on the device's matrix cores
+//! instead ([`mma`]): the dense weights, and a resident pool's experts with
+//! the pairs grouped by expert. An expert's matrices are in the dense
+//! layout's block-major order too ([`pack_expert`]), so both read the
+//! blocks of consecutive rows from consecutive words.
+//!
+//! A dense weight may also be f32 words ([`DenseLayout::f32`], 32 values per
+//! block, no scale): a router and other small float projections that a
+//! decode step multiplies here instead of with burn's float matmul. The
+//! [`fused`] kernels run these dot products with the elementwise steps
+//! around them in one launch.
 //!
 //! The kernels are the only code here that is not plain tensor algebra. They
 //! are written in safe Rust (`#[cube(launch)]` with the checked `launch`),
 //! reach the backend through burn's `backend_extension` (the generated
 //! `Fusion` glue registers them as opaque operations) and read the pool in
-//! this module's own layout ([`ExpertFormat`], [`pack_matrix`]), not burn's
+//! this module's own layout ([`ExpertFormat`], [`pack_dense`]), not burn's
 //! quantized layout, so burn's autotune keys do not apply to them.
 //!
 //! The sum over experts is a separate kernel with a fixed order so that the
@@ -96,6 +110,8 @@ use super::quant::dequant_row;
 use crate::error::CucaError;
 use crate::provider::local::gguf::GgufType;
 
+pub(crate) mod fused;
+pub(crate) mod mma;
 mod native;
 
 use native::{block_elems_of, code, is_native_code, kv4, native_block};
@@ -280,7 +296,8 @@ fn scale_at(words: &[u32], index: usize, bits: u32) -> u32 {
     (words[index / per] >> (bits * (index % per) as u32)) & (u32::MAX >> (32 - bits))
 }
 
-/// Where a `[rows, cols]` matrix of one expert sits in a slot of the pool.
+/// Where a `[rows, cols]` matrix of one expert sits in a slot of the pool:
+/// its words in the block-major order of [`DenseLayout`], from `offset`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MatrixLayout {
     pub(crate) format: ExpertFormat,
@@ -390,16 +407,18 @@ fn le16(block: &[u8]) -> u32 {
     u32::from(u16::from_le_bytes([block[0], block[1]]))
 }
 
-/// Append the kernel words of the `[rows, cols]` matrix of type `dtype`
-/// whose file bytes are `raw` to `out`: the values of every block, then the
-/// scales (f16, two per word; MXFP4's E8M0 bytes, four per word) and, for
-/// Q4_1, the f16 minimums, two per word.
+/// Append the words of the `[rows, cols]` matrix of type `dtype` whose file
+/// bytes are `raw` to `out` in row-major block order (the order
+/// [`pack_dense`] rearranges): the values of every block, then the scales
+/// (f16, two per word; MXFP4's E8M0 bytes, four per word) and, for Q4_1, the
+/// f16 minimums, two per word. Only the formats of values and scale arrays;
+/// [`pack_dense`] writes the native formats itself.
 ///
 /// # Errors
 ///
-/// [`CucaError::Provider`] for a length that does not match the shape, or a
-/// dtype the dequantizer cannot read.
-pub(crate) fn pack_matrix(
+/// [`CucaError::Provider`] for a length that does not match the shape, a
+/// native format, or a dtype the dequantizer cannot read.
+fn pack_matrix(
     layout: &MatrixLayout,
     dtype: impl Into<GgufType>,
     raw: &[u8],
@@ -521,35 +540,20 @@ pub(crate) fn pack_matrix(
                 }
             }
         }
-        // Every other format is a native one: the file's blocks, word-major
-        // (see `native`).
-        _ => {
-            if ExpertFormat::of(dtype) != layout.format {
-                return Err(err(format!(
-                    "{} for a {:?} matrix",
-                    dtype.name(),
-                    layout.format
-                )));
-            }
-            native::pack_native(
-                layout.format.code(),
-                layout.rows,
-                layout.cols,
-                raw,
-                false,
-                values,
-            )?;
+        native => {
+            return Err(err(format!("{native:?} has no row-major words")));
         }
     }
     Ok(())
 }
 
-/// The words of one expert (gate, up, down in this order) from its three
-/// matrices' file bytes, shared so that a RAM-tier hit uploads without a copy.
+/// The words of one expert (gate, up, down in this order, each as
+/// [`pack_dense`] orders it) from its three matrices' file bytes, shared so
+/// that a RAM-tier hit uploads without a copy.
 ///
 /// # Errors
 ///
-/// As [`pack_matrix`].
+/// As [`pack_dense`].
 pub(crate) fn pack_expert<T: Into<GgufType> + Copy>(
     layout: &SlotLayout,
     dtypes: [T; 3],
@@ -558,16 +562,25 @@ pub(crate) fn pack_expert<T: Into<GgufType> + Copy>(
     down: &[u8],
 ) -> Result<Arc<[u32]>, CucaError> {
     let mut words = Vec::with_capacity(layout.words);
-    pack_matrix(&layout.gate, dtypes[0], gate, &mut words)?;
-    pack_matrix(&layout.up, dtypes[1], up, &mut words)?;
-    pack_matrix(&layout.down, dtypes[2], down, &mut words)?;
+    for (m, dtype, raw) in [
+        (&layout.gate, dtypes[0], gate),
+        (&layout.up, dtypes[1], up),
+        (&layout.down, dtypes[2], down),
+    ] {
+        let dense = DenseLayout {
+            format: m.format,
+            rows: m.rows,
+            cols: m.cols,
+        };
+        words.extend(pack_dense(&dense, dtype, raw)?);
+    }
     Ok(words.into())
 }
 
 /// A dense `[rows, cols]` weight (an attention projection, a dense FFN
-/// matrix, the LM head) in the layout of the dense kernels: like a slot's
-/// matrix, but in block-major order, so that the threads of a launch, one
-/// per row, read consecutive blocks. The block `b` of row `r` is block `b *
+/// matrix, the LM head) in the layout of the kernels, the layout of a slot's
+/// matrix too: block-major, so that the threads of a launch, one per row,
+/// read consecutive blocks. The block `b` of row `r` is block `b *
 /// rows + r`; the values of all blocks come first (4 words per Q4 or MXFP4
 /// block, 8 per Q8 block), then the scales (f16, two per word; MXFP4's E8M0
 /// bytes, four per word) and, for Q4_1, the f16 minimums, two per word, in the
@@ -602,6 +615,25 @@ impl DenseLayout {
             )));
         }
         Ok(Self { format, rows, cols })
+    }
+
+    /// The layout of a `[rows, cols]` weight held as f32 words (a router
+    /// the matrix-vector kernel reads, see [`pack_dense`]).
+    ///
+    /// # Errors
+    ///
+    /// [`CucaError::Config`] for a row that is not whole 32-element blocks.
+    pub(crate) fn f32(rows: usize, cols: usize) -> Result<Self, CucaError> {
+        if !cols.is_multiple_of(BLOCK) {
+            return Err(CucaError::Config(format!(
+                "an f32 dense weight of rows of {cols} values has no block layout"
+            )));
+        }
+        Ok(Self {
+            format: ExpertFormat::F32,
+            rows,
+            cols,
+        })
     }
 
     pub(crate) fn blocks_per_row(&self) -> usize {
@@ -670,7 +702,6 @@ pub(crate) fn pack_dense(
             layout.rows,
             layout.cols,
             raw,
-            true,
             &mut out,
         )?;
         return Ok(out);
@@ -699,7 +730,9 @@ pub(crate) fn pack_dense(
             let (from, to) = (r * bpr + b, b * rows + r);
             dst_values[to * vw..(to + 1) * vw]
                 .copy_from_slice(&src_values[from * vw..(from + 1) * vw]);
-            put_scale(dst_scales, to, scale_at(src_rest, from, bits), bits);
+            if layout.format.has_scale() {
+                put_scale(dst_scales, to, scale_at(src_rest, from, bits), bits);
+            }
             if layout.format.has_min() {
                 put_scale(
                     dst_mins,
@@ -776,9 +809,15 @@ pub(crate) struct RouteSpec {
     pub(crate) norm: bool,
 }
 
-/// Threads of a router cube at most: a layer with more experts has each
-/// thread loop over several.
+/// Threads of a router cube per part at most: a layer with more experts has
+/// each thread loop over several.
 const ROUTE_DIM: usize = 256;
+
+/// Parts the router's scans are split into at most ([`route_kernel`]).
+const ROUTE_PARTS: usize = 4;
+
+/// Threads of a router cube at most.
+const ROUTE_UNITS: usize = 1024;
 
 /// Router output `[ids | weights]` shape of `tokens` tokens.
 fn route_len(call: &MoeCall) -> usize {
@@ -866,9 +905,10 @@ fn mxfp4_block_dot(pool: &Tensor<u32>, wb: usize, e: u32, x: &Tensor<f32>, xo: u
 }
 
 /// Partial dot product of row `row` of the matrix at `matrix` (words from the
-/// start of the pool) with `x[x_base..]` over the blocks `first`, `first +
-/// step`, ... (`count` of them); the matrix has `nblk` blocks in all, `sink`
-/// is only the buffer the decoders of [`native`] would store values in.
+/// start of the pool, block-major: block `b` of the row is block `b * rows +
+/// row`) with `x[x_base..]` over the blocks `first`, `first + step`, ...
+/// (`count` of them); the matrix has `nblk` blocks in all, `sink` is only
+/// the buffer the decoders of [`native`] would store values in.
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn dot_row(
@@ -889,10 +929,11 @@ fn dot_row(
     sink: &mut Tensor<f32>,
 ) -> f32 {
     let elems = comptime![block_elems_of(format)];
+    let rows = nblk / blocks_per_row;
     let mut acc = 0.0f32;
     for i in 0..count {
         let b = first + i * step;
-        let block = row * blocks_per_row + b;
+        let block = b * rows + row;
         let xo = x_base + b * elems;
         if comptime![is_native_code(format)] {
             acc += native_block(
@@ -986,20 +1027,27 @@ fn route_score(l: f32, top: f32, scoring: u32) -> f32 {
     score
 }
 
-/// Scores and top-`n_used` per token: one cube of `dim` threads (a power of
-/// two, at most [`ROUTE_DIM`]) per token, thread `t` holding the experts `t`,
-/// `t + dim`, ... (`per` of them, so any number of experts fits). The softmax
-/// divisor is summed in expert order by one thread and the selection repeats
-/// an argmax tree over the thread-local bests (the key is the score plus the
-/// bias; lower expert first on ties, which is a total order, so the result does
-/// not depend on the tree) `n_used` times: the result is the host's
-/// `route_with` up to the `exp`, `ln` and `sqrt` implementations.
+/// Scores and top-`n_used` per token: one cube of `dim * parts` threads per
+/// token (`dim` a power of two, at most [`ROUTE_DIM`]); thread `(part, t)`
+/// holds the experts `t`, `t + dim`, ... (`per` of them, so any number of
+/// experts fits) and part `part` of every scan: the experts `part * chunk..`
+/// (`chunk = ceil(n_expert / parts)`). The row's logits go to shared memory
+/// once; the largest is the maximum of the parts' maxima (exact in any
+/// order), and, once the keys (the score plus the bias) are in shared
+/// memory, each thread counts the experts of its part that come before each
+/// of its own in the selection order (higher key first, lower expert first on
+/// ties, a total order); the parts' counts, added, are the expert's rank, and
+/// an expert whose rank is below `n_used` is the `rank`th pick. The softmax
+/// divisor is summed in expert order by one thread and the kept scores in
+/// pick order: the result is the host's `route_with` up to the `exp`, `ln`
+/// and `sqrt` implementations.
 #[cube(launch)]
 fn route_kernel(
     logits: &Tensor<f32>,
     bias: &Tensor<f32>,
     out: &mut Tensor<f32>,
     tokens: u32,
+    stride: u32,
     norm: u32,
     scoring: u32,
     has_bias: u32,
@@ -1008,126 +1056,128 @@ fn route_kernel(
     #[comptime] n_used: usize,
     #[comptime] dim: usize,
     #[comptime] per: usize,
-    #[comptime] slots: usize,
-    #[comptime] steps: usize,
+    #[comptime] parts: usize,
 ) {
+    let chunk = comptime![n_expert.div_ceil(parts)];
     let tok = CUBE_POS_X as usize;
-    let tid = UNIT_POS_X as usize;
-    let base = tok * n_expert;
-    let mut red = Shared::<[f32]>::new_slice(dim);
-    let mut who = Shared::<[u32]>::new_slice(dim);
-    let mut keys = Shared::<[f32]>::new_slice(slots);
-
-    // The largest logit of the row: each thread's experts, then a tree.
-    let mut mine = logits[base];
-    for j in 0..per {
-        let e = tid + j * dim;
-        if e < n_expert {
-            if logits[base + e] > mine {
-                mine = logits[base + e];
-            }
-        }
-    }
-    red[tid] = mine;
-    sync_cube();
-    let mut s = (tid - tid) + dim / 2usize;
-    for _ in 0..steps {
-        if tid < s {
-            if red[tid + s] > red[tid] {
-                red[tid] = red[tid + s];
-            }
-        }
-        sync_cube();
-        s = s / 2usize;
-    }
-    let top = red[0];
-    sync_cube();
-
-    // The selection key of every expert; the padding past the last expert and
-    // the experts already taken hold a value below every key.
-    let lowest = f32::cast_from(tid - tid) - 3.0e38f32;
-    for j in 0..per {
-        let e = tid + j * dim;
-        let mut key = lowest;
-        if e < n_expert {
-            key = route_score(logits[base + e], top, scoring);
-            if has_bias != 0u32 {
-                key = key + bias[e];
-            }
-        }
-        keys[e] = key;
-    }
-    sync_cube();
-
-    // The softmax divisor: the sum of `exp(l - top)` over the experts in
-    // order (the keys when there is no bias).
-    let mut total = top - top;
-    if tid == 0usize {
-        if scoring == 0u32 {
-            for e in 0..n_expert {
-                if has_bias != 0u32 {
-                    total += (logits[base + e] - top).exp();
-                } else {
-                    total += keys[e];
-                }
-            }
-        }
-    }
-
-    let weights_at = usize::cast_from(tokens) * n_used;
-    let mut kept = top - top;
-    for i in 0..n_used {
-        let mut best_key = keys[tid];
-        let mut best_at = u32::cast_from(tid);
-        for j in 1..per {
+    let tid = UNIT_POS_X as usize % dim;
+    let part = UNIT_POS_X as usize / dim;
+    let base = tok * usize::cast_from(stride);
+    let mut vals = Shared::<[f32]>::new_slice(n_expert);
+    let mut keys = Shared::<[f32]>::new_slice(n_expert);
+    let mut tops = Shared::<[f32]>::new_slice(parts);
+    let mut ranks = Shared::<[u32]>::new_slice(n_expert * parts);
+    let mut picked = Shared::<[f32]>::new_slice(n_used);
+    let mut picked_id = Shared::<[u32]>::new_slice(n_used);
+    if part == 0usize {
+        for j in 0..per {
             let e = tid + j * dim;
-            if keys[e] > best_key {
-                best_key = keys[e];
-                best_at = u32::cast_from(e);
+            if e < n_expert {
+                vals[e] = logits[base + e];
             }
         }
-        red[tid] = best_key;
-        who[tid] = best_at;
-        sync_cube();
-        let mut s = (tid - tid) + dim / 2usize;
-        for _ in 0..steps {
-            if tid < s {
-                let a = red[tid];
-                let b = red[tid + s];
-                let ia = who[tid];
-                let ib = who[tid + s];
-                if b > a || (b == a && ib < ia) {
-                    red[tid] = b;
-                    who[tid] = ib;
-                }
-            }
-            sync_cube();
-            s = s / 2usize;
+    }
+    sync_cube();
+
+    // This part's largest logit (every thread of the part finds the same;
+    // the first logit joins every part, which leaves the row's maximum as it
+    // is). A part past the last expert has an empty range.
+    let lo = part * chunk;
+    let mut hi = lo + chunk;
+    if hi > n_expert {
+        hi = n_expert;
+    }
+    let mut top = vals[0];
+    for e in lo..hi {
+        if vals[e] > top {
+            top = vals[e];
         }
-        let best = usize::cast_from(who[0]);
-        sync_cube();
-        if tid == 0usize {
-            let raw = route_score(logits[base + best], top, scoring);
-            out[tok * n_used + i] = f32::cast_from(best);
-            out[weights_at + tok * n_used + i] = raw;
-            kept += raw;
-            keys[best] = lowest;
-        }
-        sync_cube();
     }
     if tid == 0usize {
-        let mut denom = total;
-        if scoring == 1u32 {
-            denom = (top - top) + 1.0f32;
+        tops[part] = top;
+    }
+    sync_cube();
+    top = tops[0];
+    for p in 1..parts {
+        if tops[p] > top {
+            top = tops[p];
         }
+    }
+    if part == 0usize {
+        for j in 0..per {
+            let e = tid + j * dim;
+            if e < n_expert {
+                let mut key = route_score(vals[e], top, scoring);
+                if has_bias != 0u32 {
+                    key = key + bias[e];
+                }
+                keys[e] = key;
+            }
+        }
+    }
+    sync_cube();
+
+    for j in 0..per {
+        let e = tid + j * dim;
+        if e < n_expert {
+            let key = keys[e];
+            let mut rank = 0u32;
+            for o in lo..hi {
+                let other = keys[o];
+                if other > key || (other == key && o < e) {
+                    rank += 1u32;
+                }
+            }
+            ranks[e * parts + part] = rank;
+        }
+    }
+    sync_cube();
+    if part == 0usize {
+        for j in 0..per {
+            let e = tid + j * dim;
+            if e < n_expert {
+                let mut rank = 0u32;
+                for p in 0..parts {
+                    rank += ranks[e * parts + p];
+                }
+                let r = usize::cast_from(rank);
+                if r < n_used {
+                    picked[r] = route_score(vals[e], top, scoring);
+                    picked_id[r] = u32::cast_from(e);
+                }
+            }
+        }
+    }
+    sync_cube();
+
+    if tid == 0usize && part == 0usize {
+        let weights_at = usize::cast_from(tokens) * n_used;
+        let mut kept = top - top;
+        for i in 0..n_used {
+            kept += picked[i];
+        }
+        let mut denom = (top - top) + 1.0f32;
         if norm != 0u32 {
             denom = kept;
             if scoring == 1u32 {
                 denom = kept + 1.0e-20f32;
             }
+        } else if scoring == 0u32 {
+            // The softmax divisor: the sum of `exp(l - top)` over the
+            // experts in order (the keys when there is no bias).
+            let mut total = top - top;
+            for e in 0..n_expert {
+                if has_bias != 0u32 {
+                    total += (vals[e] - top).exp();
+                } else {
+                    total += keys[e];
+                }
+            }
+            denom = total;
         }
         for i in 0..n_used {
-            out[weights_at + tok * n_used + i] = out[weights_at + tok * n_used + i] / denom * scale;
+            out[tok * n_used + i] = f32::cast_from(picked_id[i]);
+            out[weights_at + tok * n_used + i] = picked[i] / denom * scale;
         }
     }
 }
@@ -1149,9 +1199,9 @@ fn expert_lanes(blocks_per_row: usize) -> usize {
 
 /// Lanes of an output row of the expert kernels (a power of two dividing
 /// [`EXPERT_GROUP`]): the blocks of a row are split over the lanes, which
-/// makes the weight reads of a cube coalesced (the lanes of a row read
-/// consecutive blocks) and gives a launch of a few pairs, a decode step,
-/// enough threads to fill the device.
+/// makes the weight reads of a cube coalesced (lane `l` of the cube's
+/// consecutive rows reads consecutive blocks) and gives a launch of a few
+/// pairs, a decode step, enough threads to fill the device.
 const EXPERT_LANES: usize = 8;
 
 /// `hidden[pair] = act(gate . x) * (up . x)`. A cube of [`EXPERT_GROUP`]
@@ -1263,29 +1313,37 @@ fn up_kernel(
             g += gate_part[tid + l];
             u += up_part[tid + l];
         }
-        // The SwiGLU clamp (`Glu::apply`): the gate from above, the up branch
-        // to `[-clamp, clamp]`, before the activation; 0 is none.
-        if clamp > 0.0f32 {
-            if g > clamp {
-                g = clamp;
-            }
-            if u > clamp {
-                u = clamp;
-            }
-            if u < -clamp {
-                u = -clamp;
-            }
-        }
-        let mut a = g / (1.0f32 + (-g).exp());
-        if act != 0u32 {
-            let z = 0.797_884_6f32 * (g + 0.044_715f32 * g * g * g);
-            let e = (-2.0f32 * f32::abs(z)).exp();
-            let t = (1.0f32 - e) / (1.0f32 + e);
-            let th = if z < 0.0f32 { -t } else { t };
-            a = 0.5f32 * g * (1.0f32 + th);
-        }
-        hidden[pi * usize::cast_from(ff) + row] = a * u;
+        hidden[pi * usize::cast_from(ff) + row] = glu(g, u, act, clamp);
     }
+}
+
+/// `act(gate) * up` with the SwiGLU clamp (`Glu::apply`): the gate from
+/// above, the up branch to `[-clamp, clamp]`, before the activation; a
+/// `clamp` of 0 is none. `act` 0 is SiLU, else the tanh GELU.
+#[cube]
+fn glu(gate: f32, up: f32, act: u32, clamp: f32) -> f32 {
+    let mut g = gate;
+    let mut u = up;
+    if clamp > 0.0f32 {
+        if g > clamp {
+            g = clamp;
+        }
+        if u > clamp {
+            u = clamp;
+        }
+        if u < -clamp {
+            u = -clamp;
+        }
+    }
+    let mut a = g / (1.0f32 + (-g).exp());
+    if act != 0u32 {
+        let z = 0.797_884_6f32 * (g + 0.044_715f32 * g * g * g);
+        let e = (-2.0f32 * f32::abs(z)).exp();
+        let t = (1.0f32 - e) / (1.0f32 + e);
+        let th = if z < 0.0f32 { -t } else { t };
+        a = 0.5f32 * g * (1.0f32 + th);
+    }
+    a * u
 }
 
 /// `scratch[pair] = weight * (down . hidden[pair])`, the lanes of a row
@@ -1392,15 +1450,22 @@ fn write_kernel(pool: &mut Tensor<u32>, data: &Tensor<u32>, offset: u32, words: 
 /// Threads of a cube of [`dense_gemv_kernel`].
 const GEMV_GROUP: usize = 64;
 
+/// Tokens a cube of [`dense_gemv_q8_tokens_kernel`] serves at most: the
+/// rows of a verification call or a drafter's block read their weight
+/// blocks once.
+const GEMV_TOKENS: usize = 8;
+
 /// Threads per row of [`dense_gemv_kernel`] for a weight of `rows` rows of
-/// `blocks_per_row` blocks and `tokens` input rows: a power of two up to
-/// [`GEMV_GROUP`] and the blocks per row, growing while the launch has fewer
-/// than 256 cubes, so that a weight with few rows still fills the device.
-fn gemv_lanes(rows: usize, blocks_per_row: usize, tokens: usize) -> usize {
+/// `blocks_per_row` blocks: a power of two up to [`GEMV_GROUP`] and the
+/// blocks per row, growing while one input row's launch has fewer than 256
+/// cubes, so that a weight with few rows still fills the device. A function
+/// of the layout alone, so that a row's sum does not depend on how many
+/// input rows share the launch.
+fn gemv_lanes(rows: usize, blocks_per_row: usize) -> usize {
     let mut lanes = 1;
     while lanes < GEMV_GROUP
         && lanes * 2 <= blocks_per_row
-        && rows.div_ceil(GEMV_GROUP / lanes) * tokens < 256
+        && rows.div_ceil(GEMV_GROUP / lanes) < 256
     {
         lanes *= 2;
     }
@@ -1448,6 +1513,13 @@ fn dense_dot(
                 0usize,
                 false,
             );
+        } else if comptime![format == code::F32] {
+            let wb = block * 32usize;
+            let mut s = 0.0f32;
+            for i in 0..32usize {
+                s += f32::reinterpret(pool[wb + i]) * x[xo + i];
+            }
+            acc += s;
         } else if comptime![format == code::MXFP4] {
             let e = byte_at(pool, scales, block);
             acc += mxfp4_block_dot(pool, block * 4usize, e, x, xo);
@@ -1501,9 +1573,9 @@ fn dense_dot(
 /// serves `group / lanes` rows, `lanes` threads per row: thread `tid` is
 /// lane `tid / (group / lanes)` of row `tid % (group / lanes)`, so the
 /// threads of a wavefront read the consecutive blocks of consecutive rows.
-/// Lane `l` takes the blocks `l`, `l + lanes`, ... in f32; lane 0 adds the
-/// lanes' partial sums in lane order. Short weights (few rows) take more
-/// lanes to fill the device.
+/// Lane `l` takes the blocks `l`, `l + lanes`, ... in f32; the lanes'
+/// partial sums meet in a tree of fixed shape (`lane_steps` halvings). Short
+/// weights (few rows) take more lanes to fill the device.
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
 fn dense_gemv_kernel(
@@ -1516,6 +1588,7 @@ fn dense_gemv_kernel(
     scales: u32,
     mins: u32,
     lanes: u32,
+    lane_steps: u32,
     #[comptime] format: u32,
     #[comptime] group: usize,
 ) {
@@ -1552,12 +1625,115 @@ fn dense_gemv_kernel(
     }
     partial[tid] = acc;
     sync_cube();
-    if lane == 0usize && row < rows {
-        let mut total = partial[local];
-        for l in 1..lanes {
-            total += partial[l * per_group + local];
+    // The lanes' partial sums through a tree of fixed shape.
+    let mut s = lanes / 2usize;
+    for _ in 0..usize::cast_from(lane_steps) {
+        if lane < s {
+            partial[tid] += partial[tid + s * per_group];
         }
-        out[token * rows + row] = total;
+        sync_cube();
+        s = s / 2usize;
+    }
+    if lane == 0usize && row < rows {
+        out[token * rows + row] = partial[local];
+    }
+}
+
+/// [`dense_gemv_kernel`] of a Q8_0 weight for several tokens at once: cube
+/// `y` serves the tokens from `y * toks` (at most `toks`, the comptime
+/// capacity, below `tokens`), each thread decoding a block once and taking
+/// its dot product with every token's slice in the order the one-token
+/// kernel does, so a token's sum is the same bits whatever the tokens beside
+/// it. The weight comes from memory once for all of them.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn dense_gemv_q8_tokens_kernel(
+    x: &Tensor<f32>,
+    pool: &Tensor<u32>,
+    out: &mut Tensor<f32>,
+    rows: u32,
+    blocks_per_row: u32,
+    scales: u32,
+    lanes: u32,
+    lane_steps: u32,
+    tokens: u32,
+    #[comptime] toks: usize,
+    #[comptime] group: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lanes = usize::cast_from(lanes);
+    let per_group = group / lanes;
+    let local = tid % per_group;
+    let lane = tid / per_group;
+    let rows = usize::cast_from(rows);
+    let row = CUBE_POS_X as usize * per_group + local;
+    let token0 = CUBE_POS_Y as usize * toks;
+    let mut n_tok = usize::cast_from(tokens) - token0;
+    if n_tok > toks {
+        n_tok = toks;
+    }
+    let bpr = usize::cast_from(blocks_per_row);
+    let zero = f32::cast_from(tid - tid);
+    let mut acc = Array::<f32>::new(toks);
+    #[unroll]
+    for k in 0..toks {
+        acc[k] = zero;
+    }
+    if row < rows {
+        let count = (bpr - lane + lanes - 1usize) / lanes;
+        let mut q = Array::<f32>::new(32usize);
+        for i in 0..count {
+            let b = lane + i * lanes;
+            let block = b * rows + row;
+            let wb = block * 8usize;
+            #[unroll]
+            for w in 0..8usize {
+                let word = pool[wb + w];
+                #[unroll]
+                for k in 0..4usize {
+                    let byte = (word >> (u32::cast_from(k) * 8u32)) & 0xFFu32;
+                    q[w * 4usize + k] = f32::cast_from(
+                        i32::cast_from(byte & 0x7Fu32) - i32::cast_from(byte & 0x80u32),
+                    );
+                }
+            }
+            let d = half_at(pool, usize::cast_from(scales), block);
+            #[unroll]
+            for t in 0..toks {
+                if t < n_tok {
+                    let xo = (token0 + t) * bpr * 32usize + b * 32usize;
+                    let mut s = zero;
+                    #[unroll]
+                    for j in 0..32usize {
+                        s += q[j] * x[xo + j];
+                    }
+                    acc[t] += d * s;
+                }
+            }
+        }
+    }
+    let mut partial = Shared::<[f32]>::new_slice(group * toks);
+    #[unroll]
+    for t in 0..toks {
+        partial[t * group + tid] = acc[t];
+    }
+    sync_cube();
+    // The lanes' partial sums through a tree of fixed shape, every token's.
+    let mut s = lanes / 2usize;
+    for _ in 0..usize::cast_from(lane_steps) {
+        if lane < s {
+            #[unroll]
+            for t in 0..toks {
+                partial[t * group + tid] += partial[t * group + tid + s * per_group];
+            }
+        }
+        sync_cube();
+        s = s / 2usize;
+    }
+    if lane == 0usize && row < rows {
+        for t in 0..n_tok {
+            out[(token0 + t) * rows + row] = partial[t * group + local];
+        }
     }
 }
 
@@ -1600,6 +1776,10 @@ fn dense_dequant_kernel(
                 dst,
                 true,
             );
+        } else if comptime![format == code::F32] {
+            for j in 0..32usize {
+                out[dst + j] = f32::reinterpret(pool[block * 32usize + j]);
+            }
         } else if comptime![format == code::MXFP4] {
             let e = byte_at(pool, usize::cast_from(scales), block);
             for w in 0..4usize {
@@ -1656,8 +1836,9 @@ fn dense_dequant_kernel(
 /// Backend operations of the MoE kernels (see the module docs).
 #[backend_extension(Cube, Fusion: cfg(feature = "provider-local-gpu"))]
 pub trait MoeKernels: burn::backend::Backend {
-    /// Router logits `[tokens, n_expert]` to `[ids | weights]`, `tokens *
-    /// n_used` each.
+    /// Router logits `[tokens, n_expert]` (or wider: the first `n_expert`
+    /// columns are the experts') to `[ids | weights]`, `tokens * n_used`
+    /// each.
     #[fusion(dtype = logits, shape = Shape::new([call.tokens * call.n_used * 2]))]
     fn moe_route(logits: FloatTensor<Self>, call: MoeCall, spec: RouteSpec) -> FloatTensor<Self>;
 
@@ -1746,17 +1927,22 @@ fn route_launch(
     // Without a bias the kernel never reads the buffer it is bound to.
     let bias = bias.map_or_else(|| f32_tensor(&logits, Shape::new([1])), into_contiguous);
     let out = f32_tensor(&logits, Shape::new([route_len(call)]));
+    // A router weight may carry more rows than experts (the shared expert's
+    // gate): the scores are the first `n_expert` columns of each row.
+    let stride = logits.meta.shape()[1];
     let client = logits.client.clone();
-    let dim = call.n_expert.next_power_of_two().clamp(2, ROUTE_DIM);
+    let dim = call.n_expert.next_power_of_two().clamp(1, ROUTE_DIM);
     let per = call.n_expert.div_ceil(dim);
+    let parts = (ROUTE_UNITS / dim).clamp(1, ROUTE_PARTS);
     route_kernel::launch(
         &client,
         CubeCount::Static(call.tokens as u32, 1, 1),
-        CubeDim::new_1d(dim as u32),
+        CubeDim::new_1d((dim * parts) as u32),
         logits.into_tensor_arg(),
         bias.into_tensor_arg(),
         out.clone().into_tensor_arg(),
         call.tokens as u32,
+        stride as u32,
         u32::from(spec.norm),
         spec.scoring.code(),
         u32::from(has_bias),
@@ -1765,8 +1951,7 @@ fn route_launch(
         call.n_used,
         dim,
         per,
-        dim * per,
-        dim.trailing_zeros() as usize,
+        parts,
     );
     out
 }
@@ -1902,9 +2087,32 @@ impl MoeKernels for CubeBackend {
         let x = into_contiguous(x);
         let l = &call.layout;
         let out = f32_tensor(&x, Shape::new([call.tokens, l.rows]));
-        let lanes = gemv_lanes(l.rows, l.blocks_per_row(), call.tokens);
+        let lanes = gemv_lanes(l.rows, l.blocks_per_row());
         let per_group = GEMV_GROUP / lanes;
         let client = x.client.clone();
+        if l.format == ExpertFormat::Q8_0 && call.tokens > 1 {
+            dense_gemv_q8_tokens_kernel::launch(
+                &client,
+                CubeCount::Static(
+                    l.rows.div_ceil(per_group) as u32,
+                    call.tokens.div_ceil(GEMV_TOKENS) as u32,
+                    1,
+                ),
+                CubeDim::new_1d(GEMV_GROUP as u32),
+                x.into_tensor_arg(),
+                pool.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                l.rows as u32,
+                l.blocks_per_row() as u32,
+                l.scale_offset() as u32,
+                lanes as u32,
+                lanes.trailing_zeros(),
+                call.tokens as u32,
+                GEMV_TOKENS,
+                GEMV_GROUP,
+            );
+            return out;
+        }
         dense_gemv_kernel::launch(
             &client,
             CubeCount::Static(l.rows.div_ceil(per_group) as u32, call.tokens as u32, 1),
@@ -1918,6 +2126,7 @@ impl MoeKernels for CubeBackend {
             l.scale_offset() as u32,
             l.min_offset() as u32,
             lanes as u32,
+            lanes.trailing_zeros(),
             l.format.code(),
             GEMV_GROUP,
         );
@@ -2590,7 +2799,8 @@ pub(crate) mod tests {
         let bpr = cols / BLOCK;
         let blocks = rows * bpr;
 
-        // A slot's matrix: row-major blocks, then the scale bytes.
+        // The row-major words `pack_dense` rearranges: blocks, then the
+        // scale bytes.
         let m = MatrixLayout {
             format: ExpertFormat::Mxfp4,
             rows,
@@ -2794,7 +3004,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The word-major words read back as the file's bytes, in both orders.
+    /// The word-major words read back as the file's bytes, block `b` of row
+    /// `r` at block `b * rows + r`.
     #[test]
     fn native_words_are_the_files_bytes_word_major() {
         let (rows, cols) = (5usize, 768usize);
@@ -2810,31 +3021,18 @@ pub(crate) mod tests {
                 rows * cols / dtype.block_size().unwrap(),
             );
             let words = format.value_words();
-            let m = MatrixLayout {
-                format,
-                rows,
-                cols,
-                offset: 0,
-            };
-            let mut packed = Vec::new();
-            pack_matrix(&m, dtype, &raw.bytes, &mut packed).unwrap();
-            assert_eq!(packed.len(), nblk * words, "{dtype:?}");
             let dense = DenseLayout::new(dtype, rows, cols).unwrap();
-            let dense_words = pack_dense(&dense, dtype, &raw.bytes).unwrap();
+            let packed = pack_dense(&dense, dtype, &raw.bytes).unwrap();
+            assert_eq!(packed.len(), nblk * words, "{dtype:?}");
             for idx in 0..nblk {
                 let (r, b) = (idx / bpr, idx % bpr);
                 let file = &raw.bytes[idx * size..(idx + 1) * size];
-                for (name, words_of, blk) in [
-                    ("slot", &packed, idx),
-                    ("dense", &dense_words, b * rows + r),
-                ] {
-                    let mut back = Vec::new();
-                    for w in 0..words {
-                        back.extend_from_slice(&words_of[w * nblk + blk].to_le_bytes());
-                    }
-                    assert_eq!(&back[..size], file, "{dtype:?} {name} block {idx}");
-                    assert!(back[size..].iter().all(|b| *b == 0), "{dtype:?} padding");
+                let mut back = Vec::new();
+                for w in 0..words {
+                    back.extend_from_slice(&packed[w * nblk + b * rows + r].to_le_bytes());
                 }
+                assert_eq!(&back[..size], file, "{dtype:?} block {idx}");
+                assert!(back[size..].iter().all(|b| *b == 0), "{dtype:?} padding");
             }
         }
     }
@@ -3177,6 +3375,173 @@ pub(crate) mod tests {
                     &[],
                     &[(0, rows), (rows / 3, rows / 2)],
                 );
+            }
+        }
+    }
+
+    // ------------------------------------------------------- matrix cores
+
+    /// The file types of the formats [`mma::supports`] decodes.
+    const MMA: [GgufType; 9] = [
+        GgufType::Ggml(GgmlDType::Q4_0),
+        GgufType::Ggml(GgmlDType::Q4_1),
+        Q8_0,
+        GgufType::Iq4Nl,
+        MXFP4,
+        GgufType::Ggml(GgmlDType::Q4K),
+        GgufType::Ggml(GgmlDType::Q5K),
+        GgufType::Ggml(GgmlDType::Q6K),
+        GgufType::Iq4Xs,
+    ];
+
+    /// Random blocks of `dtype` for the matrix-core tests: Q4_1's minimums
+    /// made finite too.
+    fn mma_raw(dtype: GgufType, seed: u64, rows: usize, cols: usize) -> Raw {
+        let mut raw = Raw::random(dtype, seed, rows, cols, 1.0);
+        if dtype == GgufType::Ggml(GgmlDType::Q4_1) {
+            let min = half::f16::from_f32(-0.004).to_bits().to_le_bytes();
+            for block in raw.bytes.as_chunks_mut::<20>().0 {
+                block[2..4].copy_from_slice(&min);
+            }
+        }
+        raw
+    }
+
+    /// `|got - want| <= tol * sum |w x|` of each output: the bound of
+    /// operands rounded to f16.
+    fn assert_rounded(got: f32, want: f32, magnitude: f32, what: &str) {
+        assert!(
+            (got - want).abs() <= 2e-3 * magnitude + 1e-6,
+            "{what}: gpu {got} vs host {want} (sum of |w x| {magnitude})"
+        );
+    }
+
+    /// The matrix-core dense product of every format it decodes against the
+    /// host, at row and token counts that are not whole tiles; a row's
+    /// result does not depend on the other rows of the pass.
+    #[test]
+    fn matrix_core_dense_matches_the_host() {
+        let Some(device) = kernel_test_device() else {
+            return;
+        };
+        let tables = tables_tensor(&device);
+        for dtype in MMA {
+            for (rows, cols) in [(130usize, 512usize), (70, 256)] {
+                let raw = mma_raw(dtype, 5, rows, cols);
+                let layout = DenseLayout::new(dtype, rows, cols).unwrap();
+                assert!(mma::supports(layout.format));
+                let pool = upload_dense(&device, &layout, dtype, &raw.bytes);
+                let host = raw.dequantized(rows, cols);
+                let mut first: Option<Vec<f32>> = None;
+                for t in [70usize, 33] {
+                    let x = random_x(t, cols);
+                    let xt =
+                        BTensor::<2>::from_data(TensorData::new(x.clone(), [t, cols]), &device);
+                    let call = DenseCall {
+                        layout,
+                        tokens: t,
+                        row0: 0,
+                        count: rows,
+                    };
+                    let got = read_f32(
+                        mma::dense_mm(xt, pool.clone(), tables.clone(), &call),
+                        "dense_mm",
+                    )
+                    .unwrap();
+                    for tok in 0..t {
+                        let xs = &x[tok * cols..(tok + 1) * cols];
+                        for r in 0..rows {
+                            let w = &host[r * cols..(r + 1) * cols];
+                            let magnitude: f32 = w.iter().zip(xs).map(|(w, x)| (w * x).abs()).sum();
+                            assert_rounded(
+                                got[tok * rows + r],
+                                dot64(w, xs),
+                                magnitude,
+                                &format!("{dtype:?} {rows}x{cols} t={t} token {tok} row {r}"),
+                            );
+                        }
+                    }
+                    match &first {
+                        None => first = Some(got),
+                        Some(f) => assert_eq!(&got[..], &f[..t * rows], "{dtype:?} t={t}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The experts of a resident pool by matrix cores against the host, the
+    /// model's format mix and others, with tiles of 16 and 32 pairs; a
+    /// token's result does not depend on the other tokens of the pass.
+    #[test]
+    fn matrix_core_experts_match_the_host() {
+        let Some(device) = kernel_test_device() else {
+            return;
+        };
+        let q = |d| GgufType::Ggml(d);
+        let configs = [
+            [GgufType::Iq4Xs, GgufType::Iq4Xs, q(GgmlDType::Q5K)],
+            [q(GgmlDType::Q4K), q(GgmlDType::Q4K), q(GgmlDType::Q6K)],
+            [Q8_0, GgufType::Iq4Nl, MXFP4],
+        ];
+        let (n_embd, ff, slots, n_used) = (512usize, 256usize, 8usize, 2usize);
+        let tables = tables_tensor(&device);
+        for dtypes in configs {
+            let layout = SlotLayout::new(n_embd, ff, dtypes).unwrap();
+            let all = experts(dtypes, n_embd, ff, slots, 11, 1.0);
+            let pool = upload_pool(&device, &layout, &all);
+            let mut first: Option<Vec<f32>> = None;
+            for (t, clamp) in [(70usize, 0.0f32), (60, 0.0), (20, 0.5)] {
+                // Activations of a model's scale for these weights.
+                let x: Vec<f32> = random_x(t, n_embd).iter().map(|v| v * 0.01).collect();
+                let route = random_route(t, n_used, slots);
+                let call = MoeCall {
+                    tokens: t,
+                    n_used,
+                    n_expert: slots,
+                    pairs: t * n_used,
+                    use_list: false,
+                    act: 0,
+                    scale: 1.0,
+                    slot: layout,
+                };
+                let got = read_f32(
+                    mma::experts(
+                        BTensor::<2>::from_data(TensorData::new(x.clone(), [t, n_embd]), &device),
+                        BTensor::<1>::from_data(
+                            TensorData::new(route.clone(), [route.len()]),
+                            &device,
+                        ),
+                        pool.clone(),
+                        tables.clone(),
+                        &call,
+                        clamp,
+                    ),
+                    "experts",
+                )
+                .unwrap();
+                for tok in 0..t {
+                    let want = host_moe(&all, &x, &route, (t, n_used, ff), (0, clamp), tok);
+                    // f16 operands: an error of their rounding against the
+                    // token's largest output, not each element's.
+                    let largest = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    for (i, (g, w)) in got[tok * n_embd..(tok + 1) * n_embd]
+                        .iter()
+                        .zip(&want)
+                        .enumerate()
+                    {
+                        assert!(
+                            (g - w).abs() <= 3e-3 * largest,
+                            "{dtypes:?} t={t} token {tok} element {i}: gpu {g} vs host {w} (largest {largest})"
+                        );
+                    }
+                }
+                if clamp == 0.0 {
+                    match &first {
+                        None => first = Some(got),
+                        Some(f) => assert_eq!(&got[..], &f[..t * n_embd], "{dtypes:?} t={t}"),
+                    }
+                }
             }
         }
     }

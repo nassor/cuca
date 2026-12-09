@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use cuca::types::{MessageContentBlock, ProviderEndpoint};
 use cuca::{
-    BatchingConfig, ConvertConfig, CucaClient, DownloadProgressCallback, DrafterSource,
+    BatchingConfig, ConvertConfig, CucaClient, DownloadProgressCallback, DraftVocab, DrafterSource,
     EngramCache, ExpertPlacement, LocalDevice, LocalModel, LocalModelConfig, ModelSource,
     UnifiedRequest, UnifiedResponse,
 };
@@ -215,6 +215,12 @@ pub fn download_progress() -> DownloadProgressCallback {
 /// (`drafter "in-trunk"`).
 pub fn drafter_source() -> Option<DrafterSource> {
     model().drafter
+}
+
+/// The `draft_vocab` of `local { model { ... } }` (default
+/// `DraftVocab::Prefix`).
+pub fn draft_vocab() -> DraftVocab {
+    model().draft_vocab
 }
 
 /// The `local { draft_tokens ... }` values (default `[3]`).

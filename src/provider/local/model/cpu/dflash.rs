@@ -99,55 +99,69 @@
 //! block; the oracle test compares both (a reference block of 16 rows and a
 //! shorter one).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::provider::local::gguf::{self, Value};
 use candle_core::{Device, Tensor};
 
 use super::super::arch::Act;
 use super::super::csa::array_of;
+use super::super::dflash2::{
+    Dflash2Spec, Ranked, SELECTOR_PROJ, Selector, SelectorInputs, conv_base_name, conv_name,
+    top_candidates,
+};
 use super::super::layout::name;
 use super::super::params::{Keys, Metadata, value_usize};
 use super::super::rope::{RopeKind, RopeSpec};
 use super::super::{candle_err, err, meta_err};
 use super::{FfnWeights, GateUp, LayerSet, Loader, QMatMul, Transformer, apply_rope, attend, rms};
 use crate::error::CucaError;
+use crate::provider::local::DraftVocab;
 
 /// `general.architecture` of a DFlash drafter file (llama.cpp's name).
 pub(crate) const ARCH: &str = "dflash";
 
 /// `fc.weight`: the projection of the concatenated target features.
-const FC: &str = "fc.weight";
+pub(crate) const FC: &str = "fc.weight";
 /// `enc.output_norm.weight`: the norm applied to the projected features.
-const ENC_NORM: &str = "enc.output_norm.weight";
+pub(crate) const ENC_NORM: &str = "enc.output_norm.weight";
 
 /// What the `dflash.*` metadata says.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Geometry {
-    pub(super) n_embd: usize,
-    n_head: usize,
-    n_kv_head: usize,
-    head_dim: usize,
+pub(crate) struct Geometry {
+    pub(crate) n_embd: usize,
+    pub(crate) n_head: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
     /// Rotated leading dimensions of a head.
-    rope_dims: usize,
-    n_ff: usize,
-    pub(super) eps: f32,
-    rope_base: f64,
+    pub(crate) rope_dims: usize,
+    pub(crate) n_ff: usize,
+    pub(crate) eps: f32,
+    pub(crate) rope_base: f64,
     /// Rows of one block: the pending token and `block_size - 1` masks.
-    block_size: usize,
-    pub(super) mask_token: u32,
+    pub(crate) block_size: usize,
+    pub(crate) mask_token: u32,
     /// The target layers whose outputs feed the context, ascending.
-    features: Vec<usize>,
+    pub(crate) features: Vec<usize>,
     /// The sliding window of every layer (`None`: full attention).
-    windows: Vec<Option<usize>>,
+    pub(crate) windows: Vec<Option<usize>>,
     /// Block-causal attention mask across the drafted block rows (`j <= i`)
     /// with FlashAttention sliding-window width `w - 1`.
-    pub(super) block_causal: bool,
+    pub(crate) block_causal: bool,
     /// Causal sliding-window layers (`j <= i` and `q - p < w`) paired with
     /// bidirectional full-attention layers (`DFlashDraftModel`).
-    pub(super) swa_causal: bool,
+    pub(crate) swa_causal: bool,
     /// Present when the checkpoint carries the DSpine code bridge.
     pub(super) dspine: Option<super::dspine::DspineSpec>,
+    /// Present for a DFlash 2 drafter: its convolutions and selector.
+    pub(crate) dflash2: Option<Dflash2Spec>,
+}
+
+impl Geometry {
+    /// Whether layer `il` attends causally across the block rows.
+    pub(crate) fn causal(&self, il: usize) -> bool {
+        self.block_causal || (self.swa_causal && self.windows[il].is_some())
+    }
 }
 
 /// A non-negative integer array under `key`.
@@ -155,8 +169,8 @@ pub(super) fn array_usize(md: &Metadata, key: &str) -> Result<Option<Vec<usize>>
     array_of(md.get(key), key, "not an unsigned integer", value_usize)
 }
 
-/// Whether `md` describes a plain DFlash drafter this engine runs (the
-/// converter checks the metadata it writes with it).
+/// Whether `md` describes a DFlash drafter this engine runs (the converter
+/// checks the metadata it writes with it).
 ///
 /// # Errors
 ///
@@ -165,22 +179,16 @@ pub(crate) fn check_metadata(md: &Metadata) -> Result<(), CucaError> {
     read_geometry(md).map(|_| ())
 }
 
-fn read_geometry(md: &Metadata) -> Result<Geometry, CucaError> {
+/// The geometry of the `dflash` file whose metadata is `md`.
+///
+/// # Errors
+///
+/// As [`check_metadata`].
+pub(crate) fn read_geometry(md: &Metadata) -> Result<Geometry, CucaError> {
     let k = Keys::new(md, ARCH);
-    for key in [
-        "conv_kernel_size",
-        "conv_group_size",
-        "selector_rank",
-        "selector_top_k",
-    ] {
-        if k.usize_opt(key)?.is_some() {
-            return Err(err(format!(
-                "`{ARCH}.{key}` marks a DFlash variant with convolution or selector heads, which this engine does not run (it runs the plain block drafter)"
-            )));
-        }
-    }
     let n_layer = k.usize("block_count")?;
     let n_embd = k.usize("embedding_length")?;
+    let dflash2 = super::super::dflash2::read_spec(&k, n_embd)?;
     let n_head = k.usize("attention.head_count")?;
     let n_kv_head = k.usize_opt("attention.head_count_kv")?.unwrap_or(n_head);
     let head_dim = k
@@ -267,6 +275,11 @@ fn read_geometry(md: &Metadata) -> Result<Geometry, CucaError> {
     let block_causal = k.bool_opt("block_causal")?.unwrap_or(false);
     let swa_causal = k.bool_opt("swa_causal")?.unwrap_or(false);
     let dspine = super::dspine::read_spec(&k, block_causal)?;
+    if dspine.is_some() && dflash2.is_some() {
+        return Err(err(
+            "a `dflash` file with both the DSpine bridge and the DFlash 2 selector",
+        ));
+    }
     Ok(Geometry {
         n_embd,
         n_head,
@@ -283,6 +296,7 @@ fn read_geometry(md: &Metadata) -> Result<Geometry, CucaError> {
         block_causal,
         swa_causal,
         dspine,
+        dflash2,
     })
 }
 
@@ -298,6 +312,27 @@ pub(super) struct DflashLayer {
     ffn_norm: Tensor,
     ffn: FfnWeights,
     window: Option<usize>,
+    /// DFlash 2: the convolutions around the attention and the MLP.
+    conv: Option<[Conv; 2]>,
+}
+
+/// One two-tap grouped dynamic convolution of a DFlash 2 layer (see
+/// [`dflash2`](super::super::dflash2)).
+pub(super) struct Conv {
+    /// `[4 * groups, n_embd]`.
+    proj: QMatMul,
+    /// `(4, n_embd)`: the prepare half's taps on the row and the row before,
+    /// then the finish half's.
+    base: Tensor,
+    group: usize,
+}
+
+/// The selector of a DFlash 2 drafter.
+pub(super) struct DflashSelector {
+    spec: Dflash2Spec,
+    /// `[rank, n_embd]`.
+    proj: QMatMul,
+    selector: Selector,
 }
 
 /// The weights of a DFlash drafter, shared by every fork of it
@@ -313,9 +348,19 @@ pub(super) struct DflashWeights {
     pub(super) layers: Vec<DflashLayer>,
     pub(super) out_norm: Tensor,
     pub(super) bridge: Option<super::dspine::DspineBridge>,
+    selector: Option<DflashSelector>,
+    /// What a DFlash 2 draft ranks: the state a fork starts from.
+    vocab: DraftVocab,
     /// RoPE cos/sin `(context_length + block_size, rope_dims / 2)`.
     cos: Tensor,
     sin: Tensor,
+}
+
+/// What a DFlash 2 draft ranks, per sequence, and the vocabulary-wide row
+/// its selector hands to `pick` (`-inf` between steps).
+struct Ranking {
+    ranked: Ranked,
+    buf: Vec<f32>,
 }
 
 /// A DFlash drafter and its context cache; see the [module docs](self).
@@ -329,25 +374,88 @@ pub(crate) struct DflashNet {
     /// Per layer, K and V as `[n_kv_head][cap][head_dim]`.
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
+    /// DFlash 2 only.
+    ranking: Option<Mutex<Ranking>>,
+}
+
+/// Whether a target of width `n_embd`, `n_layer` layers and `vocab` token
+/// ids (`gated`: a gated-residual stack, whose feature row of layer `l` is
+/// layer `l + 1`'s block input) feeds the drafter `geo`.
+///
+/// # Errors
+///
+/// [`CucaError::Provider`] naming what does not fit.
+pub(crate) fn check_target(
+    geo: &Geometry,
+    n_embd: usize,
+    n_layer: usize,
+    vocab: usize,
+    gated: bool,
+) -> Result<(), CucaError> {
+    if geo.n_embd != n_embd {
+        return Err(err(format!(
+            "the DFlash drafter's width {} differs from the target's {n_embd}: it was trained for another model size",
+            geo.n_embd
+        )));
+    }
+    let readable = if gated { n_layer - 1 } else { n_layer };
+    if let Some(&last) = geo.features.last()
+        && last >= readable
+    {
+        return Err(err(format!(
+            "the DFlash drafter reads the output of layer {last}, but the target has {n_layer} layers{}",
+            if gated {
+                " (a gated-residual target hands it the next layer's block input)"
+            } else {
+                ""
+            }
+        )));
+    }
+    if geo.mask_token as usize >= vocab {
+        return Err(err(format!(
+            "the DFlash mask token {} is outside the target's vocabulary of {vocab}",
+            geo.mask_token
+        )));
+    }
+    Ok(())
 }
 
 impl DflashNet {
-    /// Load the drafter at `path` (index `content`) for `target`, whose
-    /// positions go up to `context_length`.
+    /// [`DflashNet::open_ranking`] with the default draft vocabulary.
     ///
     /// # Errors
     ///
-    /// [`CucaError::Provider`] for a file that is not a plain DFlash drafter
-    /// (missing keys or tensors, shapes that do not fit), a drafter whose
-    /// width differs from the target's or that reads a layer the target does
-    /// not have, a mask token outside the target's vocabulary or a target
-    /// without a token embedding.
+    /// As [`DflashNet::open_ranking`].
+    #[cfg(test)]
     pub(crate) fn open(
         content: &gguf::Content,
         target: &Transformer,
         context_length: usize,
     ) -> Result<Self, CucaError> {
-        Self::open_with(content, target, context_length, false)
+        Self::open_with(content, target, context_length, false, &DraftVocab::Prefix)
+    }
+
+    /// Load the drafter at `path` (index `content`) for `target`, whose
+    /// positions go up to `context_length`; a DFlash 2 drafter ranks `vocab`
+    /// in its drafts.
+    ///
+    /// # Errors
+    ///
+    /// [`CucaError::Provider`] for a file that is not a DFlash drafter this
+    /// engine runs (missing keys or tensors, shapes that do not fit), a
+    /// drafter whose width differs from the target's or that reads a layer
+    /// the target does not have, a mask token outside the target's
+    /// vocabulary or a target without a token embedding;
+    /// [`CucaError::Config`] for `vocab` other than the default with a
+    /// drafter that ranks no vocabulary (DFlash, DSpine) or a list that does
+    /// not fit the target.
+    pub(crate) fn open_ranking(
+        content: &gguf::Content,
+        target: &Transformer,
+        context_length: usize,
+        vocab: &DraftVocab,
+    ) -> Result<Self, CucaError> {
+        Self::open_with(content, target, context_length, false, vocab)
     }
 
     /// [`DflashNet::open`] with every matmul weight dequantized to f32 (the
@@ -362,37 +470,24 @@ impl DflashNet {
         target: &Transformer,
         context_length: usize,
     ) -> Result<Self, CucaError> {
-        Self::open_with(content, target, context_length, true)
+        Self::open_with(content, target, context_length, true, &DraftVocab::Prefix)
     }
 
-    /// [`DflashNet::open`], with every matmul weight dequantized to f32 when
-    /// `dequantize` is set (the test reference).
+    /// [`DflashNet::open_ranking`], with every matmul weight dequantized to
+    /// f32 when `dequantize` is set (the test reference).
     fn open_with(
         content: &gguf::Content,
         target: &Transformer,
         context_length: usize,
         dequantize: bool,
+        vocab: &DraftVocab,
     ) -> Result<Self, CucaError> {
         let geo = read_geometry(&content.metadata)?;
         let t = &target.hp;
-        if geo.n_embd != t.n_embd {
-            return Err(err(format!(
-                "the DFlash drafter's width {} differs from the target's {}: it was trained for another model size",
-                geo.n_embd, t.n_embd
-            )));
-        }
-        if let Some(&last) = geo.features.last()
-            && last >= t.n_layer
-        {
-            return Err(err(format!(
-                "the DFlash drafter reads the output of layer {last}, but the target has {} layers",
-                t.n_layer
-            )));
-        }
-        if geo.mask_token as usize >= target.vocab {
-            return Err(err(format!(
-                "the DFlash mask token {} is outside the target's vocabulary of {}",
-                geo.mask_token, target.vocab
+        check_target(&geo, t.n_embd, t.n_layer, target.vocab, t.gated.is_some())?;
+        if geo.dflash2.is_none() && *vocab != DraftVocab::Prefix {
+            return Err(CucaError::Config(format!(
+                "draft_vocab {vocab:?} needs a drafter that ranks a vocabulary (the in-trunk head or a DFlash 2 drafter), not this DFlash drafter"
             )));
         }
         if target.embed.is_none() {
@@ -419,6 +514,23 @@ impl DflashNet {
         let mut layers = Vec::with_capacity(geo.windows.len());
         for (il, &window) in geo.windows.iter().enumerate() {
             let w = |part: &str| name::blk(il, part);
+            let conv = match geo.dflash2 {
+                Some(spec) => {
+                    let mut conv = |ffn: bool| -> Result<Conv, CucaError> {
+                        Ok(Conv {
+                            proj: loader
+                                .matmul(&conv_name(il, ffn), &[4 * n / spec.conv_group, n])?,
+                            base: loader
+                                .vector(&conv_base_name(il, ffn), 4 * n)?
+                                .reshape((4, n))
+                                .map_err(candle_err)?,
+                            group: spec.conv_group,
+                        })
+                    };
+                    Some([conv(false)?, conv(true)?])
+                }
+                None => None,
+            };
             layers.push(DflashLayer {
                 attn_norm: loader.vector(&w(name::ATTN_NORM), n)?,
                 q: loader.matmul(&w(name::ATTN_Q), &[qd, n])?,
@@ -436,6 +548,7 @@ impl DflashNet {
                     down: loader.matmul(&w(name::FFN_DOWN), &[n, geo.n_ff])?,
                 },
                 window,
+                conv,
             });
         }
 
@@ -445,6 +558,23 @@ impl DflashNet {
                 super::dspine::DspineBridge::load(&mut loader, spec, target.vocab, n, layers.len())
             })
             .transpose()?;
+        let selector = geo
+            .dflash2
+            .map(|spec| -> Result<DflashSelector, CucaError> {
+                Ok(DflashSelector {
+                    spec,
+                    proj: loader.matmul(SELECTOR_PROJ, &[spec.rank, n])?,
+                    selector: Selector::open(content, &spec, target.vocab)?,
+                })
+            })
+            .transpose()?;
+        let ranking = match &selector {
+            Some(_) => Some(Mutex::new(Ranking {
+                ranked: Ranked::new(vocab, target.vocab)?,
+                buf: vec![f32::NEG_INFINITY; target.vocab],
+            })),
+            None => None,
+        };
 
         let table = RopeSpec::plain(RopeKind::Neox, geo.rope_dims, geo.rope_base)
             .tables(None, context_length + geo.block_size);
@@ -475,6 +605,8 @@ impl DflashNet {
                 layers,
                 out_norm,
                 bridge,
+                selector,
+                vocab: vocab.clone(),
                 cos,
                 sin,
             }),
@@ -483,6 +615,7 @@ impl DflashNet {
             hi: 0,
             k: vec![vec![0.0; ring]; n_layer],
             v: vec![vec![0.0; ring]; n_layer],
+            ranking,
         })
     }
 
@@ -512,16 +645,48 @@ impl DflashNet {
     }
 
     /// Keep the positions below `shared` (they depend on the first `shared`
-    /// tokens only) and forget the rest; `truncate(0)` forgets everything.
+    /// tokens only) and forget the rest; `truncate(0)` forgets everything,
+    /// a DFlash 2 list's context rows included.
     pub(crate) fn truncate(&mut self, shared: usize) {
         self.hi = self.hi.min(shared);
         self.lo = self.lo.min(self.hi);
+        if shared == 0
+            && let Some(ranking) = &mut self.ranking
+        {
+            ranking
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ranked
+                .reset();
+        }
+    }
+
+    /// The trunk committed `tokens`: a DFlash 2 draft vocabulary list takes
+    /// the ones it lacks into its context rows.
+    pub(crate) fn note(&mut self, tokens: &[u32]) {
+        if let Some(ranking) = &mut self.ranking {
+            ranking
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ranked
+                .note(tokens);
+        }
     }
 
     /// A drafter over the same weights with an empty context cache of its
     /// own: what a second sequence needs when it is drafted for beside this
     /// one.
     pub(crate) fn fork(&self) -> Result<Self, CucaError> {
+        let ranking = match &self.ranking {
+            Some(r) => {
+                let vocab = r.lock().unwrap_or_else(PoisonError::into_inner).buf.len();
+                Some(Mutex::new(Ranking {
+                    ranked: Ranked::new(&self.w.vocab, vocab)?,
+                    buf: vec![f32::NEG_INFINITY; vocab],
+                }))
+            }
+            None => None,
+        };
         Ok(Self {
             w: Arc::clone(&self.w),
             cap: self.cap,
@@ -529,6 +694,7 @@ impl DflashNet {
             hi: 0,
             k: self.k.iter().map(|l| vec![0.0; l.len()]).collect(),
             v: self.v.iter().map(|l| vec![0.0; l.len()]).collect(),
+            ranking,
         })
     }
 
@@ -636,8 +802,11 @@ impl DflashNet {
     /// Propose at most `k` tokens after the pending token `first` of a
     /// sequence with `len` cached positions: one pass over a block, then
     /// each draft row's logits go to `pick`, which chooses the token or ends
-    /// the chain with `None`. The returned drafts are the tokens `pick`
-    /// accepted. Nothing is cached: the block's own K/V is dropped.
+    /// the chain with `None` (a DFlash 2 drafter hands it its selector's
+    /// scores of the row's candidates instead, see
+    /// [`dflash2`](super::super::dflash2)). The returned drafts are the
+    /// tokens `pick` accepted. Nothing is cached: the block's own K/V is
+    /// dropped.
     ///
     /// Empty when the context cache does not hold every position below `len`
     /// (nothing to condition the block on) or `k` is zero.
@@ -687,6 +856,9 @@ impl DflashNet {
                 pick,
             );
         }
+        if let Some(sel) = &self.w.selector {
+            return self.draft_selected(target, sel, embeddings, first, len, k, pick);
+        }
         let mut logits = self
             .block_logits(target, embeddings, len, k)
             .map_err(candle_err)?;
@@ -697,6 +869,100 @@ impl DflashNet {
             drafts.push(token);
         }
         Ok(drafts)
+    }
+
+    /// [`DflashNet::draft`] of a DFlash 2 drafter: the block's draft rows
+    /// through the target's head, each row's best ranked tokens, and the
+    /// selector's walk through them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one drafting call's inputs and the selector it runs"
+    )]
+    fn draft_selected(
+        &self,
+        target: &Transformer,
+        sel: &DflashSelector,
+        embeddings: Vec<f32>,
+        first: u32,
+        len: usize,
+        k: usize,
+        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+    ) -> Result<Vec<u32>, CucaError> {
+        let mut ranking = self.ranking()?;
+        let (cands, h) =
+            self.selector_rows(target, sel, embeddings, len, k, &mut ranking.ranked)?;
+        sel.selector.walk(first, &cands, &h, &mut ranking.buf, pick)
+    }
+
+    /// The DFlash 2 draft vocabulary of this sequence, locked.
+    fn ranking(&self) -> Result<std::sync::MutexGuard<'_, Ranking>, CucaError> {
+        Ok(self
+            .ranking
+            .as_ref()
+            .ok_or_else(|| err("a DFlash 2 drafter without its draft vocabulary"))?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// What a DFlash 2 draft's selector walks: each draft row's candidates
+    /// (its best `top_k` tokens `ranked` admits, with their logits) and the
+    /// selector rows `[k, rank]`, for the block whose input rows are
+    /// `embeddings` at positions `len..`.
+    fn selector_rows(
+        &self,
+        target: &Transformer,
+        sel: &DflashSelector,
+        embeddings: Vec<f32>,
+        len: usize,
+        k: usize,
+        ranked: &mut Ranked,
+    ) -> Result<SelectorInputs, CucaError> {
+        let g = &self.w.geo;
+        let (mut logits, h) = (|| -> candle_core::Result<(Vec<f32>, Vec<f32>)> {
+            let mut x = Tensor::from_vec(embeddings, (1, k + 1, g.n_embd), &Device::Cpu)?;
+            for (il, lw) in self.w.layers.iter().enumerate() {
+                x = self.block_layer(lw, il, &x, len)?;
+            }
+            let normed = rms(&x, &self.w.out_norm, g.eps)?.narrow(1, 1, k)?;
+            Ok((
+                target.head(&normed)?.flatten_all()?.to_vec1::<f32>()?,
+                sel.proj.forward(&normed)?.flatten_all()?.to_vec1::<f32>()?,
+            ))
+        })()
+        .map_err(candle_err)?;
+        let vocab = logits.len() / k;
+        let suppressed = target.suppressed();
+        let added = ranked.take_round();
+        let cands = logits
+            .chunks_exact_mut(vocab)
+            .map(|row| {
+                crate::provider::local::tokenizer::mask_suppressed(row, suppressed);
+                top_candidates(row, sel.spec.top_k, |id| ranked.ranks(id, added))
+            })
+            .collect();
+        Ok((cands, h))
+    }
+
+    /// [`DflashNet::selector_rows`] of a draft of `k` tokens after `first`
+    /// (tests: the GPU drafter's inputs are compared with these).
+    #[cfg(test)]
+    pub(crate) fn selector_inputs(
+        &self,
+        target: &Transformer,
+        first: u32,
+        len: usize,
+        k: usize,
+    ) -> Result<SelectorInputs, CucaError> {
+        let sel = self
+            .w
+            .selector
+            .as_ref()
+            .ok_or_else(|| err("not a DFlash 2 drafter"))?;
+        let mut ids = vec![self.w.geo.mask_token; k + 1];
+        ids[0] = first;
+        let embeddings = target.embedding_rows(&ids)?;
+        let mut ranking = self.ranking()?;
+        self.selector_rows(target, sel, embeddings, len, k, &mut ranking.ranked)
     }
 
     /// The logits of block rows `1..=k` (`k * vocab` floats) for the block
@@ -731,6 +997,15 @@ impl DflashNet {
         let b = x.dim(1)?;
         let (nh, nkv, d) = (g.n_head, g.n_kv_head, g.head_dim);
         let h = rms(x, &lw.attn_norm, g.eps)?;
+        // DFlash 2: the attention reads the prepared rows and the residual
+        // takes the finished output.
+        let (h, conv_a) = match &lw.conv {
+            Some([a, _]) => {
+                let d = a.proj.forward(&h)?;
+                (a.apply(&h, &d, 0)?, Some((a, d)))
+            }
+            None => (h, None),
+        };
         let q = rms(
             &lw.q.forward(&h)?.reshape((1, b, nh, d))?,
             &lw.q_norm,
@@ -753,7 +1028,7 @@ impl DflashNet {
         // reaches furthest back) to the pending token. Causal layers (either
         // `block_causal` everywhere or `swa_causal` on sliding layers) use
         // FlashAttention `window_left = w - 1` (`qpos - kpos < w`).
-        let layer_causal = g.block_causal || (g.swa_causal && lw.window.is_some());
+        let layer_causal = g.causal(il);
         let from = match lw.window {
             Some(w) if layer_causal => self.lo.max(len.saturating_sub(w - 1)),
             Some(w) => self.lo.max(len.saturating_sub(w)),
@@ -802,8 +1077,21 @@ impl DflashNet {
             .transpose(1, 2)?
             .contiguous()?
             .reshape((1, b, nh * d))?;
-        let x = (x + lw.o.forward(&attn)?)?;
-        let f = lw.ffn.forward(&rms(&x, &lw.ffn_norm, g.eps)?, Act::Silu)?;
+        let o = lw.o.forward(&attn)?;
+        let o = match &conv_a {
+            Some((a, d)) => a.apply(&o, d, 1)?,
+            None => o,
+        };
+        let x = (x + o)?;
+        let h = rms(&x, &lw.ffn_norm, g.eps)?;
+        let f = match &lw.conv {
+            Some([_, conv]) => {
+                let d = conv.proj.forward(&h)?;
+                let f = lw.ffn.forward(&conv.apply(&h, &d, 0)?, Act::Silu)?;
+                conv.apply(&f, &d, 1)?
+            }
+            None => lw.ffn.forward(&h, Act::Silu)?,
+        };
         &x + f
     }
 
@@ -825,6 +1113,38 @@ impl DflashNet {
             }
         }
         (ks, vs)
+    }
+}
+
+impl Conv {
+    /// `conv(x, d, b)` of the [`dflash2`](super::super::dflash2) docs over
+    /// the block rows `x` `(1, rows, n_embd)`, with this sublayer's dynamic
+    /// kernel `dynk` `(1, rows, 4 * groups)` and its `half` (0: prepare, 1:
+    /// finish).
+    fn apply(&self, x: &Tensor, dynk: &Tensor, half: usize) -> candle_core::Result<Tensor> {
+        let (b, rows, n) = x.dims3()?;
+        let groups = n / self.group;
+        // Tap `o` (0: the row, 1: the row before) of the half: its base
+        // kernel plus the row's dynamic value of each channel's group.
+        let tap = |o: usize| -> candle_core::Result<Tensor> {
+            dynk.narrow(2, (2 * half + o) * groups, groups)?
+                .unsqueeze(3)?
+                .broadcast_as((b, rows, groups, self.group))?
+                .reshape((b, rows, n))?
+                .broadcast_add(&self.base.narrow(0, 2 * half + o, 1)?)
+        };
+        let out = (tap(0)? * x)?;
+        if rows == 1 {
+            return Ok(out);
+        }
+        let before = Tensor::cat(
+            &[
+                Tensor::zeros((b, 1, n), x.dtype(), x.device())?,
+                x.narrow(1, 0, rows - 1)?,
+            ],
+            1,
+        )?;
+        out + (tap(1)? * before)?
     }
 }
 
@@ -859,7 +1179,7 @@ mod tests {
         dequantize: bool,
     ) -> DflashNet {
         let content = gguf::Content::open(&drafter.path).unwrap();
-        DflashNet::open_with(&content, target, ctx, dequantize).unwrap()
+        DflashNet::open_with(&content, target, ctx, dequantize, &DraftVocab::Prefix).unwrap()
     }
 
     /// `n` random feature rows.
@@ -1415,7 +1735,7 @@ mod tests {
                 ..TinyDflash::default()
             },
         );
-        assert!(e.contains("selector_rank") && e.contains("variant"), "{e}");
+        assert!(e.contains("selector_rank") && e.contains("partial"), "{e}");
         let e = open_err(
             &target,
             &TinyDflash {

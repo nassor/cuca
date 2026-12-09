@@ -1,5 +1,5 @@
-//! Conversion of a DFlash or DSpine drafter checkpoint to the `dflash` GGUF
-//! layout.
+//! Conversion of a DFlash, DFlash 2 or DSpine drafter checkpoint to the
+//! `dflash` GGUF layout.
 //!
 //! Supported checkpoints:
 //!
@@ -11,6 +11,18 @@
 //!   `[model.]hidden_norm.weight`, `[model.]norm.weight`, and
 //!   `[model.]layers.N.*`, full or sliding attention, optional
 //!   `draft_block_causal`.
+//! - DFlash 2 (`DFlash2DraftModel`, RadixArk's
+//!   `Qwen4-35B-A3B-Dflash2`): the DFlash trunk plus, per layer, two
+//!   two-tap grouped dynamic convolutions (`attention_conv`, `mlp_conv`:
+//!   `kernel_projection.weight` `[4 * groups, n_embd]` stored as
+//!   `blk.N.{attn,ffn}_conv.weight`, `base_kernel` `[2, 2, n_embd]` stored
+//!   flat as the `F32` vector `blk.N.{attn,ffn}_conv_base.weight`), and the
+//!   candidate selector (`candidate_selector.hidden_projection.weight` as
+//!   `selector.proj.weight`, the predecessor and successor codebooks
+//!   `[vocab, rank]` as `selector.{pred,succ}.weight`, kept at `Q8_0`, or
+//!   `F16` under `WeightQuant::F16`). `dflash.conv_kernel_size` (always 2),
+//!   `dflash.conv_group_size`, `dflash.selector_rank` and
+//!   `dflash.selector_top_k` describe them.
 //! - Selected-prefix DSpine (`DSpineDraftModel`, `model_type = "qwen3"` with
 //!   `dflash_config.selected_prefix_code_bridge`): block-causal DFlash trunk
 //!   plus the post-layer code bridge (`dspine.codebook.weight`,
@@ -22,8 +34,8 @@
 //! weights use the half-split (NEOX) rotary layout transformers does, so
 //! nothing is permuted, and the norms and biases are stored as `F32`.
 //! Matrices follow the requested `WeightQuant` (under mixed formats,
-//! `dspine.codebook.weight` is kept at `Q8_0`, or `F16` under
-//! `WeightQuant::F16`).
+//! `dspine.codebook.weight` and the selector's codebooks are kept at
+//! `Q8_0`, or `F16` under `WeightQuant::F16`).
 //!
 //! `dflash.target_layers` holds llama.cpp's convention, the HF
 //! `target_layer_ids` plus one: entry `i` names the layer whose *input* feeds
@@ -48,9 +60,12 @@ use crate::provider::local::{DownloadProgressCallback, WeightQuant};
 const CLASSES: &[&str] = &[
     "MuseGlimmerAssistantModel",
     "DFlashDraftModel",
+    "DFlash2DraftModel",
     "DSpineDraftModel",
 ];
 const MODEL_TYPES: &[&str] = &["muse_glimmer_assistant", "dflash"];
+/// The class of a DFlash 2 checkpoint.
+const DFLASH2: &str = "DFlash2DraftModel";
 
 const VERSION_SCALARS: &[&str] = &[
     "draft_block_causal_version",
@@ -92,7 +107,10 @@ fn is_truthy(v: &Json) -> bool {
     }
 }
 
-fn check_unsupported_dflash_keys(config: &Json) -> Result<(), CucaError> {
+/// Refuse the `dflash_config` keys of variants this layout does not hold;
+/// `dflash2` (a [`DFLASH2`] checkpoint) admits its convolutions and
+/// selector, read by [`read_dflash2_cfg`].
+fn check_unsupported_dflash_keys(config: &Json, dflash2: bool) -> Result<(), CucaError> {
     let Some(df_val) = config.get("dflash_config") else {
         return Ok(());
     };
@@ -102,13 +120,16 @@ fn check_unsupported_dflash_keys(config: &Json) -> Result<(), CucaError> {
     let df = df_val
         .as_object()
         .ok_or_else(|| cfg_err("`dflash_config` in config.json must be an object"))?;
-    for key in [
-        "selector_rank",
-        "selector_top_k",
-        "projector_type",
-        "attention_sink_bias",
-    ] {
-        if df.get(key).is_some_and(is_truthy) {
+    let selector: &[&str] = if dflash2 {
+        &[]
+    } else {
+        &["selector_rank", "selector_top_k"]
+    };
+    for key in selector
+        .iter()
+        .chain(&["projector_type", "attention_sink_bias"])
+    {
+        if df.get(*key).is_some_and(is_truthy) {
             return Err(cfg_err(format!(
                 "unsupported DFlash/DSpine draft key `dflash_config.{key}`"
             )));
@@ -117,12 +138,20 @@ fn check_unsupported_dflash_keys(config: &Json) -> Result<(), CucaError> {
     for key in [
         "attention_value_scale",
         "selected_prefix_feature_reliability",
+        "final_logit_softcapping",
     ] {
         if df.get(key).is_some_and(|v| !v.is_null()) {
             return Err(cfg_err(format!(
                 "unsupported DFlash/DSpine draft key `dflash_config.{key}`"
             )));
         }
+    }
+    if let Some(m) = df.get("output_multiplier")
+        && m.as_f64() != Some(1.0)
+    {
+        return Err(cfg_err(format!(
+            "unsupported DFlash draft key `dflash_config.output_multiplier` ({m}): the drafter's logits are the target head's"
+        )));
     }
     if df
         .get("selected_prefix_feature_next_token_rows")
@@ -133,12 +162,16 @@ fn check_unsupported_dflash_keys(config: &Json) -> Result<(), CucaError> {
             "unsupported `dflash_config.selected_prefix_feature_next_token_rows` (DSpark layout, not DSpine)",
         ));
     }
-    for key in [
-        "conv_kernel_size",
-        "conv_group_size",
-        "selected_prefix_terminal_residual_rank",
-    ] {
-        if let Some(v) = df.get(key)
+    let conv: &[&str] = if dflash2 {
+        &[]
+    } else {
+        &["conv_kernel_size", "conv_group_size"]
+    };
+    for key in conv
+        .iter()
+        .chain(&["selected_prefix_terminal_residual_rank"])
+    {
+        if let Some(v) = df.get(*key)
             && !v.is_null()
             && json_i64(v) != Some(0)
         {
@@ -177,11 +210,60 @@ pub(crate) fn check_architecture(config: &Json) -> Result<(), CucaError> {
                 "unsupported DFlash drafter architecture {arches:?}"
             )));
         }
-        check_unsupported_dflash_keys(config)?;
+        check_unsupported_dflash_keys(config, has_arch(config, DFLASH2))?;
         Ok(())
     } else {
         super::arch::ConvArch::from_config(config).map(|_| ())
     }
+}
+
+/// The convolutions and the candidate selector of a [`DFLASH2`] checkpoint.
+struct Dflash2Cfg {
+    vocab_size: usize,
+    conv_group: usize,
+    rank: usize,
+    top_k: usize,
+}
+
+/// [`Dflash2Cfg`] from `dflash_config`, checked against the drafter's width.
+fn read_dflash2_cfg(
+    hp: &Hp,
+    df: &Map<String, Json>,
+    n_embd: usize,
+) -> Result<Dflash2Cfg, CucaError> {
+    let get = |key: &str| {
+        df.get(key)
+            .and_then(json_usize)
+            .ok_or_else(|| cfg_err(format!("missing `dflash_config.{key}`")))
+    };
+    let kernel = get("conv_kernel_size")?;
+    if kernel != 2 {
+        return Err(cfg_err(format!(
+            "DFlash 2 `conv_kernel_size` {kernel} is not supported (only two-tap convolutions)"
+        )));
+    }
+    let conv_group = get("conv_group_size")?;
+    if conv_group == 0 || !n_embd.is_multiple_of(conv_group) {
+        return Err(cfg_err(format!(
+            "DFlash 2 `conv_group_size` {conv_group} does not divide the width {n_embd}"
+        )));
+    }
+    let rank = get("selector_rank")?;
+    let top_k = get("selector_top_k")?;
+    if rank == 0 || !(1..=64).contains(&top_k) {
+        return Err(cfg_err(format!(
+            "DFlash 2 selector of rank {rank} over {top_k} candidates is not supported (rank above 0, 1 to 64 candidates)"
+        )));
+    }
+    let vocab_size = hp
+        .uint(&["vocab_size"])
+        .ok_or_else(|| cfg_err("missing `vocab_size`: the selector's codebooks span it"))?;
+    Ok(Dflash2Cfg {
+        vocab_size,
+        conv_group,
+        rank,
+        top_k,
+    })
 }
 
 /// Code-bridge parameters parsed for `DSpineDraftModel`.
@@ -194,7 +276,7 @@ struct DspineCfg {
 }
 
 /// What `config.json` says (transformers' `MuseGlimmerAssistantConfig`,
-/// `DFlashDraftModel`, or `DSpineDraftModel`).
+/// `DFlashDraftModel`, `DFlash2DraftModel` or `DSpineDraftModel`).
 struct Config {
     n_layer: usize,
     n_embd: usize,
@@ -215,6 +297,22 @@ struct Config {
     block_causal: bool,
     swa_causal: bool,
     dspine: Option<DspineCfg>,
+    dflash2: Option<Dflash2Cfg>,
+}
+
+/// Whether `scaling` (a `rope_scaling` object) asks for plain RoPE over the
+/// whole head: type `default`, no partial rotation, no FoPE (its
+/// `rope_theta` is read like the top-level one).
+fn plain_rope(scaling: &Json) -> bool {
+    scaling.as_object().is_some_and(|map| {
+        map.iter().all(|(key, v)| match key.as_str() {
+            "rope_type" | "type" => v.as_str() == Some("default"),
+            "rope_theta" => v.is_number(),
+            "partial_rotary_factor" => v.as_f64() == Some(1.0),
+            "use_fope" => v.as_bool() == Some(false),
+            _ => false,
+        })
+    })
 }
 
 fn parse_layer_types(v: Option<&Json>, n_layer: usize) -> Result<Option<Vec<bool>>, CucaError> {
@@ -412,10 +510,20 @@ impl Config {
                 "the DFlash drafter's `attention_bias` must be false",
             ));
         }
-        if hp.get("rope_scaling").is_some_and(|v| !v.is_null()) {
+        if hp
+            .get("rope_scaling")
+            .is_some_and(|v| !v.is_null() && !plain_rope(v))
+        {
             return Err(cfg_err(
                 "the DFlash drafter's `rope_scaling` is not supported (only default RoPE)",
             ));
+        }
+        if let Some(f) = hp.get("partial_rotary_factor")
+            && f.as_f64() != Some(1.0)
+        {
+            return Err(cfg_err(format!(
+                "the DFlash drafter's `partial_rotary_factor` {f} is not supported (RoPE over the whole head)"
+            )));
         }
         let rope = hp.rope_all();
         if let Some(kind) = rope
@@ -453,6 +561,12 @@ impl Config {
         let dspine = if is_dspine {
             let df_map = df.ok_or_else(|| cfg_err("DSpine checkpoint misses `dflash_config`"))?;
             Some(read_dspine_cfg(hp, df_map, n_layer, df_block_causal)?)
+        } else {
+            None
+        };
+        let dflash2 = if has_arch(raw, DFLASH2) {
+            let df_map = df.ok_or_else(|| cfg_err("DFlash 2 checkpoint misses `dflash_config`"))?;
+            Some(read_dflash2_cfg(hp, df_map, n_embd)?)
         } else {
             None
         };
@@ -600,11 +714,12 @@ impl Config {
             block_causal,
             swa_causal,
             dspine,
+            dflash2,
         })
     }
 
-    /// The `dflash.*` and tokenizer metadata, llama.cpp's plus block-causal
-    /// and DSpine extensions.
+    /// The `dflash.*` and tokenizer metadata, llama.cpp's plus block-causal,
+    /// DSpine and DFlash 2 extensions.
     fn metadata(&self, name: &str, quant: WeightQuant) -> Result<Vec<(String, Value)>, CucaError> {
         let u = |key: &str, v: usize| -> Result<(String, Value), CucaError> {
             let v =
@@ -667,6 +782,12 @@ impl Config {
             kv.push((key("dspine.eps"), Value::F32(ds.eps as f32)));
             kv.push(u(&key("dspine.head_topk"), ds.head_topk)?);
         }
+        if let Some(d2) = &self.dflash2 {
+            kv.push(u(&key("conv_kernel_size"), 2)?);
+            kv.push(u(&key("conv_group_size"), d2.conv_group)?);
+            kv.push(u(&key("selector_rank"), d2.rank)?);
+            kv.push(u(&key("selector_top_k"), d2.top_k)?);
+        }
         kv.push(u("tokenizer.ggml.mask_token_id", self.mask_token)?);
         kv.push(("general.quantization_version".to_string(), Value::U32(2)));
         kv.push((
@@ -676,7 +797,8 @@ impl Config {
         Ok(kv)
     }
 
-    /// Trunk and 2-D/1-D bridge tensors as `(hf, gguf, shape)`.
+    /// Trunk, bridge and selector tensors as `(hf, gguf, shape)` (the
+    /// convolutions' base kernels, which change shape, are [`plan`]'s).
     fn expected(
         &self,
         pfx: &str,
@@ -749,6 +871,36 @@ impl Config {
                     b("prev.weight"),
                     "dspine.prev.weight".into(),
                     vec![ds.rank, ds.code_size],
+                ),
+            ]);
+        }
+        if let Some(d2) = &self.dflash2 {
+            let rows = 4 * (n / d2.conv_group);
+            for il in 0..self.n_layer {
+                for (hf, gguf) in [("attention_conv", "attn_conv"), ("mlp_conv", "ffn_conv")] {
+                    tensors.push(t(
+                        format!("{pfx}layers.{il}.{hf}.kernel_projection.weight"),
+                        format!("blk.{il}.{gguf}.weight"),
+                        vec![rows, n],
+                    ));
+                }
+            }
+            let s = |part: &str| format!("{pfx}candidate_selector.{part}");
+            tensors.extend([
+                t(
+                    s("hidden_projection.weight"),
+                    "selector.proj.weight".into(),
+                    vec![d2.rank, n],
+                ),
+                t(
+                    s("predecessor_codebook"),
+                    "selector.pred.weight".into(),
+                    vec![d2.vocab_size, d2.rank],
+                ),
+                t(
+                    s("successor_codebook"),
+                    "selector.succ.weight".into(),
+                    vec![d2.vocab_size, d2.rank],
                 ),
             ]);
         }
@@ -839,6 +991,22 @@ fn plan(cfg: &Config, shards: &Shards) -> Result<Vec<Plan>, CucaError> {
         }
         allowed.insert(out_hf);
     }
+    // DFlash 2's base kernels `[2, 2, n_embd]` (the prepare and the finish
+    // half, each a tap on the row and one on the row before), flat.
+    let bases: Vec<(String, String)> = match cfg.dflash2 {
+        Some(_) => (0..cfg.n_layer)
+            .flat_map(|il| {
+                [("attention_conv", "attn_conv"), ("mlp_conv", "ffn_conv")].map(|(hf, gguf)| {
+                    (
+                        format!("{pfx}layers.{il}.{hf}.base_kernel"),
+                        format!("blk.{il}.{gguf}_base.weight"),
+                    )
+                })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    allowed.extend(bases.iter().map(|(hf, _)| hf.clone()));
 
     for name in shards.names() {
         if !allowed.contains(name) {
@@ -918,11 +1086,34 @@ fn plan(cfg: &Config, shards: &Shards) -> Result<Vec<Plan>, CucaError> {
             });
         }
     }
+    for (hf, name) in bases {
+        let meta = shards
+            .tensor(&hf)
+            .ok_or_else(|| cfg_err(format!("the DFlash 2 drafter has no tensor `{hf}`")))?;
+        let want = [2, 2, cfg.n_embd];
+        if meta.shape != want {
+            return Err(cfg_err(format!(
+                "tensor `{hf}` has shape {:?}, expected {want:?} from config.json",
+                meta.shape
+            )));
+        }
+        plans.push(Plan {
+            name,
+            dims: vec![4 * cfg.n_embd],
+            body: Body::Slices(vec![Slice {
+                tensor: hf,
+                row_start: 0,
+                rows: meta.rows(),
+            }]),
+            ops: Vec::new(),
+        });
+    }
 
     Ok(plans)
 }
 
-/// Write the GGUF of the DFlash or DSpine drafter `ck` to `partial`.
+/// Write the GGUF of the DFlash, DFlash 2 or DSpine drafter `ck` to
+/// `partial`.
 ///
 /// # Errors
 ///
@@ -1085,13 +1276,18 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("PixtralModel"), "{err}");
-        let err = check_architecture(&serde_json::json!({
+        let dflash2 = serde_json::json!({
             "architectures": ["DFlash2DraftModel"],
-            "dflash_config": {}
+            "dflash_config": {"conv_kernel_size": 2, "selector_rank": 8}
+        });
+        assert!(check_architecture(&dflash2).is_ok());
+        let err = check_architecture(&serde_json::json!({
+            "architectures": ["DFlashDraftModel"],
+            "dflash_config": {"selector_rank": 8}
         }))
         .unwrap_err()
         .to_string();
-        assert!(err.contains("DFlash2DraftModel"), "{err}");
+        assert!(err.contains("selector_rank"), "{err}");
         let err = check_architecture(&serde_json::json!({
             "architectures": ["DSpineDraftModel"],
             "dflash_config": {"conv_kernel_size": 3}
@@ -1315,6 +1511,210 @@ mod tests {
             .iter()
             .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
             .collect()
+    }
+
+    /// The checkpoint name and shape of a DFlash 2 tensor of the GGUF layout
+    /// (RadixArk's `DFlash2DraftModel` names): the convolutions' base
+    /// kernels go back to `[2, 2, n_embd]`.
+    fn dflash2_hf_name(gguf_name: &str, shape: &[usize]) -> (String, Vec<usize>) {
+        let hf = |n: &str| (n.to_string(), shape.to_vec());
+        match gguf_name {
+            "selector.proj.weight" => return hf("candidate_selector.hidden_projection.weight"),
+            "selector.pred.weight" => return hf("candidate_selector.predecessor_codebook"),
+            "selector.succ.weight" => return hf("candidate_selector.successor_codebook"),
+            _ => {}
+        }
+        let Some((il, part)) = gguf_name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split_once('.'))
+        else {
+            return (qwen_hf_name(gguf_name, "").unwrap(), shape.to_vec());
+        };
+        let base = |conv: &str| {
+            (
+                format!("layers.{il}.{conv}.base_kernel"),
+                vec![2, 2, shape[0] / 4],
+            )
+        };
+        match part {
+            "attn_conv.weight" => hf(&format!(
+                "layers.{il}.attention_conv.kernel_projection.weight"
+            )),
+            "ffn_conv.weight" => hf(&format!("layers.{il}.mlp_conv.kernel_projection.weight")),
+            "attn_conv_base.weight" => base("attention_conv"),
+            "ffn_conv_base.weight" => base("mlp_conv"),
+            _ => (qwen_hf_name(gguf_name, "").unwrap(), shape.to_vec()),
+        }
+    }
+
+    /// A hand-built DFlash 2 checkpoint (the real `config.json` at tiny
+    /// sizes, the tensors of a drafter file under RadixArk's names) converts
+    /// to the `dflash` layout with its metadata, its base kernels flat and
+    /// every value kept, and proposes on a tiny Qwen4 target from the
+    /// target's own feature rows as the file it was made from does.
+    #[test]
+    fn a_dflash2_checkpoint_converts_and_drafts() {
+        use crate::provider::local::model::tiny::{TinyDflash2, TinyQwen4, VOCAB, write_qwen4};
+        let fixture = write_tiny_dflash(&TinyDflash {
+            dtype: GgmlDType::F16,
+            block_causal: true,
+            dflash2: Some(TinyDflash2::for_vocab(VOCAB)),
+            ..TinyDflash::default()
+        });
+        let cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": 64,
+            "intermediate_size": 96,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "vocab_size": VOCAB,
+            "draft_vocab_size": VOCAB,
+            "hidden_act": "silu",
+            "rms_norm_eps": 1e-5,
+            "is_causal": true,
+            "layer_types": ["sliding_attention", "sliding_attention"],
+            "sliding_window": 6,
+            "use_sliding_window": true,
+            "max_window_layers": 2,
+            "rope_theta": 500_000.0,
+            "partial_rotary_factor": 1.0,
+            "rope_scaling": {
+                "rope_theta": 500_000.0,
+                "partial_rotary_factor": 1.0,
+                "rope_type": "default",
+                "use_fope": false
+            },
+            "attention_sink_bias": false,
+            "max_position_embeddings": 512,
+            "block_size": 8,
+            "dflash_config": {
+                "block_size": 8,
+                "target_layer_ids": [0, 2],
+                "mask_token_id": 14,
+                "attention_mode": "gqa",
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 32,
+                "selector_top_k": VOCAB,
+                "output_multiplier": 1.0,
+                "final_logit_softcapping": null,
+                "projector_type": null,
+                "attention_sink_bias": false,
+                "attention_value_scale": null
+            }
+        });
+        let dir = temp_dir("dflash2");
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        // `(checkpoint name, shape, f32 bytes)`.
+        let source = read_gguf(&fixture.path);
+        let tensors: Vec<(String, Vec<usize>, Vec<u8>)> = source
+            .iter()
+            .map(|(n, s, v)| {
+                let (hf, shape) = dflash2_hf_name(n, s);
+                (hf, shape, f32_bytes(v))
+            })
+            .collect();
+        let refs: Vec<(&str, &str, &[usize], Vec<u8>)> = tensors
+            .iter()
+            .map(|(n, s, b)| (n.as_str(), "F32", s.as_slice(), b.clone()))
+            .collect();
+        write_file(&dir.join("model.safetensors"), &refs);
+        let out = dir.join("drafter.gguf");
+        let ck = CheckpointDir::open(&dir).unwrap();
+        super::super::convert(&ck, &out, WeightQuant::F16, None).unwrap();
+
+        let content = gguf::Content::open(&out).unwrap();
+        let md = &content.metadata;
+        let get = |k: &str| {
+            md.get(k)
+                .unwrap_or_else(|| panic!("no `{k}`"))
+                .to_u32()
+                .unwrap()
+        };
+        assert_eq!(get("dflash.conv_kernel_size"), 2);
+        assert_eq!(get("dflash.conv_group_size"), 16);
+        assert_eq!(get("dflash.selector_rank"), 32);
+        assert_eq!(get("dflash.selector_top_k"), VOCAB as u32);
+        assert_eq!(get("tokenizer.ggml.mask_token_id"), 14);
+        assert!(matches!(
+            md.get("dflash.block_causal"),
+            Some(Value::Bool(true))
+        ));
+        let ty = |n: &str| content.tensor_infos[n].dtype;
+        assert_eq!(
+            ty("blk.1.ffn_conv_base.weight"),
+            gguf::GgufType::Ggml(GgmlDType::F32)
+        );
+        assert_eq!(
+            ty("selector.pred.weight"),
+            gguf::GgufType::Ggml(GgmlDType::F16)
+        );
+        // Every tensor keeps its shape and its value: exactly, but for the
+        // Q8_0 codebooks of the source, now F16.
+        let got = read_gguf(&out);
+        assert_eq!(got.len(), source.len());
+        for ((name, shape, want), (gname, gshape, values)) in source.iter().zip(&got) {
+            assert_eq!((name, shape), (gname, gshape));
+            let scale = want.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+            let tol = if name.starts_with("selector.p") || name.starts_with("selector.s") {
+                1e-3 * scale
+            } else {
+                0.0
+            };
+            for (w, v) in want.iter().zip(values) {
+                assert!((w - v).abs() <= tol, "{name}: {w} vs {v}");
+            }
+        }
+
+        // The converted drafter proposes from the target's own feature rows,
+        // and its candidates and selector rows are the source file's.
+        let model = write_qwen4(&TinyQwen4::default());
+        let mut target = load(&model, 32);
+        let (mut a, mut b) = {
+            let open = |path: &Path| {
+                DflashNet::open_dequantized(&gguf::Content::open(path).unwrap(), &target, 32)
+                    .unwrap()
+            };
+            (open(&fixture.path), open(&out))
+        };
+        let prompt = [2u32, 9, 11, 13, 10, 12, 9, 15];
+        let feats = target
+            .forward_ext(
+                &prompt,
+                0,
+                crate::provider::local::model::Want::None,
+                crate::provider::local::model::cpu::Hidden::Layers(a.features()),
+                true,
+            )
+            .unwrap()
+            .hidden
+            .unwrap();
+        assert_eq!(feats.len(), prompt.len() * a.feature_width());
+        a.observe(0, &feats).unwrap();
+        b.observe(0, &feats).unwrap();
+        let (ca, ha) = a.selector_inputs(&target, 3, prompt.len(), 7).unwrap();
+        let (cb, hb) = b.selector_inputs(&target, 3, prompt.len(), 7).unwrap();
+        assert_eq!(ca.len(), 7);
+        let by_id = |r: &[(u32, f32)]| {
+            let mut r = r.to_vec();
+            r.sort_by_key(|c| c.0);
+            r
+        };
+        for (ra, rb) in ca.iter().zip(&cb) {
+            assert_eq!(ra.len(), VOCAB, "every id is a candidate");
+            assert_eq!(by_id(ra), by_id(rb));
+        }
+        assert_eq!(ha, hb);
+        let drafts = b
+            .draft(&target, 3, prompt.len(), 7, &mut |l| {
+                Some(crate::provider::local::sampler::greedy(l))
+            })
+            .unwrap();
+        assert_eq!(drafts.len(), 7);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn qwen_hf_name(gguf_name: &str, prefix: &str) -> Option<String> {

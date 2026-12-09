@@ -21,18 +21,18 @@ use crate::error::CucaError;
 type NewPairs<'a> = (usize, Cow<'a, [f32]>, &'a [u32]);
 
 /// The committed pairs and the tail of one drafter.
-pub(super) struct PairLog {
+pub(crate) struct PairLog {
     /// Slots the drafter's K/V cache holds.
-    pub(super) capacity: usize,
+    pub(crate) capacity: usize,
     /// The pair index `j` of every committed slot, strictly ascending.
-    pub(super) pairs: Vec<usize>,
+    pub(crate) pairs: Vec<usize>,
     /// Position and final-norm hidden row of the last observed position,
     /// awaiting the token that follows it.
-    pub(super) tail: Option<(usize, Vec<f32>)>,
+    pub(crate) tail: Option<(usize, Vec<f32>)>,
 }
 
 impl PairLog {
-    pub(super) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
             pairs: Vec::new(),
@@ -45,7 +45,7 @@ impl PairLog {
     /// `j + 1 < shared` (the tokens and so the hidden rows they depend on are
     /// unchanged) and the tail when its position is below `shared`.
     /// `truncate(0)` forgets everything.
-    pub(super) fn truncate(&mut self, shared: usize) {
+    pub(crate) fn truncate(&mut self, shared: usize) {
         let keep = self.pairs.partition_point(|&j| j + 1 < shared);
         self.pairs.truncate(keep);
         if self.tail.as_ref().is_some_and(|(at, _)| *at >= shared) {
@@ -54,13 +54,13 @@ impl PairLog {
     }
 
     /// Drop the pairs with an index of at least `first`.
-    pub(super) fn drop_from(&mut self, first: usize) {
+    pub(crate) fn drop_from(&mut self, first: usize) {
         let keep = self.pairs.partition_point(|&j| j < first);
         self.pairs.truncate(keep);
     }
 
     /// `Ok(slot)`, the first free slot, when `m` more pairs fit.
-    pub(super) fn reserve(&self, what: &str, m: usize) -> Result<usize, CucaError> {
+    pub(crate) fn reserve(&self, what: &str, m: usize) -> Result<usize, CucaError> {
         let slot = self.pairs.len();
         if slot + m > self.capacity {
             return Err(err(format!(
@@ -83,7 +83,7 @@ impl PairLog {
     /// # Errors
     ///
     /// [`CucaError::Provider`] for mismatched lengths or a full cache.
-    pub(super) fn begin<'a>(
+    pub(crate) fn begin<'a>(
         &mut self,
         what: &str,
         d: usize,
@@ -116,7 +116,7 @@ impl PairLog {
 
     /// Commit the `m` pairs from `first` that [`PairLog::begin`] returned and
     /// make the last of the `hidden.len() / d` rows the tail.
-    pub(super) fn finish(&mut self, first: usize, m: usize, d: usize, pos: usize, hidden: &[f32]) {
+    pub(crate) fn finish(&mut self, first: usize, m: usize, d: usize, pos: usize, hidden: &[f32]) {
         let n = hidden.len() / d;
         self.pairs.extend(first..first + m);
         self.tail = Some((pos + n - 1, hidden[(n - 1) * d..].to_vec()));

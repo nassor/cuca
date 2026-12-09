@@ -166,6 +166,18 @@ impl CheckpointDir {
     }
 }
 
+/// Checkpoint files whose digest is pinned: `(repository, revision, file,
+/// lowercase hex SHA-256)`. A download of one of them is verified like a
+/// preset's GGUF; every other checkpoint file is pinned by its revision
+/// alone.
+const PINNED_FILES: &[(&str, &str, &str, &str)] = &[(
+    // RadixArk's DFlash 2 block drafter of Qwen4-35B-A3B.
+    "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+    SINGLE_FILE,
+    "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+)];
+
 /// A repository revision being downloaded into its cache directory.
 struct Source<'a> {
     client: &'a reqwest::Client,
@@ -178,8 +190,7 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// Download `file` (no checksum); `Ok(false)` when the repository has no
-    /// such file.
+    /// Download `file`; `Ok(false)` when the repository has no such file.
     async fn optional(&self, file: &str) -> Result<bool, CucaError> {
         match self.required(file).await {
             Ok(()) => Ok(true),
@@ -188,15 +199,22 @@ impl Source<'_> {
         }
     }
 
-    /// Download `file` (no checksum); a missing file is an error.
+    /// Download `file`, verified against its digest when [`PINNED_FILES`]
+    /// pins one; a missing file is an error.
     async fn required(&self, file: &str) -> Result<(), CucaError> {
+        let sha256 = PINNED_FILES
+            .iter()
+            .find(|(repo, revision, name, _)| {
+                *repo == self.repo && *revision == self.revision && *name == file
+            })
+            .map(|&(.., sha256)| sha256);
         download::ensure_downloaded(
             self.client,
             self.endpoint,
             self.repo,
             self.revision,
             file,
-            None,
+            sha256,
             &download::cached_path(self.cache_dir, self.repo, self.revision, file)?,
             self.token,
             self.progress,

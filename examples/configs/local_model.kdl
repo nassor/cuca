@@ -22,6 +22,7 @@ source "qwen3-0.6b-q8_0"                 // or: source file="/models/x.gguf" | s
 // convert quant="q4_0" engram_quant="q8_0"   // quant: f16 | q8_0 (default) | q4_0 | q4_k_s | q4_k_m | q5_k_m | q6_k
 // drafter "in-trunk"                       // or a source in any form above
 // draft_tokens 5
+// draft_vocab "qwen4"                      // in-trunk head: "prefix" (default) | "full" | "qwen4" | file="ids.txt"
 // shard_dirs "E:/parts" "F:/parts"
 // kv_export max_exports=2                  // serve K/V rows of prompts to decode nodes (a bare `kv_export` takes the default 2); not with shards or stages
 // remote_stage url="http://box-a:8000" layers=14   // coordinator: layers 0..14 run on that worker; repeat the node per worker, in layer order

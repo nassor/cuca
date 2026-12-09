@@ -1,19 +1,22 @@
 //! Kernels of the gated residual sites of the GPU engine (CubeCL), the
 //! device twins of the elementwise steps of
 //! [`GSite::mix`](super::gpu) and of the write-back (see [`super::gated`] for
-//! the math). The two matmuls of a site stay on the engine's matrix-vector
-//! path; around them a site runs three launches instead of the dozen tensor
-//! operations the host queued before, which a decode step paid for at every
-//! one of its 82 sites:
+//! the math). A decode step's site is [`combine_norm`] and two launches of
+//! [`fused::grouped_gemv`](super::moe_kernel::fused) that run the site's two
+//! matrix-vector products with the steps of [`site_lo`] and [`site_mix`] as
+//! their epilogues; a prefill (or a weight held in several parts) runs the
+//! two matmuls on the engine's path and these kernels around them:
 //!
 //! - [`combine_norm`]: the write-back of the previous block (`x_s += w_s *
-//!   y`, optional) and the grouped RMS norm of the stream times the site's
-//!   gamma: the new stream and `xn`. One cube per token, the `S` sums of
-//!   squares added by a shared-memory tree of fixed shape;
+//!   y`, optional: a block leaves its write-back to the next block's first
+//!   site) and the grouped RMS norm of the stream times the site's gamma:
+//!   the new stream and `xn`. One cube per token, the `S` sums of squares
+//!   added by a shared-memory tree of fixed shape;
 //! - [`site_lo`]: `silu(lo / S)` and the write-back weights `2 sigmoid(inject
 //!   / S)` from the down projection's two outputs;
 //! - [`site_mix`]: the block input `mean_s sigmoid(gate_s) * xn_s`;
-//! - [`combine`]: the write-back alone (the end of a layer).
+//! - [`combine`]: the write-back alone (the end of the last block, or before
+//!   the n-gram term).
 //!
 //! Results agree with the tensor operations to float rounding (tree instead
 //! of sequential sums), not bit for bit; a token's result never depends on
@@ -46,8 +49,9 @@ use burn_cubecl::{CubeBackend, tensor::CubeTensor};
 use super::gpu::f32_tensor;
 
 /// Units of the per-token norm cube (a power of two, fixed so the reduction
-/// tree is the same for every token).
-const UNITS: usize = 256;
+/// tree is the same for every token; `MAX_STREAMS * UNITS` floats of shared
+/// memory stay within 16 KiB, every backend's minimum).
+const UNITS: usize = 512;
 
 /// Most streams the kernels take.
 pub(crate) const MAX_STREAMS: usize = 8;

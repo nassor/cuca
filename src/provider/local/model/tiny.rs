@@ -1493,8 +1493,33 @@ pub(crate) struct TinyDflash {
     pub(crate) block_causal: bool,
     /// Optional DSpine code bridge and refinement head configuration.
     pub(crate) dspine: Option<TinyDspine>,
+    /// DFlash 2's convolutions and candidate selector.
+    pub(crate) dflash2: Option<TinyDflash2>,
     /// Metadata entries (full keys) that replace or extend the defaults.
     pub(crate) meta: Vec<(String, Value)>,
+}
+
+/// The DFlash 2 part of a [`TinyDflash`].
+#[derive(Clone)]
+pub(crate) struct TinyDflash2 {
+    /// The target's vocabulary, which the selector's codebooks span.
+    pub(crate) vocab: usize,
+    pub(crate) conv_group: usize,
+    pub(crate) rank: usize,
+    pub(crate) top_k: usize,
+}
+
+impl TinyDflash2 {
+    /// A tiny selector over the `vocab` ids of a target, every id a
+    /// candidate.
+    pub(crate) fn for_vocab(vocab: usize) -> Self {
+        Self {
+            vocab,
+            conv_group: 16,
+            rank: 32,
+            top_k: vocab.min(64),
+        }
+    }
 }
 
 impl Default for TinyDflash {
@@ -1508,6 +1533,7 @@ impl Default for TinyDflash {
             seed: 29,
             block_causal: false,
             dspine: None,
+            dflash2: None,
             meta: Vec::new(),
         }
     }
@@ -1633,6 +1659,35 @@ pub(crate) fn write_tiny_dflash(s: &TinyDflash) -> TinyModel {
         meta.push(kv(&format!("{p}.dspine.rank"), u(ds.rank)));
         meta.push(kv(&format!("{p}.dspine.eps"), Value::F32(ds.eps)));
         meta.push(kv(&format!("{p}.dspine.head_topk"), u(ds.head_topk)));
+    }
+    if let Some(d2) = &s.dflash2 {
+        let groups = n / d2.conv_group;
+        for il in 0..s.layers {
+            for part in ["attn_conv", "ffn_conv"] {
+                tensors.push((
+                    format!("blk.{il}.{part}.weight"),
+                    quantized(&mut rng, &[4 * groups, n], s.dtype, 0.2),
+                ));
+                // Base taps around one, as the trained kernels pass most of
+                // the row through.
+                let base: Vec<f32> = rng.values(4 * n, 0.3).iter().map(|v| v + 0.5).collect();
+                tensors.push((format!("blk.{il}.{part}_base.weight"), f32_tensor(base)));
+            }
+        }
+        tensors.push((
+            "selector.proj.weight".into(),
+            quantized(&mut rng, &[d2.rank, n], s.dtype, 0.3),
+        ));
+        for part in ["pred", "succ"] {
+            tensors.push((
+                format!("selector.{part}.weight"),
+                quantized(&mut rng, &[d2.vocab, d2.rank], GgmlDType::Q8_0, 0.5),
+            ));
+        }
+        meta.push(kv(&format!("{p}.conv_kernel_size"), u(2)));
+        meta.push(kv(&format!("{p}.conv_group_size"), u(d2.conv_group)));
+        meta.push(kv(&format!("{p}.selector_rank"), u(d2.rank)));
+        meta.push(kv(&format!("{p}.selector_top_k"), u(d2.top_k)));
     }
     for (key, value) in &s.meta {
         match meta.iter_mut().find(|(k, _)| k == key) {

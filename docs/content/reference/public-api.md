@@ -220,6 +220,7 @@ With `provider-local`, the root re-exports are the whole public path to the engi
 | `ModelPart`, `PresetPart` | one part of a split GGUF: `file` and `sha256` (the digest is optional in `ModelPart`); `PresetPart` also has `size_bytes` |
 | `ModelTemplate`, `PresetTemplate` | a chat template file: `repo`, `revision`, `file`, `sha256` (optional in `ModelTemplate`) |
 | `DrafterSource` | `File(ModelSource)` or `InTrunk`; `From<ModelSource>` |
+| `DraftVocab` | what an in-trunk head's draft steps rank: `Prefix` (default), `Full`, `Qwen4` or `File(PathBuf)` |
 | `ConvertConfig`, `WeightQuant`, `EngramQuant` | `ConvertConfig { quant, engram_quant }`; `WeightQuant` is `F16`, `Q8_0` (default) or `Q4_0`; `EngramQuant` is `Q8_0` (default), `Q4_0` or `Bf16` and applies to DeepSeek-V4.1 only. Both have `name` and `FromStr`. A non-default `engram_quant` adds `-engram-<name>` to the cached file name |
 | `EngramCache` | `ram_bytes` (4 GiB default, 1 MiB to 1 TiB) and `reader_threads` (16 default, 1 to 64); `validate` |
 | `BatchingConfig` | `max_sequences` (4), `kv_tokens`, `max_step_tokens`, `prefix_cache` (true) |

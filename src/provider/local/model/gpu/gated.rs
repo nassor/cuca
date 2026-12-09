@@ -6,8 +6,11 @@
 //!
 //! - Sites ([`GSite`]): the grouped norm, the low-rank gate and the
 //!   write-back weights of [`gated`](super::super::gated), over the stream
-//!   `[t, S * D]`: the two matmuls and the launches of
-//!   [`gated_kernel`](super::super::gated_kernel) for the rest.
+//!   `[t, S * D]`: the norm of [`gated_kernel`](super::super::gated_kernel),
+//!   then, in a decode step, the two matrix-vector products with the site's
+//!   elementwise steps as their epilogues ([`fused::grouped_gemv`]), else
+//!   the two matmuls and the site kernels. A block's write-back is added by
+//!   the next block's first site norm ([`Pending`]).
 //! - The n-gram term ([`GNgram`]): the table rows of the pass's positions
 //!   (read on the host and uploaded once per pass), the key, value and gate,
 //!   and the dilated causal convolution over each sequence's history, kept
@@ -22,17 +25,18 @@
 
 use burn::tensor::{Int, Tensor, TensorData, activation};
 
-use super::super::csa_kernel;
 use super::super::gated::GatedSpec;
 use super::super::gated_kernel::{self as gk, SiteCall};
 use super::super::layout::{LayerLayout, name};
+use super::super::moe_kernel::fused;
 use super::super::ngram::{self, NgramSpec};
 use super::super::paged::{BLOCK_SIZE, KvLayout, NO_BLOCK};
 use super::super::params::Hparams;
 use super::super::qsa::{self, QsaSpec};
+use super::super::{csa_kernel, topk_kernel};
 use super::{
-    DeltaSlot, KvLayers, LayerWeights, Mixer, Pass, RopeRows, Seg, Weight, WeightReader, Weights,
-    attend, err, gather_view, linear, read_f32, rms, rope, row_range, take_pool,
+    DeltaSlot, GEMV_ROWS, KvLayers, LayerWeights, Mixer, Pass, RopeRows, Seg, Weight, WeightReader,
+    Weights, attend, err, gather_view, linear, read_f32, rms, rope, row_range, take_pool,
 };
 use crate::error::CucaError;
 
@@ -107,6 +111,14 @@ pub(super) struct GLayer {
     ffn: GSite,
 }
 
+impl GLayer {
+    /// The attention site's block input of the stream `x [t, S * D]`: what
+    /// a prediction head projects its K/V rows from.
+    pub(super) fn attn_input(&self, x: Tensor<2>, spec: GatedSpec, eps: f64) -> Tensor<2> {
+        self.attn.mix(x, spec, eps).0
+    }
+}
+
 /// The kernel call of `x [t, S * D]` at the site's rank.
 fn site_call(x: &Tensor<2>, spec: GatedSpec, eps: f64) -> SiteCall {
     let [t, width] = x.dims();
@@ -156,13 +168,56 @@ impl GSite {
     }
 
     /// The site past its norm: `xn [t, S * D]` to the block input and
-    /// weights.
+    /// weights. With one packed part per weight and at most [`GEMV_ROWS`]
+    /// rows, the down projection and `silu(lo / S)` (and the write-back
+    /// weights) are one launch and the up projection and the stream mix
+    /// another ([`fused::grouped_gemv`]); otherwise the matmuls and the site
+    /// kernels run apart.
     fn mix_normed(
         &self,
         xn: Tensor<2>,
         spec: GatedSpec,
         call: SiteCall,
     ) -> (Tensor<2>, Option<Tensor<2>>) {
+        let inv = 1.0 / spec.streams as f32;
+        let down = match &self.down {
+            GDown::Block(GPair::Merged(w, rank)) => w.single_packed().map(|p| (p, *rank)),
+            GDown::Head(w) => w.single_packed().map(|p| (p, p.layout.rows)),
+            GDown::Block(GPair::Split(..)) => None,
+        };
+        if let (Some((down, rank)), Some(up), true) =
+            (down, self.up.single_packed(), call.tokens <= GEMV_ROWS)
+        {
+            let (lo, w) = fused::grouped_gemv(
+                xn.clone(),
+                down.pool.clone(),
+                (*down.tables).clone(),
+                xn.clone(),
+                &fused::GroupedCall {
+                    layout: down.layout,
+                    tokens: call.tokens,
+                    g: 1,
+                    mode: fused::GroupedMode::SiteLo {
+                        split: rank,
+                        scale: inv,
+                    },
+                },
+            );
+            let (mixed, _) = fused::grouped_gemv(
+                lo,
+                up.pool.clone(),
+                (*up.tables).clone(),
+                xn,
+                &fused::GroupedCall {
+                    layout: up.layout,
+                    tokens: call.tokens,
+                    g: spec.streams,
+                    mode: fused::GroupedMode::Mix { scale: inv },
+                },
+            );
+            let w = matches!(self.down, GDown::Block(_)).then_some(w);
+            return (mixed, w);
+        }
         let (lo, w) = match &self.down {
             GDown::Block(pair) => {
                 let (lo, inject) = pair.forward(xn.clone());
@@ -178,6 +233,10 @@ impl GSite {
         (gk::site_mix(gate, xn, call), w)
     }
 }
+
+/// A block's FFN output `[t, D]` and write-back weights `[t, S]`, not yet
+/// added to the stream.
+pub(super) type Pending = (Tensor<2>, Tensor<2>);
 
 /// `x_s + w_s * y` for every stream: `x [t, S * D]`, `y [t, D]`, `w [t, S]`.
 pub(super) fn combine(x: Tensor<2>, y: Tensor<2>, w: Tensor<2>, spec: GatedSpec) -> Tensor<2> {
@@ -310,8 +369,8 @@ pub(super) fn load_ngram(
         }
     }
     Ok(GNgram {
-        key: reader.matrix(&blk(name::PLE_KEY), width, spec.width())?,
-        value: reader.matrix(&blk(name::PLE_VALUE), d, spec.width())?,
+        key: reader.float_dense(&blk(name::PLE_KEY), width, spec.width())?,
+        value: reader.float_dense(&blk(name::PLE_VALUE), d, spec.width())?,
         norm_key,
         norm_query,
         norm_conv,
@@ -340,8 +399,8 @@ pub(super) fn load_indexer(
 ) -> Result<GIndexer, CucaError> {
     let blk = |part: &str| name::blk(il, part);
     Ok(GIndexer {
-        q_proj: reader.matrix(&blk(name::INDEXER_Q_PROJ), spec.heads * spec.dim, hp.n_embd)?,
-        k_proj: reader.matrix(&blk(name::INDEXER_K_PROJ), spec.dim, hp.n_embd)?,
+        q_proj: reader.float_dense(&blk(name::INDEXER_Q_PROJ), spec.heads * spec.dim, hp.n_embd)?,
+        k_proj: reader.float_dense(&blk(name::INDEXER_K_PROJ), spec.dim, hp.n_embd)?,
         q_norm: reader.vector(&blk(name::INDEXER_Q_NORM), spec.dim)?,
         k_norm: reader.vector(&blk(name::INDEXER_K_NORM), spec.dim)?,
         spec,
@@ -441,7 +500,13 @@ impl Weights {
 
     /// The block `lw` of a gated-residual model over the stream `x [t, S *
     /// D]`: the n-gram term when the layer has one, then the mixer and the
-    /// FFN, each between its site's mix and write-back.
+    /// FFN, each between its site's mix and write-back. `pending` is the
+    /// previous block's FFN output and write-back weights, not yet added:
+    /// the attention site adds them in the launch of its norm
+    /// ([`GSite::combine_mix`]). Returns the stream, this block's own
+    /// pending write-back, which the next block (or [`combine`]) adds, and
+    /// with `tap` the block input `[t, D]` the mixer read (its attention
+    /// site's mixed rows).
     ///
     /// # Errors
     ///
@@ -456,18 +521,33 @@ impl Weights {
         lw: &LayerWeights,
         g: &GLayer,
         x: Tensor<2>,
+        pending: Option<Pending>,
         pass: &Pass,
         kv: &mut KvLayers,
         slots: &mut [DeltaSlot],
-    ) -> Result<Tensor<2>, CucaError> {
+        tap: bool,
+    ) -> Result<(Tensor<2>, Pending, Option<Tensor<2>>), CucaError> {
         let hp = &self.hp;
         let spec = gated_spec(hp)?;
-        let x = match &lw.ngram {
-            Some(ng) => self.ngram_term(ng, x, pass, slots)?,
-            None => x,
+        let (x, pending) = match (&lw.ngram, pending) {
+            (Some(ng), pending) => {
+                let x = match pending {
+                    Some((y, w)) => combine(x, y, w, spec),
+                    None => x,
+                };
+                (self.ngram_term(ng, x, pass, slots)?, None)
+            }
+            (None, pending) => (x, pending),
         };
-        let (h, w) = g.attn.mix(x.clone(), spec, hp.eps);
+        let (x, h, w) = match pending {
+            Some((y, w)) => g.attn.combine_mix(x, y, w, spec, hp.eps),
+            None => {
+                let (h, w) = g.attn.mix(x.clone(), spec, hp.eps);
+                (x, h, w)
+            }
+        };
         let w = w.ok_or_else(|| err("a block site without weights"))?;
+        let tapped = tap.then(|| h.clone());
         let y = match &lw.mixer {
             Mixer::Delta(dw) => self.delta(il, h, dw, pass, slots)?,
             Mixer::Attention(aw) => {
@@ -486,7 +566,23 @@ impl Weights {
         let (x, f, w_f) = g.ffn.combine_mix(x, y, w, spec, hp.eps);
         let w_f = w_f.ok_or_else(|| err("a block site without weights"))?;
         let f = lw.ffn.forward(f, hp.act(), &self.device)?;
-        Ok(combine(x, f, w_f, spec))
+        Ok((x, (f, w_f), tapped))
+    }
+
+    /// The stream `x` with `pending` written back, when there is one.
+    ///
+    /// # Errors
+    ///
+    /// [`CucaError::Provider`] for a model without a gated residual spec.
+    pub(super) fn settle_gated(
+        &self,
+        x: Tensor<2>,
+        pending: Option<Pending>,
+    ) -> Result<Tensor<2>, CucaError> {
+        Ok(match pending {
+            Some((y, w)) => combine(x, y, w, gated_spec(&self.hp)?),
+            None => x,
+        })
     }
 
     /// The stream `x [t, S * D]` with the n-gram term added: `x + gv +
@@ -534,6 +630,9 @@ impl Weights {
                 ))
             })?;
             let rows = row_range(gn.clone(), &(seq.off..seq.off + seq.t), t);
+            if let Some(rec) = slot.verify.as_mut() {
+                rec.ngram = Some((history.clone(), rows.clone()));
+            }
             let padded = Tensor::cat(vec![history, rows], 0);
             let tap = |k: usize| {
                 padded.clone().narrow(0, k * spec.ngram, seq.t) * ng.conv.clone().narrow(0, k, 1)
@@ -605,7 +704,7 @@ impl Weights {
                     for m in lo..=p {
                         members.push(pool_row(table, m, n_blocks)?);
                     }
-                    first.push(lo);
+                    first.push(seq.rope_pos(lo));
                     done.push(pool_row(table, p, n_blocks)?);
                 }
             }
@@ -662,6 +761,13 @@ impl Weights {
     /// engine's attention). `h` is the layer's input; `pool_k` and `pool_v`
     /// the layer's K/V pools, `kv` holds its index pool (written for this
     /// pass already).
+    ///
+    /// A sequence of more than [`GEMV_ROWS`] rows whose context is at most
+    /// [`DEVICE_SELECT_SPAN`] times `top_k` positions selects its groups on
+    /// the device ([`topk_kernel::select_topk`], [`topk_kernel::group_mask`])
+    /// and attends over every block of its context so far; any other reads
+    /// the group scores back, selects on the host ([`qsa::runs`]) and gathers
+    /// only the blocks its rows select. Both open the same positions.
     ///
     /// # Errors
     ///
@@ -721,9 +827,15 @@ impl Weights {
                 .tables
                 .get(ig)
                 .ok_or_else(|| err(format!("the sequence has no block table for group {ig}")))?;
-            let mut runs: Vec<Vec<(usize, usize)>> = Vec::with_capacity(t);
-            if (start..end).all(|p| spec.dense(p)) {
-                runs.extend((start..end).map(|p| vec![(0, p + 1)]));
+            let ktable = seq
+                .tables
+                .get(kg)
+                .ok_or_else(|| err(format!("the sequence has no block table for group {kg}")))?;
+            // The K/V blocks the rows read, ascending, and the mask that opens
+            // each row's positions in the view gathered from them.
+            let (blocks, mask) = if (start..end).all(|p| spec.dense(p)) {
+                let runs: Vec<_> = (start..end).map(|p| vec![(0, p + 1)]).collect();
+                runs_mask(&runs, device)?
             } else {
                 // The indexer queries `[1, heads, t, dim]`, normed and rotated
                 // at the rows' positions, against the pooled keys of every
@@ -744,29 +856,47 @@ impl Weights {
                 let scores = activation::relu(iq.reshape([heads * t, dim]).matmul(kp.transpose()))
                     .reshape([heads, t, n_g])
                     .sum_dim(0)
+                    .reshape([t, n_g])
                     .mul_scalar(scale);
-                let scores = read_f32(scores, "the sparse-attention scores")?;
-                for (i, p) in (start..end).enumerate() {
-                    let mut out = Vec::new();
-                    let row = &scores[i * n_g..(i + 1) * n_g];
-                    qsa::runs(&spec, p, &row[..spec.visible(p)], &mut out);
-                    runs.push(out);
+                if t > GEMV_ROWS && end <= DEVICE_SELECT_SPAN * spec.blocks * ratio {
+                    // A prefill chunk of a short context selects on the
+                    // device (no readback) and attends over every block of
+                    // the context so far, its mask closing what a row does
+                    // not select.
+                    let visible: Vec<i32> = (start..end).map(|p| spec.visible(p) as i32).collect();
+                    let visible =
+                        Tensor::<2, Int>::from_data(TensorData::new(visible, [t, 1]), device)
+                            .expand([t, n_g]);
+                    let groups = Tensor::<1, Int>::arange(0..n_g as i64, device)
+                        .reshape([1, n_g])
+                        .expand([t, n_g]);
+                    let sel = topk_kernel::select_topk(
+                        scores.mask_fill(groups.greater_equal(visible), f32::NEG_INFINITY),
+                        spec.blocks,
+                    );
+                    let blocks: Vec<usize> = (0..end.div_ceil(BLOCK_SIZE)).collect();
+                    let len = blocks.len() * BLOCK_SIZE;
+                    let mask =
+                        topk_kernel::group_mask(sel, start, len, ratio).reshape([1, 1, t, len]);
+                    (blocks, mask)
+                } else {
+                    let scores = read_f32(scores, "the sparse-attention scores")?;
+                    let runs: Vec<_> = (start..end)
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let mut out = Vec::new();
+                            qsa::runs(
+                                &spec,
+                                p,
+                                &scores[i * n_g..i * n_g + spec.visible(p)],
+                                &mut out,
+                            );
+                            out
+                        })
+                        .collect();
+                    runs_mask(&runs, device)?
                 }
-            }
-
-            // The K/V blocks the rows read, ascending, gathered into one view
-            // with a mask that opens each row's runs.
-            let mut blocks: Vec<usize> = runs
-                .iter()
-                .flatten()
-                .flat_map(|&(lo, hi)| lo / BLOCK_SIZE..=(hi - 1) / BLOCK_SIZE)
-                .collect();
-            blocks.sort_unstable();
-            blocks.dedup();
-            let ktable = seq
-                .tables
-                .get(kg)
-                .ok_or_else(|| err(format!("the sequence has no block table for group {kg}")))?;
+            };
             let ids = blocks
                 .iter()
                 .map(|&b| {
@@ -774,19 +904,6 @@ impl Weights {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let len = blocks.len() * BLOCK_SIZE;
-            let mut mask = vec![f32::NEG_INFINITY; t * len];
-            for (i, row) in runs.iter().enumerate() {
-                for &(lo, hi) in row {
-                    for p in lo..hi {
-                        let col = blocks.binary_search(&(p / BLOCK_SIZE)).map_err(|_| {
-                            err("a selected position lies outside the gathered blocks")
-                        })? * BLOCK_SIZE
-                            + p % BLOCK_SIZE;
-                        mask[i * len + col] = 0.0;
-                    }
-                }
-            }
-            let mask = Tensor::<4>::from_data(TensorData::new(mask, [1, 1, t, len]), device);
             let idx = index_tensor(&ids, device);
             let qs = if pass.seqs.len() == 1 {
                 q.clone()
@@ -811,4 +928,43 @@ impl Weights {
             Tensor::cat(outs, 0)
         }))
     }
+}
+
+/// Prefill chunks of a sparse-attention layer select on the device while the
+/// context so far is at most this many times the positions one row selects
+/// (`top_k`): they attend over every block of the context, where the host
+/// selection gathers the union of the rows' blocks after reading the scores
+/// back.
+const DEVICE_SELECT_SPAN: usize = 4;
+
+/// The K/V blocks (ascending) the rows with the position runs `runs` read,
+/// and the mask `[1, 1, rows, len]` that opens each row's runs in the view
+/// gathered from those blocks.
+fn runs_mask(
+    runs: &[Vec<(usize, usize)>],
+    device: &burn::tensor::Device,
+) -> Result<(Vec<usize>, Tensor<4>), CucaError> {
+    let mut blocks: Vec<usize> = runs
+        .iter()
+        .flatten()
+        .flat_map(|&(lo, hi)| lo / BLOCK_SIZE..=(hi - 1) / BLOCK_SIZE)
+        .collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    let (t, len) = (runs.len(), blocks.len() * BLOCK_SIZE);
+    let mut mask = vec![f32::NEG_INFINITY; t * len];
+    for (i, row) in runs.iter().enumerate() {
+        for &(lo, hi) in row {
+            for p in lo..hi {
+                let col = blocks
+                    .binary_search(&(p / BLOCK_SIZE))
+                    .map_err(|_| err("a selected position lies outside the gathered blocks"))?
+                    * BLOCK_SIZE
+                    + p % BLOCK_SIZE;
+                mask[i * len + col] = 0.0;
+            }
+        }
+    }
+    let mask = Tensor::<4>::from_data(TensorData::new(mask, [1, 1, t, len]), device);
+    Ok((blocks, mask))
 }

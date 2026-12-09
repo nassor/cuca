@@ -129,9 +129,14 @@ fn uniform(shape: &Shape<'_>, quant: WeightQuant, info: &ModelInfo) -> Dtype {
     // precision, everything else at Q4_0. `q4_0` follows it.
     let dtype = match (quant, shape.name) {
         (WeightQuant::F16, _) => Dtype::F16,
-        (WeightQuant::Q4_0, "token_embd.weight" | "output.weight" | "dspine.codebook.weight") => {
-            Dtype::Q8_0
-        }
+        (
+            WeightQuant::Q4_0,
+            "token_embd.weight"
+            | "output.weight"
+            | "dspine.codebook.weight"
+            | "selector.pred.weight"
+            | "selector.succ.weight",
+        ) => Dtype::Q8_0,
         (WeightQuant::Q4_0, "per_layer_model_proj.weight") => Dtype::F16,
         (WeightQuant::Q4_0, _) => Dtype::Q4_0,
         _ => Dtype::Q8_0,
@@ -301,7 +306,10 @@ impl Mix {
         if name.contains("per_layer_model_proj") {
             return Ok(Dtype::F16);
         }
-        if name == "dspine.codebook.weight" {
+        if matches!(
+            name,
+            "dspine.codebook.weight" | "selector.pred.weight" | "selector.succ.weight"
+        ) {
             return Ok(fallback(Dtype::Q8_0, cols));
         }
         let ty = self.choose(name, cols)?;

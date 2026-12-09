@@ -6,11 +6,11 @@
 //! whole `u32` words (at most 3 bytes per block: 0.09 bit per value at most,
 //! under 0.2 % of a Q4_K block). The words are stored *word-major*: word `w`
 //! of block `blk` of a matrix of `nblk` blocks is word `w * nblk + blk` of
-//! the matrix, so that the threads of a launch (consecutive rows of a dense
-//! weight, consecutive blocks of a row of an expert) read consecutive words.
-//! [`pack_native`] writes this order from the file bytes; the block order is
-//! row-major for an expert's matrix and block-major (`b * rows + row`) for a
-//! dense weight, as for the legacy formats ([`super::DenseLayout`]).
+//! the matrix, so that the threads of a launch (consecutive rows) read
+//! consecutive words. [`pack_native`] writes this order from the file bytes;
+//! the block order is block-major (`b * rows + row`), for a dense weight and
+//! an expert's matrix alike, as for the legacy formats
+//! ([`super::DenseLayout`]).
 //!
 //! The device decodes a block with one function per type (`q4k_block`, ...)
 //! that follows the decoders of `model/quant/` (ggml's `dequantize_row_*`)
@@ -175,9 +175,9 @@ pub(crate) fn table_words() -> Vec<u32> {
 
 /// Write the word-major words of a `rows x cols` matrix of the native format
 /// `format` whose file blocks are `raw` into `out` (`blocks * block_words`
-/// long): block `idx` of the file (row `idx / bpr`, block `idx % bpr` of the
-/// row) goes to block `idx` (`dense == false`) or `b * rows + r` (the dense
-/// kernels' block-major order).
+/// long): block `idx` of the file (row `r = idx / bpr`, block `b = idx %
+/// bpr` of the row) goes to block `b * rows + r` (the kernels' block-major
+/// order).
 ///
 /// # Errors
 ///
@@ -187,7 +187,6 @@ pub(super) fn pack_native(
     rows: usize,
     cols: usize,
     raw: &[u8],
-    dense: bool,
     out: &mut [u32],
 ) -> Result<(), CucaError> {
     let (bytes, words, elems) = (
@@ -205,7 +204,7 @@ pub(super) fn pack_native(
     }
     for (idx, block) in raw.chunks_exact(bytes).enumerate() {
         let (r, b) = (idx / bpr, idx % bpr);
-        let blk = if dense { b * rows + r } else { idx };
+        let blk = b * rows + r;
         for (w, chunk) in block.chunks(4).enumerate() {
             let mut le = [0u8; 4];
             le[..chunk.len()].copy_from_slice(chunk);
@@ -225,7 +224,7 @@ pub(super) fn byte_of(word: u32, k: usize) -> u32 {
 
 /// The signed byte `v` (0 to 255) as an f32.
 #[cube]
-fn sext8(v: u32) -> f32 {
+pub(super) fn sext8(v: u32) -> f32 {
     f32::cast_from(i32::cast_from(v & 0x7Fu32) - i32::cast_from(v & 0x80u32))
 }
 
@@ -233,7 +232,7 @@ fn sext8(v: u32) -> f32 {
 /// of a Q4_K or Q5_K block whose 12 scale bytes are the words `w0`, `w1`,
 /// `w2`: ggml's `get_scale_min_k4`.
 #[cube]
-fn k4_scale_min(w0: u32, w1: u32, w2: u32, s: usize) -> u32 {
+pub(super) fn k4_scale_min(w0: u32, w1: u32, w2: u32, s: usize) -> u32 {
     let sh = u32::cast_from(s % 4usize) * 8u32;
     let mut sc = (w0 >> sh) & 63u32;
     let mut m = (w1 >> sh) & 63u32;

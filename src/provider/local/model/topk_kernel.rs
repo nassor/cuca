@@ -40,6 +40,11 @@
 //!    threshold plus the first keys at it, the lowest indices first. No
 //!    atomics and no readback: the winners stay on the device.
 //!
+//! A fourth kernel, [`TopkKernels::group_mask`], turns the selection of a
+//! group-sparse attention layer (`qwen4exp`'s, one score per group of
+//! `ratio` positions) into the additive mask of its prefill rows, on the
+//! device: [`group_mask`].
+//!
 //! [`index_topk`] runs them over tiles of rows so that the score matrix of a
 //! tile stays under [`MAX_TILE_SCORES`] floats (64 MB), whatever the context
 //! length. The selection is native (device-side) for the rows and for the
@@ -72,7 +77,7 @@ use burn_cubecl::kernel::into_contiguous;
 use burn_cubecl::ops::numeric::empty_device_contiguous_dtype;
 use burn_cubecl::{CubeBackend, tensor::CubeTensor};
 
-use self::kernels::{block_scores_kernel, index_scores_kernel, select_kernel};
+use self::kernels::{block_scores_kernel, group_mask_kernel, index_scores_kernel, select_kernel};
 use super::csa::Candidates;
 use super::gpu::f32_tensor;
 use super::paged::BLOCK_SIZE;
@@ -176,6 +181,16 @@ pub(crate) struct BlockCall {
 pub(crate) struct SelectCall {
     rows: usize,
     width: usize,
+    k: usize,
+}
+
+/// The scalars of one sparse-attention mask launch ([`group_mask`]).
+#[derive(Clone, Debug)]
+pub(crate) struct MaskCall {
+    rows: usize,
+    len: usize,
+    start: usize,
+    ratio: usize,
     k: usize,
 }
 
@@ -387,6 +402,51 @@ mod kernels {
                 }
             }
             out[idx] = value;
+        }
+    }
+
+    /// `mask[i, p]` for row `i` of a sparse-attention pass (at rank `start +
+    /// i`) and position `p < len`: `0` where the row attends to `p`, else
+    /// `-inf`. A row attends to every position up to its rank while it sees
+    /// at most `k` groups of `ratio` positions (`(rank + 1) / ratio`), else to
+    /// the groups of its selection `sel[i]` (`k` ascending group indices, as
+    /// [`select_kernel`] writes them) and to the tail past its last whole
+    /// group. One thread per entry, a binary search of the row's selection.
+    #[cube(launch)]
+    pub(super) fn group_mask_kernel(
+        sel: &Tensor<u32>,
+        mask: &mut Tensor<f32>,
+        rows: u32,
+        len: u32,
+        start: u32,
+        ratio: u32,
+        k: u32,
+    ) {
+        let at = ABSOLUTE_POS;
+        let len = usize::cast_from(len);
+        if at < usize::cast_from(rows) * len {
+            let i = at / len;
+            let p = at % len;
+            let rank = usize::cast_from(start) + i;
+            let ratio = usize::cast_from(ratio);
+            let k = usize::cast_from(k);
+            let visible = (rank + 1usize) / ratio;
+            let mut open = p <= rank && (visible <= k || p >= ratio * visible);
+            if p <= rank && !open {
+                let g = u32::cast_from(p / ratio);
+                let mut lo = i * k;
+                let mut hi = lo + k;
+                while lo < hi {
+                    let mid = (lo + hi) / 2usize;
+                    if sel[mid] < g {
+                        lo = mid + 1usize;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                open = lo < i * k + k && sel[lo] == g;
+            }
+            mask[at] = select(open, 0.0f32, f32::NEG_INFINITY);
         }
     }
 
@@ -666,6 +726,11 @@ pub trait TopkKernels: burn::backend::Backend {
     /// `[rows, k]` indices, ascending, `-1` padded.
     #[fusion(dtype = DType::I32, shape = Shape::new([call.rows, call.k]))]
     fn index_select(scores: FloatTensor<Self>, call: SelectCall) -> IntTensor<Self>;
+
+    /// The attention mask `[rows, len]` of a sparse-attention pass from its
+    /// selection `sel` `[rows, k]` (see [`group_mask_kernel`]).
+    #[fusion(dtype = DType::F32, shape = Shape::new([call.rows, call.len]))]
+    fn group_mask(sel: IntTensor<Self>, call: MaskCall) -> FloatTensor<Self>;
 }
 
 impl TopkKernels for CubeBackend {
@@ -781,6 +846,28 @@ impl TopkKernels for CubeBackend {
         );
         out
     }
+
+    fn group_mask(sel: CubeTensor, call: MaskCall) -> CubeTensor {
+        let sel = into_contiguous(sel);
+        let client = sel.client.clone();
+        let out = f32_tensor(&sel, Shape::new([call.rows, call.len]));
+        let total = call.rows * call.len;
+        let dim = CubeDim::new(&client, total);
+        let count = calculate_cube_count_elemwise(&client, total, dim);
+        group_mask_kernel::launch(
+            &client,
+            count,
+            dim,
+            sel.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            call.rows as u32,
+            call.len as u32,
+            call.start as u32,
+            call.ratio as u32,
+            call.k as u32,
+        );
+        out
+    }
 }
 
 // ---------------------------------------------------------- tensor wrappers
@@ -863,6 +950,27 @@ pub(crate) fn select_topk(scores: Tensor<2>, k: usize) -> Tensor<2, Int> {
     Tensor::from_dispatch(<Dispatch as TopkKernels>::index_select(
         scores.into_dispatch(),
         SelectCall { rows, width, k },
+    ))
+}
+
+/// The attention mask `[rows, len]` (`0` open, `-inf` closed) of the rows
+/// `start..start + rows` of a sparse-attention pass over the positions
+/// `0..len`, from their group selection `sel` `[rows, k]` ([`select_topk`]
+/// of the group scores with the invisible groups at `-inf`): a row sees
+/// every position up to its rank while it sees at most `k` groups of
+/// `ratio` positions, else its selected groups and the tail past its last
+/// whole group (`qsa::runs`, computed on the device).
+pub(crate) fn group_mask(sel: Tensor<2, Int>, start: usize, len: usize, ratio: usize) -> Tensor<2> {
+    let [rows, k] = sel.dims();
+    Tensor::from_dispatch(<Dispatch as TopkKernels>::group_mask(
+        sel.into_dispatch(),
+        MaskCall {
+            rows,
+            len,
+            start,
+            ratio,
+            k,
+        },
     ))
 }
 

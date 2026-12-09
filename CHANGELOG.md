@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `provider-local`: GPU prefill runs on the card's matrix cores. A prompt chunk of more than 64
+  tokens decodes the quantized blocks into tiles and multiplies them with f16 inputs and f32
+  sums (Q4_0, Q4_1, Q8_0, IQ4_NL, MXFP4, Q4_K, Q5_K, Q6_K, IQ4_XS), groups a MoE layer's
+  token-expert pairs by expert, runs the delta rule of a hybrid model in three launches, and lets
+  Qwen 4's sparse attention pick its positions on the card. Qwen4-35B-A3B on a Radeon AI PRO
+  R9700 prefills about five times faster (Vulkan: 468 to about 2,350 tokens/s for 512 tokens,
+  418 to about 2,200 for 4,096). Long prompts' logits now differ from token-by-token decoding by
+  f16 rounding.
+- `provider-local`: on a GPU, a pass of 2 to 64 rows (a verification pass, a drafter's block,
+  several sequences decoding together) reads each Q8_0 weight once for up to 8 rows instead of
+  once per row; a row's result is unchanged. On a Radeon AI PRO R9700 (Vulkan) a [12288, 2048]
+  Q8_0 product of 8 rows went from 0.21 ms to 0.12 ms of GPU time.
+
+### Added
+
+- `provider-local`: the in-trunk head of a Qwen 4 file (`qwen4exp`) drafts on a GPU
+  (`drafter "in-trunk"` with a GPU `device`). A hybrid model on a GPU now keeps the record of a
+  verification pass, so a rejected draft rolls back as on the CPU.
+- `LocalModelConfig::draft_vocab` (`DraftVocab`, KDL `draft_vocab`): what the draft steps of an
+  in-trunk head or a DFlash 2 drafter rank, `"prefix"` (default, the first 65,536 ids), `"full"`,
+  `"qwen4"` (Basalt's Qwen 4 list, MIT License, plus the conversation's tokens it lacks) or
+  `file="ids.txt"`.
+- `provider-local`: the DFlash 2 drafter of Qwen4-35B-A3B (`DFlash2DraftModel`, `drafter
+  "RadixArk/Qwen4-35B-A3B-Dflash2:162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"`, the download
+  checked against a pinned SHA-256). A causal block drafter of five layers with learned
+  convolutions that reads the rows Qwen 4 mixes for the attention of five of its layers and drafts
+  up to 7 tokens per pass; a selector walks the head's 16 best tokens per position with two
+  low-rank codebooks (after Basalt's `dflash2` decoder, MIT License). It runs on the CPU and on
+  the model's GPU (Vulkan, ROCm), and the replies equal plain greedy decoding.
+
 ## 0.10.0 - 2026-11-19
 
 ### Added

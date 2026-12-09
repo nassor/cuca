@@ -86,7 +86,7 @@ pub(super) fn without_qdq<R>(f: impl FnOnce() -> R) -> R {
 mod mla;
 mod ngram;
 pub(super) mod paged_attn;
-mod pairs;
+pub(crate) mod pairs;
 mod qsa;
 #[cfg(test)]
 mod qwen4_real_tests;
@@ -1266,7 +1266,10 @@ pub(crate) enum Hidden {
     ///
     /// For a hyper-connection model a layer's row is the mean over the
     /// residual streams of what enters the layer (after its Engram lookup),
-    /// the rows a multi-token drafter of that model reads.
+    /// the rows a multi-token drafter of that model reads. For a
+    /// gated-residual model (`qwen4exp`) layer `l`'s row is layer `l + 1`'s
+    /// block input, its attention site's mixed row (after its n-gram term),
+    /// the rows DFlash 2 reads: the last layer has none.
     Layers(LayerSet),
     /// The residual stream entering the final norm (or the head site of a
     /// gated-residual model), every row of the call: `tokens *
@@ -1300,7 +1303,7 @@ impl LayerSet {
     }
 
     /// Number of layers in the set.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "provider-local-gpu"))]
     pub(crate) fn len(self) -> usize {
         self.0.count_ones() as usize
     }
@@ -2364,7 +2367,7 @@ impl Transformer {
                     tokens: &[],
                     history: &[],
                 };
-                x = self.layer(il, &x, None, &[seg], Some((ext, len)))?;
+                x = self.layer(il, &x, None, &[seg], Some((ext, len)), None)?;
             }
             let normed = self.final_rows(&x)?;
             let logits = self.head(&normed)?;
@@ -2577,16 +2580,26 @@ impl Transformer {
     ) -> candle_core::Result<TrunkOut> {
         // `Hidden::Layers`: the rows of each sequence after every layer of
         // its set, read as the layer finishes (the residual stream before
-        // the final norm), per sequence and captured layer.
+        // the final norm), per sequence and captured layer. A gated-residual
+        // stack reads layer `il - 1`'s row as layer `il`'s block input (its
+        // attention site's mixed row) while that layer runs.
+        let gated = self.hp.gated.is_some();
         let mut captured: Vec<Vec<Vec<f32>>> = vec![Vec::new(); segs.len()];
         for il in self.first..self.end {
-            x = self.layer(il, &x, ple.as_ref(), segs, None)?;
+            let read = |seg: &Seg<'_>| match seg.hidden {
+                Hidden::Layers(set) if gated => il > 0 && set.contains(il - 1),
+                Hidden::Layers(set) => set.contains(il),
+                _ => false,
+            };
+            let mut mixed = None;
+            let tap = (gated && segs.iter().any(read)).then_some(&mut mixed);
+            x = self.layer(il, &x, ple.as_ref(), segs, None, tap)?;
+            let rows_of = mixed.as_ref().unwrap_or(&x);
             for (seg, rows) in segs.iter().zip(&mut captured) {
-                if let Hidden::Layers(set) = seg.hidden
-                    && set.contains(il)
-                {
+                if read(seg) {
                     rows.push(
-                        x.narrow(1, seg.offset, seg.t)?
+                        rows_of
+                            .narrow(1, seg.offset, seg.t)?
                             .flatten_all()?
                             .to_vec1::<f32>()?,
                     );
@@ -2738,7 +2751,8 @@ impl Transformer {
     }
 
     /// One transformer block over the concatenated rows `x` of the
-    /// sequences `segs` describe.
+    /// sequences `segs` describe; `tap` receives a gated block's input, its
+    /// attention site's mixed rows `(1, t, n_embd)`.
     fn layer(
         &self,
         il: usize,
@@ -2746,6 +2760,7 @@ impl Transformer {
         ple: Option<&Tensor>,
         segs: &[Seg<'_>],
         ext: Option<(&ExtKv, usize)>,
+        tap: Option<&mut Option<Tensor>>,
     ) -> candle_core::Result<Tensor> {
         let lw = &self.layers[il - self.first];
         let t = x.dim(1)?;
@@ -2758,7 +2773,7 @@ impl Transformer {
             )),
         };
         match &lw.gated {
-            Some(g) => self.block_gated(lw, g, x, Some(segs), mix),
+            Some(g) => self.block_gated(lw, g, x, Some(segs), mix, tap),
             None => self.block(lw, x, ple.map(|p| (p, il)), t, mix),
         }
     }
@@ -2766,7 +2781,8 @@ impl Transformer {
     /// The block `lw` of a gated-residual model over the stream `x` `(1, t,
     /// S * D)`: the n-gram term when the layer has one (`ngram` gives the
     /// sequences; the prediction head passes `None`), then the mixer `mix`
-    /// and the FFN, each between its site's mix and write-back.
+    /// and the FFN, each between its site's mix and write-back. `tap`
+    /// receives the block input `(1, t, D)` the mixer reads.
     fn block_gated(
         &self,
         lw: &LayerWeights,
@@ -2774,6 +2790,7 @@ impl Transformer {
         x: &Tensor,
         ngram: Option<&[Seg<'_>]>,
         mix: impl FnOnce(&Tensor) -> candle_core::Result<Tensor>,
+        tap: Option<&mut Option<Tensor>>,
     ) -> candle_core::Result<Tensor> {
         let hp = &self.hp;
         let spec = hp
@@ -2786,6 +2803,9 @@ impl Transformer {
         };
         let (h, w) = g.attn.mix(&x, spec, eps)?;
         let w = w.ok_or_else(|| candle_core::Error::msg("a block site without weights"))?;
+        if let Some(tap) = tap {
+            *tap = Some(h.clone());
+        }
         let x = gated::combine(&x, &mix(&h)?, &w, spec)?;
         let (f, w) = g.ffn.mix(&x, spec, eps)?;
         let w = w.ok_or_else(|| candle_core::Error::msg("a block site without weights"))?;
@@ -4848,7 +4868,10 @@ mod tests {
         assert!(m.is_hybrid());
         assert_eq!((m.hp.n_layer, m.hp.nextn_predict_layers), (5, 1));
         let content = gguf::Content::open(&model.path).unwrap();
-        let e = m.load_head(&content).err().unwrap();
+        let e = m
+            .load_head(&content, &crate::provider::local::DraftVocab::Prefix)
+            .err()
+            .unwrap();
         assert!(
             matches!(&e, CucaError::Config(msg) if msg.contains("qwen35moe") && msg.contains("mixture-of-experts")),
             "{e:?}"

@@ -14,6 +14,11 @@
 //!   file="Qwen3.5-0.8B-Q8_0.gguf"` of `unsloth/Qwen3.5-0.8B-MTP-GGUF`; the
 //!   CPU only).
 //!
+//! The in-trunk head of a Qwen 4 file (`qwen4exp`) runs on the CPU or the
+//! GPU, and so does its DFlash 2 drafter (`drafter
+//! "RadixArk/Qwen4-35B-A3B-Dflash2:<revision>"`); `draft_vocab` in `local {
+//! model { ... } }` picks what the draft steps of either rank.
+//!
 //! Both are keys of `local { model { ... } }` in `cuca-test.kdl`, whose
 //! `source` is the target (default preset `gemma4-e2b-q4_0` under `local {
 //! download_default #true }`). `local { draft_tokens 1 2 3 4 }` runs one
@@ -115,6 +120,7 @@ async fn drafter_output_equals_plain_greedy_decoding() {
             source: target.clone(),
             drafter: Some(drafter.clone()),
             draft_tokens,
+            draft_vocab: local_env::draft_vocab(),
             context_length: Some(2048),
             device,
             convert: local_env::convert(),

@@ -638,10 +638,10 @@ mod model {
         }
 
         /// Take the recurrent state of `slot` of both halves back to at most
-        /// `len` positions; returns the position both sit at. The halves
-        /// retain different positions (the CPU one the rows of the last
-        /// verification call, the GPU one only the end), so the request
-        /// settles on the position both can hold.
+        /// `len` positions; returns the position both sit at. Each half
+        /// retains its end and the rows of its last verification call, and
+        /// may retain fewer (a half without the record falls back to 0), so
+        /// the request settles on the position both can hold.
         pub(crate) fn rewind(&mut self, slot: usize, len: usize) -> usize {
             if !self.is_hybrid() && !self.stateful {
                 return len;

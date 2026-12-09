@@ -161,13 +161,13 @@ pub use crate::plugins::web_search::{
 #[cfg(feature = "provider-local")]
 pub use crate::provider::local::{
     BatchingConfig, CarryDtype, ConvertConfig, DownloadProgress, DownloadProgressCallback,
-    DraftStats, DrafterSource, EngramCache, EngramQuant, EngramStats, ExpertHeat, ExpertPlacement,
-    ExpertTierStats, ExpertTiers, GenerationReport, GpuAdapter, GpuInfo, KvExport, KvExportConfig,
-    KvImport, LocalCapabilities, LocalDevice, LocalGeneration, LocalModel, LocalModelConfig,
-    MAX_STAGE_FRAME_BYTES, MAX_STAGE_STREAMS, ModelPart, ModelPreset, ModelSource, ModelTemplate,
-    PresetPart, PresetTemplate, PromptTokens, RemoteStage, STAGE_COMPUTE_HEADER,
-    STAGE_STREAM_UPGRADE, SamplingConfig, ServingStats, StageRange, StageReply, StageStats,
-    StageStreamSlot, WeightQuant,
+    DraftStats, DraftVocab, DrafterSource, EngramCache, EngramQuant, EngramStats, ExpertHeat,
+    ExpertPlacement, ExpertTierStats, ExpertTiers, GenerationReport, GpuAdapter, GpuInfo, KvExport,
+    KvExportConfig, KvImport, LocalCapabilities, LocalDevice, LocalGeneration, LocalModel,
+    LocalModelConfig, MAX_STAGE_FRAME_BYTES, MAX_STAGE_STREAMS, ModelPart, ModelPreset,
+    ModelSource, ModelTemplate, PresetPart, PresetTemplate, PromptTokens, RemoteStage,
+    STAGE_COMPUTE_HEADER, STAGE_STREAM_UPGRADE, SamplingConfig, ServingStats, StageRange,
+    StageReply, StageStats, StageStreamSlot, WeightQuant,
 };
 pub use crate::request::{
     AgentResponseStream, PromptCacheBreakpoint, PromptCacheDirective, PromptCacheUsage,

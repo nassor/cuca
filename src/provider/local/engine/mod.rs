@@ -735,17 +735,34 @@ impl Engine {
                 &config.engram,
             )?,
         };
+        // Only the in-trunk head and a DFlash 2 drafter rank a draft
+        // vocabulary.
+        let ranks_none = |what: &str| {
+            Err(CucaError::Config(format!(
+                "draft_vocab {:?} needs a drafter that ranks a vocabulary (the in-trunk head or a DFlash 2 drafter), not {what}",
+                config.draft_vocab
+            )))
+        };
+        let default_vocab = config.draft_vocab == super::DraftVocab::Prefix;
         let drafter = drafter
             .map(|source| match (source, &file_drafter) {
                 (ResolvedDrafter::File(_), Some(dc)) => match file_arch {
                     super::model::cpu::dflash::ARCH
                         if super::model::cpu::dspark::is_dspark(&dc.metadata) =>
                     {
+                        if !default_vocab {
+                            return ranks_none("the DSpark drafter");
+                        }
                         Drafter::open_dspark(dc, &model, context_length)
                     }
-                    super::model::cpu::dflash::ARCH => {
-                        Drafter::open_dflash(dc, &model, context_length)
-                    }
+                    super::model::cpu::dflash::ARCH => Drafter::open_dflash(
+                        dc,
+                        &content,
+                        &model,
+                        context_length,
+                        &config.draft_vocab,
+                    ),
+                    _ if !default_vocab => ranks_none("this drafter file"),
                     a if a == Arch::Mistral4Eagle.name() => Drafter::open_eagle(dc, &model),
                     _ => Drafter::open(dc, &model, context_length),
                 },
@@ -753,7 +770,9 @@ impl Engine {
                     "the drafter file `{}` was not indexed",
                     dp.display()
                 ))),
-                (ResolvedDrafter::InTrunk, _) => Drafter::open_in_trunk(&content, &model),
+                (ResolvedDrafter::InTrunk, _) => {
+                    Drafter::open_in_trunk(&content, &model, &config.draft_vocab)
+                }
             })
             .transpose()?;
         let drafters = match drafter {
@@ -1663,7 +1682,14 @@ pub(crate) mod testing {
             None,
         );
         let content = gguf::Content::open(&model.path).unwrap();
-        e.set_drafter(Drafter::open_in_trunk(&content, &e.model).unwrap());
+        e.set_drafter(
+            Drafter::open_in_trunk(
+                &content,
+                &e.model,
+                &crate::provider::local::DraftVocab::Prefix,
+            )
+            .unwrap(),
+        );
         e.draft_tokens = draft_tokens;
         e.force_speculation();
         e
@@ -1717,7 +1743,17 @@ pub(crate) mod testing {
             None,
         );
         let content = gguf::Content::open(&drafter.path).unwrap();
-        e.set_drafter(Drafter::open_dflash(&content, &e.model, context_length).unwrap());
+        let trunk = gguf::Content::open(&model.path).unwrap();
+        e.set_drafter(
+            Drafter::open_dflash(
+                &content,
+                &trunk,
+                &e.model,
+                context_length,
+                &super::super::DraftVocab::Prefix,
+            )
+            .unwrap(),
+        );
         e.draft_tokens = draft_tokens;
         e.force_speculation();
         e
@@ -2791,6 +2827,217 @@ mod tests {
             longest > 16,
             "a head cache passed the dense bound ({longest})"
         );
+    }
+
+    /// `qwen4exp` on a GPU (the device of `local { model { device ... } }` in
+    /// cuca-test.kdl; skipped without one): the in-trunk head runs on the
+    /// GPU, observes the residual rows the GPU returns, and the GPU rolls a
+    /// verification call back through its verify record; greedy output
+    /// equals the GPU's own plain greedy output for every draft length, with
+    /// the default proposals and with a draft vocabulary list, and the head
+    /// stays one pair behind the trunk's cache.
+    #[cfg(feature = "provider-local-gpu")]
+    #[test]
+    fn qwen4_gpu_in_trunk_head_equals_plain_greedy() {
+        use super::super::DraftVocab;
+        use crate::provider::local::model::gpu::GpuTransformer;
+        use crate::provider::local::model::tiny::{TinyQwen4, VOCAB, write_qwen4};
+        let Some(device) = crate::test_config::get()
+            .local_devices()
+            .and_then(|d| d.first().copied())
+            .filter(|d| *d != LocalDevice::Cpu)
+        else {
+            println!(
+                "SKIP: set `local {{ model {{ device ... }} }}` in cuca-test.kdl to a GPU device"
+            );
+            return;
+        };
+        let model = write_qwen4(&TinyQwen4::default());
+        let content = gguf::Content::open(&model.path).unwrap();
+        let ctx = 96;
+        let load = || {
+            let (sizing, step) = testing::tiny_sizing(ctx, 1, None, None);
+            let gpu = GpuTransformer::load_placed(
+                &content,
+                ctx,
+                device,
+                &[],
+                &super::super::ExpertPlacement::Resident,
+                &sizing,
+                &super::super::EngramCache::default(),
+            )
+            .unwrap();
+            testing::engine_over(Model::Gpu(gpu), ctx, 0.0, None, sizing, step)
+        };
+        let path = std::env::temp_dir().join(format!(
+            "cuca-engine-draft-vocab-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("# n_vocab={VOCAB}\n2 9 10 11 12\n8 13 14\n")).unwrap();
+        let prompts: [&[u32]; 3] = [&PROMPT, &[2, 9, 9, 9, 10], &[2, 13, 12, 11, 10, 9, 13]];
+        let mut drafted = 0;
+        for vocab in [DraftVocab::Prefix, DraftVocab::File(path.clone())] {
+            for k in [1usize, 3, 8] {
+                for prompt in prompts {
+                    let mut plain = load();
+                    let mut spec = load();
+                    spec.set_drafter(
+                        Drafter::open_in_trunk(&content, &spec.model, &vocab).unwrap(),
+                    );
+                    spec.draft_tokens = k;
+                    spec.force_speculation();
+                    let expected = run(&mut plain, prompt, Some(60));
+                    let got = run(&mut spec, prompt, Some(60));
+                    let what = format!("{vocab:?} k {k}, prompt {prompt:?}");
+                    assert_same_reply(&got, &expected, &what);
+                    assert_eq!(spec.last_ids, plain.last_ids, "{what}");
+                    let held = match spec.drafters.as_slice() {
+                        [d @ Drafter::GpuInTrunk(head, _), ..] => head.len() + d.pending(),
+                        _ => panic!("the engine has no GPU in-trunk head"),
+                    };
+                    assert_eq!(held, spec.last_ids.len() - 1, "{what}");
+                    drafted += spec.stats.snapshot().drafted;
+                }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        // The tiny head is noise that the trunk rarely agrees with: most
+        // rounds roll back to their first row (the rollback to every row of
+        // a call is `gpu_qwen4_rolls_back_inside_a_verification_call`).
+        assert!(drafted > 0, "the head proposed tokens");
+    }
+
+    /// A DFlash 2 drafter (convolutions and a candidate selector) on a
+    /// `qwen4exp` target, on the CPU: the trunk hands it its gated layers'
+    /// block inputs, and greedy output equals plain decoding for every draft
+    /// length, with the default draft vocabulary and with a list, while the
+    /// drafter holds every position the trunk caches.
+    #[test]
+    fn qwen4_dflash2_drafter_equals_plain_greedy() {
+        use super::super::DraftVocab;
+        use crate::provider::local::model::tiny::{TinyDflash2, TinyQwen4, VOCAB, write_qwen4};
+        let model = write_qwen4(&TinyQwen4::default());
+        let drafter = write_tiny_dflash(&TinyDflash {
+            block_causal: true,
+            dflash2: Some(TinyDflash2 {
+                top_k: 4,
+                ..TinyDflash2::for_vocab(VOCAB)
+            }),
+            ..TinyDflash::default()
+        });
+        let path = std::env::temp_dir().join(format!(
+            "cuca-engine-dflash2-vocab-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("# n_vocab={VOCAB}\n2 9 10 11 12\n8 13 14\n")).unwrap();
+        let content = gguf::Content::open(&drafter.path).unwrap();
+        let trunk = gguf::Content::open(&model.path).unwrap();
+        let prompts: [&[u32]; 3] = [&PROMPT, &[2, 9, 9, 9, 10], &[2, 13, 12, 11, 10, 9, 13]];
+        let mut drafted = 0;
+        for vocab in [DraftVocab::Prefix, DraftVocab::File(path.clone())] {
+            for k in [1usize, 3, 7] {
+                for prompt in prompts {
+                    let mut plain = engine(&model, 64, 0.0, None);
+                    let mut spec = engine(&model, 64, 0.0, None);
+                    spec.set_drafter(
+                        Drafter::open_dflash(&content, &trunk, &spec.model, 64, &vocab).unwrap(),
+                    );
+                    spec.draft_tokens = k;
+                    spec.force_speculation();
+                    let expected = run(&mut plain, prompt, Some(40));
+                    let got = run(&mut spec, prompt, Some(40));
+                    let what = format!("{vocab:?} k {k}, prompt {prompt:?}");
+                    assert_same_reply(&got, &expected, &what);
+                    assert_eq!(spec.last_ids, plain.last_ids, "{what}");
+                    assert_eq!(dflash_held(&spec).1, spec.last_ids.len(), "{what}");
+                    drafted += spec.stats.snapshot().drafted;
+                }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(drafted > 0, "the drafter proposed tokens");
+    }
+
+    /// The DFlash 2 drafter on a GPU target (the device of `local { model {
+    /// device ... } }` in cuca-test.kdl; skipped without one): greedy output
+    /// equals the GPU's own plain greedy output for every draft length, with
+    /// the default draft vocabulary and with a list, while the drafter holds
+    /// every position the trunk caches.
+    #[cfg(feature = "provider-local-gpu")]
+    #[test]
+    fn qwen4_gpu_dflash2_drafter_equals_plain_greedy() {
+        use super::super::DraftVocab;
+        use crate::provider::local::model::gpu::GpuTransformer;
+        use crate::provider::local::model::tiny::{TinyDflash2, TinyQwen4, VOCAB, write_qwen4};
+        let Some(device) = crate::test_config::get()
+            .local_devices()
+            .and_then(|d| d.first().copied())
+            .filter(|d| *d != LocalDevice::Cpu)
+        else {
+            println!(
+                "SKIP: set `local {{ model {{ device ... }} }}` in cuca-test.kdl to a GPU device"
+            );
+            return;
+        };
+        let model = write_qwen4(&TinyQwen4::default());
+        let trunk = gguf::Content::open(&model.path).unwrap();
+        let drafter = write_tiny_dflash(&TinyDflash {
+            block_causal: true,
+            dflash2: Some(TinyDflash2 {
+                top_k: 4,
+                ..TinyDflash2::for_vocab(VOCAB)
+            }),
+            ..TinyDflash::default()
+        });
+        let content = gguf::Content::open(&drafter.path).unwrap();
+        let ctx = 96;
+        let load = || {
+            let (sizing, step) = testing::tiny_sizing(ctx, 1, None, None);
+            let gpu = GpuTransformer::load_placed(
+                &trunk,
+                ctx,
+                device,
+                &[],
+                &super::super::ExpertPlacement::Resident,
+                &sizing,
+                &super::super::EngramCache::default(),
+            )
+            .unwrap();
+            testing::engine_over(Model::Gpu(gpu), ctx, 0.0, None, sizing, step)
+        };
+        let path = std::env::temp_dir().join(format!(
+            "cuca-engine-gpu-dflash2-vocab-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("# n_vocab={VOCAB}\n2 9 10 11 12\n8 13 14\n")).unwrap();
+        let prompts: [&[u32]; 3] = [&PROMPT, &[2, 9, 9, 9, 10], &[2, 13, 12, 11, 10, 9, 13]];
+        let mut drafted = 0;
+        for vocab in [DraftVocab::Prefix, DraftVocab::File(path.clone())] {
+            for k in [1usize, 3, 7] {
+                for prompt in prompts {
+                    let mut plain = load();
+                    let mut spec = load();
+                    spec.set_drafter(
+                        Drafter::open_dflash(&content, &trunk, &spec.model, ctx, &vocab).unwrap(),
+                    );
+                    spec.draft_tokens = k;
+                    spec.force_speculation();
+                    let expected = run(&mut plain, prompt, Some(60));
+                    let got = run(&mut spec, prompt, Some(60));
+                    let what = format!("{vocab:?} k {k}, prompt {prompt:?}");
+                    assert_same_reply(&got, &expected, &what);
+                    assert_eq!(spec.last_ids, plain.last_ids, "{what}");
+                    let held = match spec.drafters.as_slice() {
+                        [d @ Drafter::GpuDflash(net, _), ..] => net.held().1 + d.pending(),
+                        _ => panic!("the engine has no GPU DFlash drafter"),
+                    };
+                    assert_eq!(held, spec.last_ids.len(), "{what}");
+                    drafted += spec.stats.snapshot().drafted;
+                }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(drafted > 0, "the drafter proposed tokens");
     }
 
     /// A token budget that runs out inside a speculative round caches exactly
@@ -5368,7 +5615,11 @@ mod tests {
                                 if what == "eagle" {
                                     Drafter::open_eagle(c, m)
                                 } else {
-                                    Drafter::open_in_trunk(c, m)
+                                    Drafter::open_in_trunk(
+                                        c,
+                                        m,
+                                        &crate::provider::local::DraftVocab::Prefix,
+                                    )
                                 }
                             })
                             .unwrap();
@@ -5447,7 +5698,7 @@ mod tests {
                     if what == "eagle" {
                         Drafter::open_eagle(c, m)
                     } else {
-                        Drafter::open_in_trunk(c, m)
+                        Drafter::open_in_trunk(c, m, &crate::provider::local::DraftVocab::Prefix)
                     }
                 })
                 .unwrap()
@@ -5478,7 +5729,7 @@ mod tests {
     }
 
     /// A chain refuses a head drafter when a stage answers that it can roll
-    /// back one row only (a stage on a device with no verification record),
+    /// back one row only (a stage that keeps no verification record),
     /// and the block drafters, which read the hidden rows of layers a stage
     /// call does not return.
     #[test]
@@ -5489,20 +5740,35 @@ mod tests {
         let (mut chain, _) = chain_over(&hybrid, 32, &[cuts[0]]);
         let content = gguf::Content::open(&hybrid.path).unwrap();
         // CPU workers answer that they can roll a verification round back.
-        Drafter::open_in_trunk(&content, &chain.model).unwrap();
+        Drafter::open_in_trunk(
+            &content,
+            &chain.model,
+            &crate::provider::local::DraftVocab::Prefix,
+        )
+        .unwrap();
         let Model::Chain(m) = &mut chain.model else {
             panic!("not a chain");
         };
         m.limit_rollback(1);
         assert_eq!(chain.model.rollback_rows(), 1);
-        let Err(e) = Drafter::open_in_trunk(&content, &chain.model) else {
+        let Err(e) = Drafter::open_in_trunk(
+            &content,
+            &chain.model,
+            &crate::provider::local::DraftVocab::Prefix,
+        ) else {
             panic!("a chain that cannot roll back took the in-trunk head");
         };
         assert!(
             matches!(&e, CucaError::Config(m) if m.contains("keeps no verification record")),
             "{e:?}"
         );
-        let Err(e) = Drafter::open_dflash(&content, &chain.model, 32) else {
+        let Err(e) = Drafter::open_dflash(
+            &content,
+            &content,
+            &chain.model,
+            32,
+            &crate::provider::local::DraftVocab::Prefix,
+        ) else {
             panic!("a chain took a DFlash drafter");
         };
         assert!(

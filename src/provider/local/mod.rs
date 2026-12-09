@@ -193,6 +193,22 @@
 //! token ids: 5x cheaper than the whole vocabulary for 4 % fewer accepted
 //! tokens per round.
 //!
+//! A Qwen 4 file (`qwen4exp`) carries an in-trunk head with experts and
+//! gated sites; it drafts on the model's device, the CPU or a GPU, from the
+//! residual stream entering the head site. [`LocalModelConfig::draft_vocab`]
+//! chooses the token ids a draft step ranks ([`DraftVocab`]): by default the
+//! 65,536-id prefix, or a list (the one shipped for Qwen 4 is Basalt's,
+//! `github.com/jesdga95/basalt`, MIT License) plus the conversation's own
+//! tokens the list lacks. Verification always uses the whole LM head, so the
+//! choice changes the cost of a draft and how often one is accepted, never
+//! the greedy output. Measured on Qwen4-35B-A3B UD-Q4_K_M on a Radeon AI PRO
+//! R9700 (128-token replies, plain decoding 95-97 tok/s, three prompts
+//! together): on Vulkan 1.02x-1.11x with the prefix and 1.07x-1.14x with the
+//! Qwen 4 list over one to four drafts per round (code alone up to 1.39x),
+//! on ROCm 0.99x-1.05x and 0.99x-1.10x; 66 %-84 % of drafted tokens
+//! accepted. Each extra row of a verification pass reads other experts, so
+//! the mixture-of-experts target gains less than a dense one.
+//!
 //! A [`DrafterSource::File`] checkpoint source that names Mistral Small 4's
 //! EAGLE drafter (`mistralai/Mistral-Small-4-119B-2603-eagle`, Mistral-format
 //! `params.json` and FP8 `consolidated.safetensors`) is converted to a
@@ -1350,9 +1366,46 @@ pub enum DrafterSource {
     /// carry one extra block after their trunk that predicts the token after
     /// the next. It loads from the same file (nothing more to download),
     /// keeps a K/V cache of its own per running sequence (4 KB per context
-    /// position for the 0.8B model) and runs on the CPU only. A model whose
-    /// file has no such block fails to load with an error that says so.
+    /// position for the 0.8B model) and runs on the CPU. A Qwen 4 file
+    /// (`qwen4exp`) carries such a head too, with experts and gated sites;
+    /// it runs on the model's device, the CPU or a GPU. A model whose file
+    /// has no such block fails to load with an error that says so, and so
+    /// does a Qwen 3.5 head on a GPU.
     InTrunk,
+}
+
+/// The token ids the draft steps of an in-trunk prediction head rank
+/// ([`LocalModelConfig::draft_vocab`]). A draft is only a proposal: the
+/// target verifies every one with its whole LM head, so greedy output is the
+/// same whatever the head ranks, and sampling keeps the target's
+/// distribution (a rejected draft is resampled from the difference of the
+/// two distributions, whatever subset the draft was drawn from). What the
+/// choice changes is the cost of a draft step against the share of drafts
+/// the target accepts.
+///
+/// In KDL: `draft_vocab "prefix"`, `draft_vocab "full"`, `draft_vocab
+/// "qwen4"` or `draft_vocab file="ids.txt"`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DraftVocab {
+    /// The first 65,536 token ids (byte-level BPE vocabularies number their
+    /// pieces in merge order, which puts the frequent ones first); special
+    /// tokens beyond are never proposed. The default.
+    #[default]
+    Prefix,
+    /// Every token id: one row of the LM head per id per draft step.
+    Full,
+    /// The list shipped for Qwen 4 (`qwen4exp`, 248,320 ids): 40,282 frequent
+    /// ids, 65,774 more ranked for a while after the conversation used one
+    /// of them, and up to 512 rows for the conversation's own tokens that the
+    /// list lacks. The list is Basalt's (`github.com/jesdga95/basalt`, MIT
+    /// License).
+    Qwen4,
+    /// A list file in the shipped list's format, ranked the same way:
+    /// decimal token ids separated by whitespace, `#` comment lines (one may
+    /// say `n_vocab=<n>`), a first tier in ascending order, then a second
+    /// tier in ascending order.
+    File(PathBuf),
 }
 
 impl From<ModelSource> for DrafterSource {
@@ -1888,7 +1941,8 @@ pub struct LocalModelConfig {
     /// a separate file (the `gemma4-e2b-mtp-f16` preset pairs with the Gemma 4
     /// E2B presets, Mistral Small 4's EAGLE checkpoint with the
     /// `mistral-small-4-119b-q4_0` preset; [`DrafterSource::File`]) or the head inside the main
-    /// model's own file ([`DrafterSource::InTrunk`], Qwen 3.5 `*-MTP`). It
+    /// model's own file ([`DrafterSource::InTrunk`], Qwen 3.5 `*-MTP` and
+    /// Qwen 4). It
     /// needs a matching target; see the module docs for the exactness
     /// guarantee and measured speedups. `None` (the default) keeps plain
     /// decoding.
@@ -1899,6 +1953,12 @@ pub struct LocalModelConfig {
     /// verification cost, measured on the running device; a run with a fixed
     /// `seed` and a temperature above 0 always drafts exactly `draft_tokens`.
     pub draft_tokens: usize,
+    /// The token ids an in-trunk head's draft steps rank ([`DraftVocab`]);
+    /// [`DraftVocab::Prefix`] by default. Anything else needs
+    /// `drafter` [`DrafterSource::InTrunk`], or [`LocalModel::load`] fails
+    /// with [`CucaError::Config`]; so does a list made for another
+    /// vocabulary.
+    pub draft_vocab: DraftVocab,
     /// Optional download progress observer; no KDL form.
     #[serde(skip)]
     pub on_download_progress: Option<DownloadProgressCallback>,
@@ -2000,6 +2060,7 @@ impl Default for LocalModelConfig {
             device: LocalDevice::Cpu,
             drafter: None,
             draft_tokens: DEFAULT_DRAFT_TOKENS,
+            draft_vocab: DraftVocab::Prefix,
             on_download_progress: None,
             experts: ExpertPlacement::Resident,
             convert: ConvertConfig::default(),
@@ -2034,6 +2095,7 @@ impl fmt::Debug for LocalModelConfig {
             .field("device", &self.device)
             .field("drafter", &self.drafter)
             .field("draft_tokens", &self.draft_tokens)
+            .field("draft_vocab", &self.draft_vocab)
             .field("on_download_progress", &self.on_download_progress)
             .field("experts", &self.experts)
             .field("convert", &self.convert)
@@ -2829,12 +2891,13 @@ fn validate_batching(batching: &BatchingConfig) -> Result<(), CucaError> {
     Ok(())
 }
 
-/// The in-trunk head runs on the CPU; a drafter proposes `1..=MAX_DRAFT_TOKENS`.
+/// A drafter proposes `1..=MAX_DRAFT_TOKENS`; a draft vocabulary needs a
+/// drafter (the load refuses one that ranks none).
 fn validate_drafter(config: &LocalModelConfig) -> Result<(), CucaError> {
-    if config.drafter == Some(DrafterSource::InTrunk) && config.device != LocalDevice::Cpu {
+    if config.draft_vocab != DraftVocab::Prefix && config.drafter.is_none() {
         return Err(invalid(format!(
-            "DrafterSource::InTrunk runs on the CPU only, not on {:?}",
-            config.device
+            "draft_vocab {:?} needs a drafter that ranks a vocabulary (`drafter \"in-trunk\"` or a DFlash 2 drafter)",
+            config.draft_vocab
         )));
     }
     if config.drafter.is_some() && !(1..=MAX_DRAFT_TOKENS).contains(&config.draft_tokens) {
@@ -3902,6 +3965,10 @@ mod tests {
                 "draft_tokens must be in 1..=16",
             ),
             (
+                config_with(|c| c.draft_vocab = DraftVocab::Qwen4),
+                "needs a drafter that ranks a vocabulary",
+            ),
+            (
                 config_with(|c| c.experts = tiers(1 << 30, 0, 0)),
                 "experts.loader_threads must be in 1..=64, got 0",
             ),
@@ -3954,13 +4021,16 @@ mod tests {
                     .unwrap();
             assert!(validate(&config).is_ok(), "{props}");
         }
-        // The in-trunk head runs on the CPU.
+        // The in-trunk head, with any draft vocabulary.
         for draft_tokens in [1, MAX_DRAFT_TOKENS] {
-            let config = config_with(|c| {
-                c.drafter = Some(DrafterSource::InTrunk);
-                c.draft_tokens = draft_tokens;
-            });
-            assert!(validate(&config).is_ok(), "{draft_tokens}");
+            for draft_vocab in [DraftVocab::Prefix, DraftVocab::Full, DraftVocab::Qwen4] {
+                let config = config_with(|c| {
+                    c.drafter = Some(DrafterSource::InTrunk);
+                    c.draft_tokens = draft_tokens;
+                    c.draft_vocab = draft_vocab.clone();
+                });
+                assert!(validate(&config).is_ok(), "{draft_tokens} {draft_vocab:?}");
+            }
         }
         // Without a drafter `draft_tokens` is ignored.
         assert!(validate(&config_with(|c| c.draft_tokens = 0)).is_ok());
@@ -4127,6 +4197,7 @@ engram ram_bytes="2g" reader_threads=8
 convert quant="q4_0" engram_quant="bf16"
 drafter "in-trunk"
 draft_tokens 3
+draft_vocab "qwen4"
 shard_dirs "E:/parts" "F:/parts"
 kv_export max_exports=3
 remote_stage url="http://box-a:8000" layers=14
@@ -4169,6 +4240,7 @@ stage first=2 layers=5
             },
             drafter: Some(DrafterSource::InTrunk),
             draft_tokens: 3,
+            draft_vocab: DraftVocab::Qwen4,
             shard_dirs: vec![PathBuf::from("E:/parts"), PathBuf::from("F:/parts")],
             kv_export: Some(KvExportConfig { max_exports: 3 }),
             remote_stages: vec![RemoteStage {
@@ -4186,6 +4258,10 @@ stage first=2 layers=5
 
         // An empty document is the default configuration.
         assert_same(&kdl("").unwrap(), &LocalModelConfig::default());
+        assert_eq!(
+            kdl(r#"draft_vocab file="ids.txt""#).unwrap().draft_vocab,
+            DraftVocab::File(PathBuf::from("ids.txt"))
+        );
     }
 
     #[test]
@@ -4414,13 +4490,13 @@ source {
                 &split(|c| c.experts = ExpertPlacement::Host { layers: None }),
                 "host experts",
             );
-            // The in-trunk head runs on the CPU only.
-            assert_rejected(
-                &config_with(|c| {
+            // The in-trunk head runs on a GPU too (the model decides).
+            assert!(
+                validate(&config_with(|c| {
                     c.device = vulkan;
                     c.drafter = Some(DrafterSource::InTrunk);
-                }),
-                "CPU only",
+                }))
+                .is_ok()
             );
             // Layer offload.
             fn offload(edit: impl FnOnce(&mut LocalModelConfig)) -> LocalModelConfig {
