@@ -235,14 +235,14 @@ postcard = { version = "1", optional = true, default-features = false, features 
 # client stdio (`transport-child-process`) / Streamable HTTP
 # (`transport-streamable-http-client-reqwest`) transports are opt-in features
 # (see the header note above).
-rmcp = { version = "3.10", optional = true, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.13", optional = true, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 # Only the core-module runtime is used (Engine, Module, Store, Linker, fuel,
 # epochs, StoreLimits). Off: cache (zstd-sys), component model, wit-parser,
 # compile-time-builtins, async fibers, profiling (ittapi), coredump,
 # debug-builtins, addr2line, demangle, pooling allocator.
-wasmtime = { version = "50", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "gc", "gc-drc", "gc-null", "gc-copying", "threads", "parallel-compilation", "backtrace"] }
+wasmtime = { version = "51", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "gc", "gc-drc", "gc-null", "gc-copying", "threads", "parallel-compilation", "backtrace"] }
 tiktoken-rs = { version = "0.12", optional = true }
-jsonschema = { version = "0.61", optional = true, default-features = false }
+jsonschema = { version = "0.65", optional = true, default-features = false }
 opentelemetry = { version = "0.33", optional = true }
 # `testing` provides InMemoryMetricExporter; `metrics` is its signal feature.
 # The plain `PeriodicReader` runs its export loop on a dedicated OS thread (no Tokio
@@ -310,7 +310,7 @@ nvml-wrapper = { version = "0.13", optional = true }
 # needs, unified with the main dep's features for test builds only.
 [dev-dependencies]
 ctor = "1.0.14"
-rmcp = { version = "3.10", features = ["transport-io"] }
+rmcp = { version = "3.13", features = ["transport-io"] }
 tokio = { version = "1", features = ["rt", "time", "macros", "sync", "net", "io-util", "process", "io-std"] }
 tokio-stream = "0.1"
 # `schemars` is re-exported by rmcp, but the `JsonSchema` derive expansion

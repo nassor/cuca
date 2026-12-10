@@ -91,6 +91,12 @@
   projections come in up to four dtypes (a llama.cpp K-quant mix's Q6_K `v`). Gemma 4 E2B Q4_0
   went from 4.57-4.62 to 4.45-4.48 ms per decode step and from 7.45 to 7.01 ms for 4 rows; a
   tiny Muse Glimmer model from 0.237 to 0.190 ms.
+- Dependencies raised to their latest releases: `wasmtime` 51 (`plugin-sandbox`; fixes ways a
+  guest could abort the host process, among them a stale GC heap base pointer), `jsonschema`
+  0.65 (`plugin-guardrails`: some `issues` read differently, e.g. `additionalProperties: false`
+  without `properties` reports one issue naming every unexpected property, and an empty `enum` is
+  named as such) and `rmcp` 3.13 (`plugin-mcp`). Every other dependency was already at its latest
+  release; `burn` 0.22, `cubecl` 0.11 and `candle` `=0.11.1` are unchanged.
 
 ### Added
 
