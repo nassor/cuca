@@ -122,7 +122,7 @@ The reply arrives as a stream. Each `Text` block is one piece of it, printed as 
 - [llama.cpp](@/providers/llamacpp.md) (`LlamaCpp`): feature `provider-llamacpp`, default base URL `http://127.0.0.1:8080`. Auth header `Authorization: Bearer`, when a key is set. Rejects nothing. The `Completion` route has no tools and no thinking.
 - [vLLM](@/providers/vllm.md) (`Vllm`): feature `provider-vllm`, default base URL `http://127.0.0.1:8000/v1`. Auth header `Authorization: Bearer`, when a key is set. Rejects nothing.
 - [LM Studio](@/providers/lmstudio.md) (`LmStudio`): feature `provider-lmstudio`, default base URL `http://127.0.0.1:1234/v1`. Auth header `Authorization: Bearer`, when a key is set. Rejects nothing.
-- [Local](@/local/_index.md) (`Local`): feature `provider-local`. No base URL, it runs in your process, and no auth header. Needs a model attached to the client.
+- [Local](@/local/_index.md) (`Local`): feature `provider-local` (the core; `provider-local-full` adds downloads, conversion, drafters, stages, DeepSeek-V4.1 and Qwen4). No base URL, it runs in your process, and no auth header. Needs a model attached to the client.
 
 These notes apply to every adapter above:
 
@@ -170,7 +170,7 @@ Gemini nests all four fields under `generationConfig`, for example `generationCo
 
 ## The in-process adapter
 
-`provider-local` runs a language model inside your process, from a GGUF file or a Hugging Face safetensors checkpoint that CUCA converts once to a cached GGUF. It has no base URL, auth header or route, and it exposes no HTTP endpoint.
+`provider-local` runs a language model inside your process, from a GGUF file or a Hugging Face safetensors checkpoint that CUCA converts once to a cached GGUF (this needs the `provider-local-convert` feature). It has no base URL, auth header or route, and it exposes no HTTP endpoint.
 
 - `ProviderEndpoint::Local` selects it, and `CucaClientBuilder::with_local_model` attaches the model. `build` fails when the selected provider is `Local` and no model is attached.
 - The CPU is the default device. `provider-local-vulkan`, `provider-local-metal`, `provider-local-cuda` and `provider-local-rocm` add a GPU engine that `LocalModelConfig::device` selects.

@@ -15,15 +15,18 @@
 //! convolution over its normed copy (dilation `ngram`, kernel `kernel`, the
 //! sequence's earlier rows in a recurrent history) are added to the stream.
 //!
-//! [`NgramCell`] keeps a sequence's convolution history with the lifecycle of
+//! `NgramCell` keeps a sequence's convolution history with the lifecycle of
 //! a delta-net cell (zero, snapshot, load, record, restore a prefix); its
-//! snapshot is a [`DeltaState`] with only the convolution part.
+//! snapshot is a `DeltaState` with only the convolution part.
 
 use super::arch::Arch;
 use super::csa::{u64_array, usize_array};
+#[cfg(any(test, feature = "provider-local-qwen4"))]
 use super::delta::DeltaState;
+#[cfg(any(test, feature = "provider-local-qwen4"))]
+use super::err;
+use super::meta_err;
 use super::params::{Keys, Metadata};
-use super::{err, meta_err};
 use crate::error::CucaError;
 
 /// The n-gram embedding of the model.
@@ -56,11 +59,13 @@ impl NgramSpec {
     }
 
     /// Floats of the concatenated rows of one position.
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) fn width(&self) -> usize {
         self.cols() * self.row_dim
     }
 
     /// Rows of convolution input a sequence keeps: `(kernel - 1) * ngram`.
+    #[cfg(any(test, feature = "provider-local-qwen4"))]
     pub(crate) fn history(&self) -> usize {
         (self.kernel - 1) * self.ngram
     }
@@ -204,6 +209,7 @@ pub(crate) fn sequence_row_ids(spec: &NgramSpec, tokens: &[u32], history: &[u32]
 /// The convolution history of one sequence with a verify record: `history()`
 /// rows of `width` floats, oldest first.
 #[derive(Debug)]
+#[cfg(any(test, feature = "provider-local-qwen4"))]
 pub(crate) struct NgramCell {
     live: Vec<f32>,
     /// The history before the recorded call.
@@ -213,6 +219,7 @@ pub(crate) struct NgramCell {
     width: usize,
 }
 
+#[cfg(any(test, feature = "provider-local-qwen4"))]
 impl NgramCell {
     /// The zero history of a sequence start; `width` is the stream width.
     pub(crate) fn new(spec: &NgramSpec, width: usize) -> Self {
@@ -225,6 +232,7 @@ impl NgramCell {
     }
 
     /// Back to the sequence start.
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) fn reset(&mut self) {
         self.live.fill(0.0);
     }
@@ -241,6 +249,7 @@ impl NgramCell {
     }
 
     /// Floats of the live history.
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) fn len(&self) -> usize {
         self.live.len()
     }
@@ -281,6 +290,7 @@ impl NgramCell {
 /// taps summed in ascending `k`), then the cell keeps the last `history()`
 /// rows; with `record` the rows are appended to the cell's log. `weights` is
 /// `[width][kernel]`.
+#[cfg(any(test, feature = "provider-local-qwen4"))]
 pub(crate) fn conv(
     spec: &NgramSpec,
     weights: &[f32],

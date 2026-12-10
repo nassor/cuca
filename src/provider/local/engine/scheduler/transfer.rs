@@ -47,7 +47,7 @@ pub(crate) struct ExportTicket {
     pub(super) to: usize,
     reply: oneshot::Sender<Result<ExportReady, CucaError>>,
     /// Closed when the peer's handle is dropped.
-    alive: oneshot::Sender<()>,
+    pub(super) alive: oneshot::Sender<()>,
     /// Keeps the sequence's event channel open: nothing is ever sent on it.
     _events: mpsc::Receiver<Item>,
 }
@@ -90,14 +90,6 @@ pub(crate) struct Import {
     alive: oneshot::Sender<()>,
 }
 
-impl Sequence {
-    /// Whether nobody waits for the sequence any more: its stream was
-    /// dropped, or the peer of its export went away.
-    pub(super) fn closed(&self) -> bool {
-        self.events.is_closed() || self.export.as_ref().is_some_and(|t| t.alive.is_closed())
-    }
-}
-
 impl Engine {
     /// The position an export of `ids` ends at: the last block boundary (of
     /// every group) below the last token, and for a hybrid model not past the
@@ -116,7 +108,11 @@ impl Engine {
     /// store is on, and no drafter that observes every position would
     /// replay the prompt over them.
     pub(crate) fn imports_kv(&self) -> bool {
-        self.batching.prefix_cache && !self.observes()
+        #[cfg(feature = "provider-local-drafters")]
+        let observes = self.observes();
+        #[cfg(not(feature = "provider-local-drafters"))]
+        let observes = false;
+        self.batching.prefix_cache && !observes
     }
 
     /// How many leading tokens of `ids` a request would read from the prefix

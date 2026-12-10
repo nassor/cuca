@@ -201,6 +201,18 @@ impl From<std::io::Error> for PluginError {
     }
 }
 
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-gemini",
+    feature = "provider-deepseek",
+    feature = "provider-llamacpp",
+    feature = "provider-vllm",
+    feature = "provider-lmstudio",
+    feature = "plugin-web-search",
+    feature = "provider-local-download",
+    feature = "provider-local-distributed"
+))]
 impl From<reqwest::Error> for CucaError {
     fn from(e: reqwest::Error) -> Self {
         CucaError::Transport {
@@ -372,6 +384,18 @@ mod tests {
 
     /// `From<reqwest::Error>` maps into `CucaError::Transport` without network.
     #[test]
+    #[cfg(any(
+        feature = "provider-openai",
+        feature = "provider-anthropic",
+        feature = "provider-gemini",
+        feature = "provider-deepseek",
+        feature = "provider-llamacpp",
+        feature = "provider-vllm",
+        feature = "provider-lmstudio",
+        feature = "plugin-web-search",
+        feature = "provider-local-download",
+        feature = "provider-local-distributed"
+    ))]
     fn from_reqwest_error() {
         let re = crate::tls::http_client_builder()
             .user_agent("bad\nvalue")

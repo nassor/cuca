@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use crate::provider::local::convert::Role;
 use crate::provider::local::convert::convert_set;
-use crate::provider::local::convert::deepseek41::plan::Role;
 use crate::provider::local::convert::hf::CheckpointDir;
 use crate::provider::local::gguf::Content;
 use crate::provider::local::tokenizer::golden::skip;
@@ -121,6 +121,7 @@ fn one_pass_matches_the_unquantized_reference_logits() {
 }
 
 #[test]
+#[cfg(feature = "provider-local-drafters")]
 fn layer_inputs_match_the_reference_dump() {
     let Some(root) = oracle_root() else { return };
     let tokens = oracle_tokens(&root);
@@ -510,6 +511,7 @@ fn simulated_quantization_matches_the_quantized_reference() {
 }
 
 #[test]
+#[cfg(feature = "provider-local-drafters")]
 fn captured_layer_inputs_are_the_drafters_main_hidden_rows() {
     let Some(root) = oracle_root() else { return };
     let tokens = oracle_tokens(&root);

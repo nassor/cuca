@@ -66,7 +66,7 @@ pub(crate) enum ConvArch {
     Mistral4Eagle,
     /// `DeepseekV41ForCausalLM` (DeepSeek-V4.1-Flash): hyper-connections,
     /// compressed and indexed sparse attention, stacked MXFP4 experts and the
-    /// Engram tables. Converted by [`super::deepseek41`], which does not use
+    /// Engram tables. Converted by `convert::deepseek41`, which does not use
     /// the generic tensor planner.
     Deepseek41,
 }
@@ -94,6 +94,7 @@ impl ConvArch {
             "MuseGlimmerForConditionalGeneration" => Self::MuseGlimmer,
             "Ministral3ForCausalLM" => Self::Mistral3,
             "DeepseekV41ForCausalLM" => Self::Deepseek41,
+            #[cfg(feature = "provider-local-drafters")]
             super::eagle::ARCHITECTURE => Self::Mistral4Eagle,
             _ => return None,
         })
@@ -205,10 +206,56 @@ impl ConvArch {
     }
 }
 
+/// Whether `config` is a DeepSeek-V4.1 checkpoint.
+pub(crate) fn is_deepseek41(config: &serde_json::Value) -> bool {
+    matches!(ConvArch::from_config(config), Ok(ConvArch::Deepseek41))
+}
+
+/// Refuses a checkpoint family whose cargo feature this build lacks, before
+/// anything of it is downloaded or converted.
+pub(crate) fn check_compiled(arch: ConvArch) -> Result<(), CucaError> {
+    #[cfg(not(feature = "provider-local-deepseek41"))]
+    if arch == ConvArch::Deepseek41 {
+        return Err(crate::provider::local::feature_off(
+            "converting a DeepSeek-V4.1 checkpoint",
+            "provider-local-deepseek41",
+        ));
+    }
+    #[cfg(not(feature = "provider-local-qwen4"))]
+    if arch == ConvArch::Qwen4Exp {
+        return Err(crate::provider::local::feature_off(
+            "converting a Qwen4 checkpoint",
+            "provider-local-qwen4",
+        ));
+    }
+    let _ = arch;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::provider::local::model::arch::Arch;
+
+    /// A checkpoint family whose feature is off is refused by name; the
+    /// others pass.
+    #[test]
+    #[cfg(not(all(
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    )))]
+    fn a_compiled_out_checkpoint_family_is_refused_by_name() {
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let off = (ConvArch::Deepseek41, "provider-local-deepseek41");
+        #[cfg(feature = "provider-local-deepseek41")]
+        let off = (ConvArch::Qwen4Exp, "provider-local-qwen4");
+        let msg = check_compiled(off.0).unwrap_err().to_string();
+        assert!(
+            msg.contains(&format!("requires the `{}` cargo feature", off.1)),
+            "{msg}"
+        );
+        assert!(check_compiled(ConvArch::Llama).is_ok());
+    }
 
     #[test]
     fn every_converter_names_an_engine_architecture() {
@@ -236,6 +283,13 @@ mod tests {
             ConvArch::Deepseek41,
         ];
         for conv in all {
+            #[cfg(not(all(
+                feature = "provider-local-deepseek41",
+                feature = "provider-local-qwen4"
+            )))]
+            if crate::provider::local::model::arch::missing_feature(conv.gguf_name()).is_some() {
+                continue;
+            }
             assert!(Arch::from_name(conv.gguf_name()).is_ok(), "{conv:?}");
         }
         for arch in Arch::ALL {

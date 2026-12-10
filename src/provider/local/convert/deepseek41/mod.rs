@@ -42,7 +42,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use self::hparams::Config;
-use self::plan::{Item, Part, Plan, Role};
+use self::plan::{Item, Part, Plan};
+use super::Role;
 use super::arch::ConvArch;
 use super::config::Hp;
 use super::gguf_writer::{GgufWriter, TensorSpec};
@@ -53,7 +54,7 @@ use super::{HEADER_SLACK, WRITE_BUFFER, cfg_err, preflight};
 use crate::error::CucaError;
 use crate::provider::local::gguf::{SplitName, Value};
 use crate::provider::local::tokenizer::Tokenizer;
-use crate::provider::local::{ConvertConfig, DownloadProgressCallback, download, download::report};
+use crate::provider::local::{ConvertConfig, DownloadProgressCallback, cache, cache::report};
 
 /// The path of part `no` of `count` of the split set whose nominal single-file
 /// path is `out` (`model-q8_0.gguf` -> `model-q8_0-00002-of-00003.gguf`).
@@ -142,7 +143,7 @@ pub(crate) fn convert(
     convert: ConvertConfig,
     progress: Option<&DownloadProgressCallback>,
 ) -> Result<PathBuf, CucaError> {
-    let _lock = download::lock_file(out)?;
+    let _lock = cache::lock_file(out)?;
     if let Some(done) = finished_set(out) {
         return Ok(done);
     }
@@ -157,7 +158,7 @@ pub(crate) fn convert(
     let paths: Vec<PathBuf> = (1..=count).map(|no| part_path(out, no, count)).collect();
     let partials: Vec<PathBuf> = paths
         .iter()
-        .map(|p| download::with_suffix(p, ".partial"))
+        .map(|p| cache::with_suffix(p, ".partial"))
         .collect();
     let n_tensors = backbone.len() + engram.len();
     let result = (|| {
@@ -257,11 +258,6 @@ pub(crate) fn convert_drafter(
         )
     })?;
     Ok(out)
-}
-
-/// Whether `config` is a DeepSeek-V4.1 checkpoint.
-pub(crate) fn is_deepseek41(config: &serde_json::Value) -> bool {
-    matches!(ConvArch::from_config(config), Ok(ConvArch::Deepseek41))
 }
 
 /// Write one GGUF file: `kv`, then `items` streamed from `shards`.

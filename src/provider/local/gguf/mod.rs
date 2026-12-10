@@ -416,7 +416,7 @@ impl Content {
     }
 
     /// The index of GGUF bytes read from `reader` (no file behind it).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "provider-local-convert"))]
     pub(crate) fn from_reader<R: Read + Seek>(reader: &mut R) -> Result<Self> {
         let header = parse_header(reader, 0)?;
         Ok(Self::single(Path::new(""), header))

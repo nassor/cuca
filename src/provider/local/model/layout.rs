@@ -49,29 +49,51 @@ pub(crate) mod name {
     // (DeepSeek V4.1): the single shared K/V projection, the grouped
     // low-rank output projection (`a` per group, `b` over the groups), the
     // per-head sinks, the compressor of the cache owners and the indexer.
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const ATTN_KV: &str = "attn_kv";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const ATTN_OUTPUT_A: &str = "attn_output_a";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const ATTN_OUTPUT_B: &str = "attn_output_b";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const ATTN_SINKS: &str = "attn_sinks";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const ATTN_COMPRESSOR_KV: &str = "attn_compressor_kv";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const ATTN_COMPRESSOR_GATE: &str = "attn_compressor_gate";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const ATTN_COMPRESSOR_NORM: &str = "attn_compressor_norm";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const INDEXER_ATTN_K: &str = "indexer.attn_k";
+    #[cfg(any(
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    ))]
     pub(crate) const INDEXER_K_NORM: &str = "indexer.k_norm";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const INDEXER_ATTN_Q_B: &str = "indexer.attn_q_b";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const INDEXER_PROJ: &str = "indexer.proj";
     // Hyper-connection coefficient sites of the attention and the FFN.
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const HC_ATTN_FN: &str = "hc_attn_fn";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const HC_ATTN_BASE: &str = "hc_attn_base";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const HC_ATTN_SCALE: &str = "hc_attn_scale";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const HC_FFN_FN: &str = "hc_ffn_fn";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const HC_FFN_BASE: &str = "hc_ffn_base";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const HC_FFN_SCALE: &str = "hc_ffn_scale";
     // The router's selection-only bias (`blk.N.exp_probs_b.bias`).
     pub(crate) const EXP_PROBS_B: &str = "exp_probs_b";
     // Hashed table lookup of an engram layer: the projection of the fetched
     // rows to the stream keys and the value, and the gate's weights.
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const ENGRAM_KV: &str = "engram_kv";
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) const ENGRAM_GATE: &str = "engram_gate";
     pub(crate) const FFN_NORM: &str = "ffn_norm";
     pub(crate) const FFN_GATE: &str = "ffn_gate";
@@ -122,43 +144,104 @@ pub(crate) mod name {
     // `ssm_alpha`, `hc_*_down` + `hc_*_inject`).
     pub(crate) const ATTN_QKV_GATE: &str = "attn_qkv_gate";
     pub(crate) const SSM_BETA_ALPHA: &str = "ssm_beta_alpha";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const OUTPUT_HC_NORM: &str = "output_hc_norm.weight";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const OUTPUT_HC_DOWN: &str = "output_hc_down.weight";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const OUTPUT_HC_UP: &str = "output_hc_up.weight";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const HC_ATTN_NORM: &str = "hc_attn_norm";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const HC_ATTN_DOWN: &str = "hc_attn_down";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const HC_ATTN_UP: &str = "hc_attn_up";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const HC_ATTN_INJECT: &str = "hc_attn_inject";
     pub(crate) const HC_ATTN_DOWN_INJECT: &str = "hc_attn_down_inject";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const HC_FFN_NORM: &str = "hc_ffn_norm";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const HC_FFN_DOWN: &str = "hc_ffn_down";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const HC_FFN_UP: &str = "hc_ffn_up";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const HC_FFN_INJECT: &str = "hc_ffn_inject";
     pub(crate) const HC_FFN_DOWN_INJECT: &str = "hc_ffn_down_inject";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const INDEXER_Q_PROJ: &str = "indexer.q_proj";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const INDEXER_K_PROJ: &str = "indexer.k_proj";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const INDEXER_Q_NORM: &str = "indexer.q_norm";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const PLE_KEY: &str = "ple_key";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const PLE_VALUE: &str = "ple_value";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const PLE_NORM_KEY: &str = "ple_norm_key";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const PLE_NORM_QUERY: &str = "ple_norm_query";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const PLE_NORM_CONV: &str = "ple_norm_conv";
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) const PLE_CONV1D: &str = "ple_conv1d";
+    #[cfg(all(
+        feature = "provider-local-qwen4",
+        any(
+            feature = "provider-local-drafters",
+            feature = "provider-local-convert"
+        )
+    ))]
     pub(crate) const NEXTN_HC_HEAD_NORM: &str = "nextn.hc_head_norm";
+    #[cfg(all(
+        feature = "provider-local-qwen4",
+        any(
+            feature = "provider-local-drafters",
+            feature = "provider-local-convert"
+        )
+    ))]
     pub(crate) const NEXTN_HC_HEAD_DOWN: &str = "nextn.hc_head_down";
+    #[cfg(all(
+        feature = "provider-local-qwen4",
+        any(
+            feature = "provider-local-drafters",
+            feature = "provider-local-convert"
+        )
+    ))]
     pub(crate) const NEXTN_HC_HEAD_UP: &str = "nextn.hc_head_up";
 
     // The multi-token-prediction block that trails the trunk
     // (`blk.{n_layer}.nextn.*`, next to that block's own attention and FFN
     // tensors). The trunk loaders never read them; the in-trunk head does.
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-convert"
+    ))]
     pub(crate) const NEXTN_EH_PROJ: &str = "nextn.eh_proj";
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-convert"
+    ))]
     pub(crate) const NEXTN_ENORM: &str = "nextn.enorm";
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-convert"
+    ))]
     pub(crate) const NEXTN_HNORM: &str = "nextn.hnorm";
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-convert"
+    ))]
     pub(crate) const NEXTN_SHARED_HEAD_NORM: &str = "nextn.shared_head_norm";
     /// The EAGLE drafter's fusion projection `[n_embd, 2 * n_embd]` over the
     /// concatenation `[token embedding | target hidden state]` (Qwen 3.5's
     /// `nextn.eh_proj` in a file of its own: a drafter has no blocks to hold
     /// it).
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-convert"
+    ))]
     pub(crate) const EAGLE_EH_PROJ: &str = "nextn.eh_proj.weight";
 
     /// Full tensor name of the weight `part` in block `layer`.
@@ -433,6 +516,10 @@ mod tests {
         assert_eq!(name::blk_bias(0, name::ATTN_K), "blk.0.attn_k.bias");
         assert_eq!(name::blk_bare(2, name::SSM_A), "blk.2.ssm_a");
         assert_eq!(name::blk_bias(2, name::SSM_DT), "blk.2.ssm_dt.bias");
+        #[cfg(any(
+            feature = "provider-local-drafters",
+            feature = "provider-local-convert"
+        ))]
         assert_eq!(
             name::blk(24, name::NEXTN_EH_PROJ),
             "blk.24.nextn.eh_proj.weight"

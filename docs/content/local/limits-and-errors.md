@@ -142,6 +142,7 @@ The DSpine and DSpark drafters fail on a GPU device. The in-trunk head, EAGLE, D
 | `batching.max_sequences` or `batching.max_step_tokens` out of range | `max_sequences` is 1 to 64, and `max_step_tokens` is `max_sequences` to 8,192. |
 | `sampling.temperature` or `sampling.top_p` out of range | `temperature` must be finite and at least 0. `top_p` must be above 0 and at most 1. |
 | ``device Vulkan(Default) requires the `provider-local-vulkan` cargo feature`` | The device's feature is off. Build with the feature the message names. |
+| ``a Hugging Face download requires the `provider-local-download` cargo feature`` and the other ``<what> requires the `<feature>` cargo feature`` messages | The build lacks the part the configuration selects: a download (`provider-local-download`), a checkpoint source (`provider-local-convert`), `drafter` (`provider-local-drafters`), `kv_export` or a layer stage (`provider-local-distributed`), architecture `deepseek41` or the DSpark drafter (`provider-local-deepseek41`), architecture `qwen4exp` or a `qwen4-35b-a3b-*` preset (`provider-local-qwen4`). Build with the feature the message names, or `provider-local-full`. |
 | `engram.ram_bytes must be in 1048576..=1099511627776 (1 MiB to 1 TiB), got N` | Use a size from 1 MiB to 1 TiB. |
 | `engram.reader_threads must be in 1..=64, got N` | Use 1 to 64. |
 | ``expected a byte count such as `4294967296`, `512m` or `4g` `` | A size string is not an integer with an optional `k`, `m` or `g`. |

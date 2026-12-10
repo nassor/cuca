@@ -278,6 +278,10 @@ impl Kv {
         self.arch_key(key, Value::Bool(v));
     }
 
+    #[cfg(any(
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    ))]
     pub(super) fn array(&mut self, key: &str, values: impl IntoIterator<Item = Value>) {
         self.arch_key(key, Value::Array(values.into_iter().collect()));
     }

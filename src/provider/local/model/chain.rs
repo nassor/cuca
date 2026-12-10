@@ -561,6 +561,7 @@ impl ChainModel {
     }
 
     /// The architecture.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn arch(&self) -> super::arch::Arch {
         self.local.arch()
     }
@@ -619,6 +620,7 @@ impl ChainModel {
     /// [`CucaError::Config`] when a stage of the chain can roll back only one
     /// row: it holds recurrent or compressor state and answered that it keeps
     /// no verification record, so a rejected draft cannot be undone there.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn check_drafter(&self, what: &str) -> Result<(), CucaError> {
         if self.rollback_rows() < 2 {
             return Err(CucaError::Config(format!(
@@ -630,7 +632,7 @@ impl ChainModel {
 
     /// Make every worker answer that it can roll back `rows` rows (tests:
     /// the answer of a stage that keeps no verification record).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "provider-local-drafters"))]
     pub(crate) fn limit_rollback(&mut self, rows: usize) {
         for remote in &mut self.remotes {
             remote.rollback = rows;

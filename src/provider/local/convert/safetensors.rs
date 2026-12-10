@@ -32,7 +32,7 @@ pub(crate) enum StDtype {
     /// 8-bit float, 4 exponent and 3 mantissa bits (`float8_e4m3fn`: no
     /// infinities, one NaN per sign). Read through its `_scale_inv` companion
     /// tensor, see [`Shards::read_rows`], or its `.scale` grid, see
-    /// [`Shards::block_scaled_rows`].
+    /// `Shards::block_scaled_rows`.
     F8E4m3,
     /// An unsigned 8-bit exponent, `2^(byte - 127)` (`float8_e8m0fnu`): the
     /// block scales of DeepSeek-V4.1's FP8 weights and FP4 experts. Read as
@@ -126,10 +126,12 @@ pub(crate) const E4M3: [f32; 256] = {
 /// Rows and columns per scale of a block-scaled FP8 weight (`weight_block_size`
 /// `[32, 32]`), and elements per scale along the contraction axis of an FP4
 /// expert.
+#[cfg(feature = "provider-local-deepseek41")]
 pub(crate) const BLOCK: usize = 32;
 
 /// `2^(byte - 127)`, the value of an `F8_E8M0` scale (`float8_e8m0fnu`: no sign,
 /// no zero, `255` is NaN), exact in `f32` over its whole range.
+#[cfg(feature = "provider-local-deepseek41")]
 pub(crate) fn e8m0(byte: u8) -> f32 {
     match byte {
         255 => f32::NAN,
@@ -411,6 +413,11 @@ impl Shards {
 
     /// Read `buf.len()` bytes of tensor `name`'s data starting `offset` bytes
     /// into it, whatever its dtype.
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    ))]
     pub(crate) fn read_bytes(
         &self,
         name: &str,
@@ -432,6 +439,7 @@ impl Shards {
     /// Read rows `first..first + n_rows` of the 1-byte tensor `name` (viewed as
     /// `[rows, row_len]`) into `out`, which is cleared first; `row_len` is
     /// [`TensorMeta::row_len`].
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) fn read_byte_rows(
         &self,
         name: &str,
@@ -460,6 +468,7 @@ impl Shards {
     }
 
     /// Read a 0-D `I64` scalar tensor (DSpine's checkpoint version markers).
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn read_i64_scalar(&self, name: &str) -> Result<i64, CucaError> {
         let meta = self.require(name)?;
         if meta.dtype != StDtype::I64 || !meta.shape.is_empty() || meta.len != 8 {
@@ -478,6 +487,7 @@ impl Shards {
     /// The `.scale` grid of the block-scaled FP8 weight `name` (`<module>.weight`
     /// has `<module>.scale`): an `F8_E8M0` matrix of `[ceil(rows / 32),
     /// ceil(cols / 32)]` exponents, one per 32x32 block.
+    #[cfg(feature = "provider-local-deepseek41")]
     fn block_scale_name(&self, name: &str, meta: &TensorMeta) -> Result<String, CucaError> {
         let scale_name = name
             .strip_suffix(".weight")
@@ -512,6 +522,7 @@ impl Shards {
     ///
     /// A caller that reads a whole tensor in row blocks sees the same values
     /// whatever the blocking, since each row's scale row is read with it.
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) fn block_scaled_rows(
         &self,
         name: &str,

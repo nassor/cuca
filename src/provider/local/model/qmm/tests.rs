@@ -243,6 +243,7 @@ fn the_kernel_equals_the_scalar_definition_bit_for_bit() {
 /// [`QmmWeight::forward`] bit for bit, across every format and index order
 /// (including duplicates).
 #[test]
+#[cfg(feature = "provider-local-drafters")]
 fn forward_indexed_equals_selected_columns_of_forward_bit_for_bit() {
     let rows = [9u32, 0, 5, 5, 12];
     for ty in types() {

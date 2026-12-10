@@ -19,6 +19,7 @@
 //! Everything here is per token and in `f32` with a fixed summation order, so
 //! a token's result never depends on the batch it travels in.
 
+use super::cpu::rowops::dot;
 use super::csa::HyperSpec;
 
 /// Most streams supported (`hyper_connection.count`).
@@ -45,22 +46,6 @@ pub(crate) fn coeff_len(streams: usize) -> usize {
 /// The `pre` weights of the coefficients `c` of one token.
 pub(crate) fn pre(c: &[f32], streams: usize) -> &[f32] {
     &c[..streams]
-}
-
-/// `a . b` with eight running partial sums, combined in a fixed order.
-pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0.0f32; 8];
-    let ((a8, ar), (b8, br)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
-    for (x, y) in a8.iter().zip(b8) {
-        for i in 0..8 {
-            acc[i] += x[i] * y[i];
-        }
-    }
-    let mut tail = 0.0;
-    for (x, y) in ar.iter().zip(br) {
-        tail += x * y;
-    }
-    ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7])) + tail
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -176,18 +161,6 @@ mod tests {
             sinkhorn_iters: 20,
             eps: 1e-6,
         }
-    }
-
-    #[test]
-    fn dot_matches_the_plain_sum() {
-        let a: Vec<f32> = (0..37).map(|i| (i as f32 * 0.37).sin()).collect();
-        let b: Vec<f32> = (0..37).map(|i| (i as f32 * 0.11).cos()).collect();
-        let expected: f64 = a
-            .iter()
-            .zip(&b)
-            .map(|(&x, &y)| f64::from(x) * f64::from(y))
-            .sum();
-        assert!((f64::from(dot(&a, &b)) - expected).abs() < 1e-5);
     }
 
     #[test]

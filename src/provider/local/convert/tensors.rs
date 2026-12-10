@@ -23,6 +23,7 @@ use super::arch::ConvArch;
 use super::cfg_err;
 use super::config::{ExtraTensor, Hp};
 use super::gguf_writer::{Dtype, TensorSpec};
+#[cfg(feature = "provider-local-qwen4")]
 use super::qwen4;
 use super::refquant::{Kind as RefKind, quantize_row};
 use super::safetensors::{Shards, StDtype, TensorMeta};
@@ -88,6 +89,7 @@ pub(crate) enum Body {
     Generated(Vec<f32>),
     /// These whole tensors side by side: row `r` is row `r` of each, in list
     /// order (Qwen4's MTP `eh_proj` from `fc_embedding` and `fc_hidden`).
+    #[cfg(feature = "provider-local-qwen4")]
     Columns(Vec<String>),
 }
 
@@ -191,6 +193,7 @@ impl Plan {
                 encode(dtype, &buf, &mut bytes)?;
                 sink(&bytes)
             }
+            #[cfg(feature = "provider-local-qwen4")]
             Body::Columns(sources) => {
                 let rows = columns(shards, sources, &mut buf, &mut tmp)?;
                 let row_len = buf.len().checked_div(rows).unwrap_or(0);
@@ -207,6 +210,7 @@ impl Plan {
 /// Read the whole tensors `sources` into `out` side by side (row `r` of the
 /// result is row `r` of each source in turn), using `scratch` for one source;
 /// returns the row count, which every source must share.
+#[cfg(feature = "provider-local-qwen4")]
 fn columns(
     shards: &Shards,
     sources: &[String],
@@ -476,6 +480,7 @@ fn encode_piece(dtype: Dtype, src: &[f32], dst: &mut [u8]) {
                 }
             }
         }
+        #[cfg(any(test, feature = "provider-local-deepseek41"))]
         Dtype::Mxfp4 => {
             // llama.cpp's `quantize_row_mxfp4_ref`: the scale is the power of
             // two that puts the block's largest value in [4, 8) of the doubled
@@ -538,7 +543,7 @@ fn encode_piece(dtype: Dtype, src: &[f32], dst: &mut [u8]) {
 
 /// Whether the engine knows a GGUF tensor name (`layout::name`).
 fn is_known(name: &str) -> bool {
-    const GLOBAL: [&str; 15] = [
+    const GLOBAL: &[&str] = &[
         gguf::TOKEN_EMBD,
         gguf::OUTPUT,
         gguf::OUTPUT_NORM,
@@ -551,8 +556,11 @@ fn is_known(name: &str) -> bool {
         "nextn.pre_projection.weight",
         "nextn.post_projection.weight",
         gguf::EAGLE_EH_PROJ,
+        #[cfg(feature = "provider-local-qwen4")]
         qwen4::name::OUTPUT_HC_NORM,
+        #[cfg(feature = "provider-local-qwen4")]
         qwen4::name::OUTPUT_HC_DOWN,
+        #[cfg(feature = "provider-local-qwen4")]
         qwen4::name::OUTPUT_HC_UP,
     ];
     if GLOBAL.contains(&name) {
@@ -614,7 +622,11 @@ fn is_known(name: &str) -> bool {
         gguf::NEXTN_SHARED_HEAD_NORM,
     ];
     if let Some(p) = part.strip_suffix(".weight") {
-        return WEIGHTS.contains(&p) || qwen4::name::WEIGHTS.contains(&p);
+        #[cfg(feature = "provider-local-qwen4")]
+        if qwen4::name::WEIGHTS.contains(&p) {
+            return true;
+        }
+        return WEIGHTS.contains(&p);
     }
     if let Some(p) = part.strip_suffix(".bias") {
         return [
@@ -874,6 +886,7 @@ impl Planner<'_> {
         } else {
             canon
         };
+        #[cfg(feature = "provider-local-qwen4")]
         if arch == ConvArch::Qwen4Exp && self.plan_qwen4_global(hf, &canon)? {
             return Ok(());
         }
@@ -976,6 +989,7 @@ impl Planner<'_> {
         if arch == ConvArch::MuseGlimmer && rest == "self_attn.q_proj.weight" {
             self.plan_muse_qk_norms(il)?;
         }
+        #[cfg(feature = "provider-local-qwen4")]
         if arch == ConvArch::Qwen4Exp && self.plan_qwen4_layer(hf, il, rest)? {
             return Ok(());
         }

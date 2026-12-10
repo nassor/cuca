@@ -125,6 +125,7 @@ use crate::provider::local::gguf;
 
 use super::arch::Arch;
 use super::cpu::dflash::DflashNet;
+#[cfg(feature = "provider-local-deepseek41")]
 use super::cpu::dspark::DsparkNet;
 use super::cpu::{EagleHead, Hidden, NextnHead, Transformer};
 #[cfg(feature = "provider-local-gpu")]
@@ -358,6 +359,7 @@ pub(crate) enum Drafter {
     GpuDflash(GpuDflash, Lag),
     /// A DSpark block drafter (DeepSeek-V4.1) in its own file, driven by the
     /// target's per-layer features (CPU only).
+    #[cfg(feature = "provider-local-deepseek41")]
     Dspark(DsparkNet, Lag),
 }
 
@@ -442,8 +444,11 @@ impl Drafter {
         what: &str,
         needs_layers: bool,
     ) -> Result<&'a Transformer, CucaError> {
+        #[cfg(not(feature = "provider-local-distributed"))]
+        let _ = (what, needs_layers);
         match target {
             Model::Cpu(target) => Ok(target),
+            #[cfg(feature = "provider-local-distributed")]
             Model::Chain(chain) => {
                 if needs_layers {
                     return Err(CucaError::Config(format!(
@@ -575,6 +580,7 @@ impl Drafter {
     ///
     /// [`CucaError::Provider`] when `target` runs on a GPU or is not the
     /// hyper-connection model the file was trained for.
+    #[cfg(feature = "provider-local-deepseek41")]
     pub(crate) fn open_dspark(
         content: &gguf::Content,
         target: &Model,
@@ -591,7 +597,9 @@ impl Drafter {
     /// ([`Drafter::observe`]), not just the last one.
     pub(crate) fn observes(&self) -> bool {
         match self {
-            Self::InTrunk(..) | Self::Eagle(..) | Self::Dflash(..) | Self::Dspark(..) => true,
+            Self::InTrunk(..) | Self::Eagle(..) | Self::Dflash(..) => true,
+            #[cfg(feature = "provider-local-deepseek41")]
+            Self::Dspark(..) => true,
             #[cfg(feature = "provider-local-gpu")]
             Self::GpuInTrunk(..) | Self::GpuDflash(..) | Self::GpuEagle(..) => true,
             Self::Cpu { .. } => false,
@@ -620,6 +628,7 @@ impl Drafter {
             Self::Dflash(net, lag) => Ok(Self::Dflash(net.fork()?, lag.fresh())),
             #[cfg(feature = "provider-local-gpu")]
             Self::GpuDflash(net, lag) => Ok(Self::GpuDflash(net.fork()?, lag.fresh())),
+            #[cfg(feature = "provider-local-deepseek41")]
             Self::Dspark(net, lag) => Ok(Self::Dspark(net.fork()?, lag.fresh())),
             Self::Cpu { .. } => Err(err(
                 "a drafter that reads the target's K/V holds no state to fork",
@@ -635,10 +644,9 @@ impl Drafter {
     /// the others.
     fn lag(&mut self) -> Option<&mut Lag> {
         match self {
-            Self::InTrunk(_, lag)
-            | Self::Eagle(_, lag)
-            | Self::Dflash(_, lag)
-            | Self::Dspark(_, lag) => Some(lag),
+            Self::InTrunk(_, lag) | Self::Eagle(_, lag) | Self::Dflash(_, lag) => Some(lag),
+            #[cfg(feature = "provider-local-deepseek41")]
+            Self::Dspark(_, lag) => Some(lag),
             #[cfg(feature = "provider-local-gpu")]
             Self::GpuInTrunk(_, lag) | Self::GpuDflash(_, lag) | Self::GpuEagle(_, lag) => {
                 Some(lag)
@@ -651,10 +659,9 @@ impl Drafter {
     #[cfg(test)]
     fn lag_ref(&self) -> Option<&Lag> {
         match self {
-            Self::InTrunk(_, lag)
-            | Self::Eagle(_, lag)
-            | Self::Dflash(_, lag)
-            | Self::Dspark(_, lag) => Some(lag),
+            Self::InTrunk(_, lag) | Self::Eagle(_, lag) | Self::Dflash(_, lag) => Some(lag),
+            #[cfg(feature = "provider-local-deepseek41")]
+            Self::Dspark(_, lag) => Some(lag),
             #[cfg(feature = "provider-local-gpu")]
             Self::GpuInTrunk(_, lag) | Self::GpuDflash(_, lag) | Self::GpuEagle(_, lag) => {
                 Some(lag)
@@ -828,6 +835,7 @@ impl Drafter {
                 net.note(tokens);
                 Ok(())
             }
+            #[cfg(feature = "provider-local-deepseek41")]
             (Self::Dspark(net, _), Some(_)) => {
                 if hidden.len() != tokens.len() * net.feature_width() {
                     return Err(err(format!(
@@ -865,7 +873,11 @@ impl Drafter {
                 }
             }
             #[cfg(feature = "provider-local-gpu")]
-            (Self::InTrunk(..) | Self::Dflash(..) | Self::Dspark(..) | Self::Eagle(..), _) => {
+            (Self::InTrunk(..) | Self::Dflash(..) | Self::Eagle(..), _) => {
+                Err(err("the drafter and its target run on different devices"))
+            }
+            #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-deepseek41"))]
+            (Self::Dspark(..), _) => {
                 Err(err("the drafter and its target run on different devices"))
             }
             _ => Ok(()),
@@ -881,6 +893,7 @@ impl Drafter {
             Self::Dflash(net, _) => Some(Hidden::Layers(net.features())),
             #[cfg(feature = "provider-local-gpu")]
             Self::GpuDflash(net, _) => Some(Hidden::Layers(net.features())),
+            #[cfg(feature = "provider-local-deepseek41")]
             Self::Dspark(net, _) => Some(Hidden::Layers(net.features())),
             Self::InTrunk(head, _) => head.features(),
             #[cfg(feature = "provider-local-gpu")]
@@ -894,7 +907,9 @@ impl Drafter {
     /// draft: the cost model prices such a drafter per round.
     pub(crate) fn block(&self) -> bool {
         match self {
-            Self::Dflash(..) | Self::Dspark(..) => true,
+            Self::Dflash(..) => true,
+            #[cfg(feature = "provider-local-deepseek41")]
+            Self::Dspark(..) => true,
             #[cfg(feature = "provider-local-gpu")]
             Self::GpuDflash(..) => true,
             _ => false,
@@ -934,6 +949,7 @@ impl Drafter {
                 lag.trim_from(shared);
                 net.truncate(shared);
             }
+            #[cfg(feature = "provider-local-deepseek41")]
             Self::Dspark(net, lag) => {
                 lag.trim_from(shared);
                 net.truncate(shared);
@@ -1032,6 +1048,7 @@ impl Drafter {
                 };
                 net.draft(target, first, len, k, pick)
             }
+            #[cfg(feature = "provider-local-deepseek41")]
             (Self::Dspark(net, _), _) => {
                 let Some(target) = target.local_cpu() else {
                     return Err(err("the drafter and its target run on different devices"));

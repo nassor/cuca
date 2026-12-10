@@ -26,9 +26,9 @@
 //! host CPU:
 //!
 //! ```sh
-//! RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local
-//! RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local -- --config examples/configs/local_model.kdl --prompt "Say hi"
-//! cargo run --release --example local_model --features provider-local-vulkan -- --config my-vulkan.kdl
+//! RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local-download
+//! RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local-download -- --config examples/configs/local_model.kdl --prompt "Say hi"
+//! cargo run --release --example local_model --features provider-local-vulkan,provider-local-download -- --config my-vulkan.kdl
 //! ```
 //!
 //! # Configuration

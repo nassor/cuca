@@ -47,11 +47,11 @@
 //! returns the rows it cached for it in every pass ([`MirrorRows`], read back
 //! from its own pool through the block tables, `[n_kv_head, rows, head_dim]`
 //! keys and values per sequence), and the GPU half writes them into a mirror
-//! pool of its own under the same tables ([`mirrors`] lists the layers). They
+//! pool of its own under the same tables (`mirrors` lists the layers). They
 //! ride the same host-to-device crossing as the hidden state. The mirror
 //! pools are not counted in `kv_cache_bytes`, which counts each layer once.
 //!
-//! A K/V transfer ([`transfer`](super::transfer)) exports each layer's rows
+//! A K/V transfer (`transfer`) exports each layer's rows
 //! from the half that owns the layer, merged in layout order (the mirror
 //! pools copy the CPU half's, so they are not exported), and imports a
 //! mirrored layer's rows into both the CPU pool and the GPU half's mirror
@@ -67,8 +67,8 @@
 //! for the stage after, or, from the stage that ends at the last layer, the
 //! logits ([`StageOut`]). A middle stage forwards the K/V rows it received
 //! for layers a later stage reads ([`passes`]). The stages need not be on one
-//! machine: [`chain`](super::chain) runs the first ones on other machines.
-//! [`legal_cuts`] lists where a model can be cut.
+//! machine: `chain` runs the first ones on other machines.
+//! `legal_cuts` lists where a model can be cut.
 //!
 //! # Experts
 //!
@@ -193,6 +193,10 @@ pub(crate) fn legal_gpu_layers(hp: &Hparams) -> Vec<usize> {
 
 /// Every `first` that [`legal_cut`] allows, ascending: where a stage of a
 /// model can begin after another. Layer `0` and `n_layer` are no cuts.
+#[cfg(any(
+    feature = "provider-local-distributed",
+    all(test, feature = "provider-local-gpu")
+))]
 pub(crate) fn legal_cuts(hp: &Hparams) -> Vec<usize> {
     (1..hp.n_layer)
         .filter(|&first| legal_cut(hp, first))
@@ -236,10 +240,10 @@ pub(crate) struct Part {
     /// expert stores, so that one set of statistics covers the whole model.
     pub(crate) shared: Option<Arc<TierShared>>,
     /// The K/V-owning layers in the range that a layer after it reads the
-    /// K/V of ([`exports`]): the pass returns their new rows.
+    /// K/V of (`exports`): the pass returns their new rows.
     pub(crate) export: Vec<usize>,
     /// The K/V-owning layers before the range that a layer in it reads
-    /// ([`mirrors`]): the engine keeps a pool for each, filled from the rows
+    /// (`mirrors`): the engine keeps a pool for each, filled from the rows
     /// the previous stage returned.
     pub(crate) mirror: Vec<usize>,
     /// The Engram table the other engines share (`None`: this engine opens
@@ -268,6 +272,13 @@ pub(crate) struct Carry {
 /// What one forward pass of a stage returns.
 pub(crate) enum StageOut {
     /// The stage is not the last: what the next one starts from.
+    #[cfg_attr(
+        not(any(feature = "provider-local-gpu", feature = "provider-local-distributed")),
+        expect(
+            dead_code,
+            reason = "read only by a split model (`provider-local-gpu`) or a chain (`provider-local-distributed`)"
+        )
+    )]
     Carry(Carry),
     /// The stage holds the head: the logits and hidden rows of every sequence.
     Done(Vec<Forward>),
@@ -276,6 +287,7 @@ pub(crate) enum StageOut {
 /// The K/V-owning layers in `range` that a layer at or after `range.end`
 /// reads the K/V of (the shared-K/V layers of Gemma 4 on a later stage),
 /// ascending.
+#[cfg(any(feature = "provider-local-gpu", feature = "provider-local-distributed"))]
 pub(crate) fn exports(hp: &Hparams, range: LayerRange) -> Vec<usize> {
     let mut sources: Vec<usize> = hp
         .layers
@@ -291,6 +303,11 @@ pub(crate) fn exports(hp: &Hparams, range: LayerRange) -> Vec<usize> {
 
 /// The K/V-owning layers before `range.first` whose cache a layer in `range`
 /// reads, ascending.
+#[cfg(any(
+    feature = "provider-local-gpu",
+    feature = "provider-local-distributed",
+    test
+))]
 pub(crate) fn mirrors(hp: &Hparams, range: LayerRange) -> Vec<usize> {
     let mut sources: Vec<usize> = hp
         .layers
@@ -335,7 +352,7 @@ pub(crate) fn mirrored(hp: &Hparams, first: usize) -> Vec<usize> {
 }
 
 /// The rows a layer cached in one pass for the layers of other stages that
-/// read its K/V ([`exports`]).
+/// read its K/V (`exports`).
 pub(crate) struct MirrorRows {
     /// The layer that owns the cache.
     pub(crate) layer: usize,
@@ -357,8 +374,11 @@ mod model {
     use super::super::cpu::{Forward, Transformer};
     use super::super::delta::DeltaState;
     use super::super::gpu::{GpuSnapshot, GpuTransformer};
-    use super::super::paged::{BlockTable, KvLayout, Sizing};
+    #[cfg(feature = "provider-local-distributed")]
+    use super::super::paged::BlockTable;
+    use super::super::paged::{KvLayout, Sizing};
     use super::super::tier::TierShared;
+    #[cfg(feature = "provider-local-distributed")]
     use super::super::transfer::{DeltaRows, PoolRows, entries};
     use super::super::{Batch, err, read_hparams};
     use super::{Hparams, LayerRange, Part, StageOut, exports, mirrors};
@@ -598,6 +618,7 @@ mod model {
         }
 
         /// The architecture.
+        #[cfg(feature = "provider-local-drafters")]
         pub(crate) fn arch(&self) -> super::super::arch::Arch {
             self.back.arch()
         }
@@ -639,6 +660,10 @@ mod model {
 
         /// Most rows of one `Want::All` call after which every intermediate
         /// length can still be returned to: what both halves can do.
+        #[cfg(any(
+            feature = "provider-local-drafters",
+            feature = "provider-local-distributed"
+        ))]
         pub(crate) fn rollback_rows(&self) -> usize {
             self.front.rollback_rows().min(self.back.rollback_rows())
         }
@@ -702,6 +727,7 @@ mod model {
         /// # Errors
         ///
         /// As the halves' `export_rows`.
+        #[cfg(feature = "provider-local-distributed")]
         pub(crate) fn export_rows(
             &self,
             tables: &[BlockTable],
@@ -745,6 +771,7 @@ mod model {
         /// # Errors
         ///
         /// As the halves' `import_rows`.
+        #[cfg(feature = "provider-local-distributed")]
         pub(crate) fn import_rows(
             &mut self,
             tables: &[BlockTable],
@@ -764,6 +791,7 @@ mod model {
         /// # Errors
         ///
         /// As the halves' `snapshot_export`.
+        #[cfg(feature = "provider-local-distributed")]
         pub(crate) fn snapshot_export(
             &self,
             snapshot: &SplitSnapshot,
@@ -780,6 +808,7 @@ mod model {
         ///
         /// [`CucaError::Provider`] when `rows` do not fit the recurrent layers
         /// of the halves, or as the halves' `snapshot_import`.
+        #[cfg(feature = "provider-local-distributed")]
         pub(crate) fn snapshot_import(
             &self,
             mut rows: Vec<DeltaRows>,
@@ -801,11 +830,16 @@ mod model {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "provider-local-distributed")]
     use super::super::cpu::{Hidden, Transformer};
-    use super::super::tiny::{TinyOptions, TinySpec, VOCAB, write_spec, write_tiny_model_with};
+    #[cfg(feature = "provider-local-distributed")]
+    use super::super::tiny::VOCAB;
+    use super::super::tiny::{TinyOptions, TinySpec, write_spec, write_tiny_model_with};
+    #[cfg(feature = "provider-local-distributed")]
     use super::super::{Batch, SeqRows, Want};
     use super::*;
     use crate::provider::local::gguf;
+    #[cfg(feature = "provider-local-distributed")]
     use crate::provider::local::{CarryDtype, stageframe};
 
     fn hparams(model: &super::super::tiny::TinyModel) -> Hparams {
@@ -921,6 +955,7 @@ mod tests {
     /// `mirrors` of the layers after it, `passes` are the sources a stage
     /// forwards untouched.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn stage_sets_follow_the_kv_sources() {
         let hp = hparams(&write_tiny_model_with(TinyOptions::default()));
         let n = hp.n_layer;
@@ -977,6 +1012,7 @@ mod tests {
     /// A stage that reads the K/V of an earlier layer (or forwards it) fails
     /// on a carry without those rows instead of reading a pool nobody wrote.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_carry_without_the_rows_a_stage_needs_is_refused() {
         use super::super::StateSlot;
         use super::super::paged::{KvPools, Sizing};
@@ -1052,11 +1088,13 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "provider-local-distributed")]
     type Rows = Vec<(Option<Vec<f32>>, Option<Vec<f32>>)>;
 
     /// The steps the stage tests run over two sequences: a prefill, decode
     /// rows, a verification-shaped call (`Want::All` over a few rows) and
     /// every `Hidden` the stages can carry.
+    #[cfg(feature = "provider-local-distributed")]
     fn stage_steps() -> Vec<Vec<(usize, usize, Want, Hidden)>> {
         vec![
             vec![
@@ -1082,12 +1120,14 @@ mod tests {
     /// Run the steps through `models`: one model is a whole pass, several are
     /// chained stages, each handing its carry on. Returns the logits and the
     /// hidden rows of every sequence of every step.
+    #[cfg(feature = "provider-local-distributed")]
     fn drive_stages(models: &mut [Transformer], exact: bool) -> Vec<Rows> {
         drive_stages_as(models, exact, CarryDtype::F32)
     }
 
     /// [`drive_stages`] with every carry written to the wire in `dtype` and
     /// read back, as a worker and its coordinator do.
+    #[cfg(feature = "provider-local-distributed")]
     fn drive_stages_as(models: &mut [Transformer], exact: bool, dtype: CarryDtype) -> Vec<Rows> {
         use super::super::StateSlot;
         use super::super::paged::KvPools;
@@ -1155,6 +1195,7 @@ mod tests {
     /// `model` cut into stages equals the whole model bit for bit: every
     /// legal two-way cut and every legal three-way cut, in exact and in
     /// batch-shaped arithmetic.
+    #[cfg(feature = "provider-local-distributed")]
     fn check_stages(model: &super::super::tiny::TinyModel, context: usize, what: &str) {
         check_stages_as(model, context, what, CarryDtype::F32, 0.0);
     }
@@ -1164,6 +1205,7 @@ mod tests {
     /// logits stay within `tol` of the largest logit (relative) and differ
     /// from the whole model's somewhere, as the rounding must show. Returns
     /// the worst relative difference seen.
+    #[cfg(feature = "provider-local-distributed")]
     fn check_stages_as(
         model: &super::super::tiny::TinyModel,
         context: usize,
@@ -1279,11 +1321,13 @@ mod tests {
     /// per-layer part, zeroes the pre part, swaps the mirrored K and V,
     /// zeroes a 64th of the hidden values or scales them by 1.01 each fail it.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn reduced_carries_stay_near_the_whole_model() {
         use super::super::tiny::{
-            CONTEXT, TinyDeepseek41, TinyGemma4Moe, TinyQwen35, write_deepseek41, write_gemma4_moe,
-            write_qwen35,
+            CONTEXT, TinyGemma4Moe, TinyQwen35, write_gemma4_moe, write_qwen35,
         };
+        #[cfg(feature = "provider-local-deepseek41")]
+        use super::super::tiny::{TinyDeepseek41, write_deepseek41};
         for (dtype, tol) in [(CarryDtype::Bf16, 0.5), (CarryDtype::F16, 0.5)] {
             let mut worst = 0f32;
             for spec in TinySpec::all() {
@@ -1316,20 +1360,26 @@ mod tests {
                 dtype,
                 tol,
             ));
-            worst = worst.max(check_stages_as(
-                &write_deepseek41(&TinyDeepseek41::default()),
-                32,
-                "deepseek41",
-                dtype,
-                tol,
-            ));
-            worst = worst.max(check_stages_as(
-                &super::super::tiny::write_qwen4(&super::super::tiny::TinyQwen4::default()),
-                96,
-                "qwen4exp",
-                dtype,
-                tol,
-            ));
+            #[cfg(feature = "provider-local-deepseek41")]
+            {
+                worst = worst.max(check_stages_as(
+                    &write_deepseek41(&TinyDeepseek41::default()),
+                    32,
+                    "deepseek41",
+                    dtype,
+                    tol,
+                ));
+            }
+            #[cfg(feature = "provider-local-qwen4")]
+            {
+                worst = worst.max(check_stages_as(
+                    &super::super::tiny::write_qwen4(&super::super::tiny::TinyQwen4::default()),
+                    96,
+                    "qwen4exp",
+                    dtype,
+                    tol,
+                ));
+            }
             assert!(worst > 0.0, "{dtype:?}: rounding left no trace");
         }
     }
@@ -1339,11 +1389,14 @@ mod tests {
     /// per-layer inputs, the hyper-connection streams and the K/V rows of the
     /// shared layers, and each holds only its layers' state.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn cpu_stages_equal_the_whole_model_at_every_cut() {
         use super::super::tiny::{
-            CONTEXT, TinyDeepseek41, TinyGemma4Moe, TinyMistral4, TinyQwen35, write_deepseek41,
-            write_gemma4_moe, write_mistral4, write_qwen35,
+            CONTEXT, TinyGemma4Moe, TinyMistral4, TinyQwen35, write_gemma4_moe, write_mistral4,
+            write_qwen35,
         };
+        #[cfg(feature = "provider-local-deepseek41")]
+        use super::super::tiny::{TinyDeepseek41, write_deepseek41};
         for spec in TinySpec::all() {
             check_stages(&write_spec(&spec), CONTEXT, spec.arch);
         }
@@ -1363,6 +1416,7 @@ mod tests {
             CONTEXT,
             "mistral4",
         );
+        #[cfg(feature = "provider-local-deepseek41")]
         for candidates in [Some(3), None] {
             check_stages(
                 &write_deepseek41(&TinyDeepseek41 {
@@ -1373,6 +1427,7 @@ mod tests {
                 "deepseek41",
             );
         }
+        #[cfg(feature = "provider-local-qwen4")]
         check_stages(
             &super::super::tiny::write_qwen4(&super::super::tiny::TinyQwen4::default()),
             96,

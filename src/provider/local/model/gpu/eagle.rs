@@ -183,6 +183,7 @@ impl GpuTransformer {
                 first: 0,
                 head: None,
                 ropes: w0.ropes.clone(),
+                #[cfg(feature = "provider-local-deepseek41")]
                 hyper: None,
                 table: None,
             },

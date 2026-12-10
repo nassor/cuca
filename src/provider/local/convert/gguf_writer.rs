@@ -46,6 +46,7 @@ pub(crate) enum Dtype {
     /// OCP MXFP4: 17 bytes per 32 values (one E8M0 scale byte, then 16 bytes of
     /// nibbles). The converter repacks the checkpoint's FP4 experts into raw
     /// blocks; `tensors::encode` also quantizes floats to them.
+    #[cfg(any(test, feature = "provider-local-deepseek41"))]
     Mxfp4,
     /// bfloat16, two bytes per value.
     Bf16,
@@ -64,6 +65,7 @@ impl Dtype {
             Self::Q4K => 12,
             Self::Q5K => 13,
             Self::Q6K => 14,
+            #[cfg(any(test, feature = "provider-local-deepseek41"))]
             Self::Mxfp4 => 39,
             Self::Bf16 => 30,
         }
@@ -73,7 +75,9 @@ impl Dtype {
     pub(crate) fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
-            Self::Q4_0 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Mxfp4 => 32,
+            Self::Q4_0 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => 32,
+            #[cfg(any(test, feature = "provider-local-deepseek41"))]
+            Self::Mxfp4 => 32,
             Self::Q4K | Self::Q5K | Self::Q6K => 256,
         }
     }
@@ -90,6 +94,7 @@ impl Dtype {
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
+            #[cfg(any(test, feature = "provider-local-deepseek41"))]
             Self::Mxfp4 => 17,
         }
     }

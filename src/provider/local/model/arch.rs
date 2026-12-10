@@ -10,6 +10,34 @@
 use super::rope::RopeKind;
 use crate::error::CucaError;
 
+/// `general.architecture` of a DFlash drafter file (llama.cpp's name).
+pub(crate) const DFLASH_ARCH: &str = "dflash";
+
+/// The architectures this build compiled out, with the cargo feature each
+/// needs.
+#[cfg(not(all(
+    feature = "provider-local-deepseek41",
+    feature = "provider-local-qwen4"
+)))]
+const COMPILED_OUT: &[(&str, &str)] = &[
+    #[cfg(not(feature = "provider-local-deepseek41"))]
+    ("deepseek41", "provider-local-deepseek41"),
+    #[cfg(not(feature = "provider-local-qwen4"))]
+    ("qwen4exp", "provider-local-qwen4"),
+];
+
+/// The cargo feature the architecture `name` needs when this build lacks it.
+#[cfg(not(all(
+    feature = "provider-local-deepseek41",
+    feature = "provider-local-qwen4"
+)))]
+pub(crate) fn missing_feature(name: &str) -> Option<&'static str> {
+    COMPILED_OUT
+        .iter()
+        .find(|(arch, _)| *arch == name)
+        .map(|&(_, feature)| feature)
+}
+
 /// An architecture this engine can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Arch {
@@ -285,6 +313,10 @@ pub(crate) struct Behavior {
     /// Simulate the quantization the model was trained against on its cached
     /// rows and indexer vectors (FP8 window keys, FP4 compressed rows and
     /// indexer keys/queries) and on the attention output.
+    #[cfg_attr(
+        not(feature = "provider-local-deepseek41"),
+        expect(dead_code, reason = "read only with `provider-local-deepseek41`")
+    )]
     pub(crate) kv_qdq: bool,
     /// The residual stream is `hyper_connection.count` streams; every
     /// sub-block and the head read a mix of them through a low-rank gated
@@ -402,8 +434,19 @@ impl Arch {
     }
 
     /// Resolve `general.architecture`; an unknown name is an error naming it
-    /// and the supported set.
+    /// and the supported set, one this build compiled out a
+    /// [`CucaError::Config`] naming the cargo feature it needs.
     pub(crate) fn from_name(name: &str) -> Result<Self, CucaError> {
+        #[cfg(not(all(
+            feature = "provider-local-deepseek41",
+            feature = "provider-local-qwen4"
+        )))]
+        if let Some(feature) = missing_feature(name) {
+            return Err(crate::provider::local::feature_off(
+                &format!("architecture `{name}`"),
+                feature,
+            ));
+        }
         Self::ALL
             .into_iter()
             .find(|a| a.name() == name)
@@ -575,6 +618,13 @@ mod tests {
     #[test]
     fn names_round_trip_and_unknown_names_are_listed() {
         for arch in Arch::ALL {
+            #[cfg(not(all(
+                feature = "provider-local-deepseek41",
+                feature = "provider-local-qwen4"
+            )))]
+            if missing_feature(arch.name()).is_some() {
+                continue;
+            }
             assert_eq!(Arch::from_name(arch.name()).unwrap(), arch);
         }
         let msg = Arch::from_name("mamba").unwrap_err().to_string();
@@ -583,6 +633,22 @@ mod tests {
         for removed in ["gemma2", "granitemoe"] {
             let msg = Arch::from_name(removed).unwrap_err().to_string();
             assert!(msg.contains(&format!("`{removed}`")), "{msg}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(all(
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    )))]
+    fn a_compiled_out_architecture_is_refused_by_name() {
+        for &(name, feature) in COMPILED_OUT {
+            let msg = Arch::from_name(name).unwrap_err().to_string();
+            assert!(msg.contains(&format!("architecture `{name}`")), "{msg}");
+            assert!(
+                msg.contains(&format!("requires the `{feature}` cargo feature")),
+                "{msg}"
+            );
         }
     }
 

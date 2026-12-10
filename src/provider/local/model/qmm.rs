@@ -1815,6 +1815,7 @@ impl QmmWeight {
     /// The product of `x` with only the weight rows indexed by `rows` (`m` rows
     /// of `rows.len()` floats); entry `(j, p)` equals entry `(j, rows[p])` of
     /// [`QmmWeight::forward`], bit for bit.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn forward_indexed(
         &self,
         x: &[f32],
@@ -1846,6 +1847,7 @@ impl QmmWeight {
 /// [`run`] for an arbitrary selection of weight row indices `rows`. Each row
 /// runs through [`chunk`] with one weight row against all `m` activations so
 /// the floating-point arithmetic is bit-for-bit identical to [`run`].
+#[cfg(feature = "provider-local-drafters")]
 fn run_indexed<F: Format>(
     data: &[u8],
     n: usize,

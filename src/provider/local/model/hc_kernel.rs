@@ -956,6 +956,7 @@ mod tests {
 
     use burn::tensor::{Device, TensorData};
 
+    use super::super::cpu::rowops::dot;
     use super::super::csa::HyperSpec;
     use super::super::gpu::{kernel_test_device, read_f32};
     use super::super::hc::{self, HcWeights};
@@ -1168,8 +1169,8 @@ mod tests {
                 .chunks_exact_mut(d)
                 .zip(key.chunks_exact(d).zip(gate.chunks_exact(d)))
             {
-                let rstd = (1.0 / (hc::dot(copy, copy) / d as f32 + eps).sqrt())
-                    * (1.0 / (hc::dot(k, k) / d as f32 + eps).sqrt());
+                let rstd = (1.0 / (dot(copy, copy) / d as f32 + eps).sqrt())
+                    * (1.0 / (dot(k, k) / d as f32 + eps).sqrt());
                 let mut acc = 0.0;
                 for i in 0..d {
                     acc += copy[i] * w[i] * k[i];

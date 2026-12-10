@@ -32,7 +32,12 @@ pub(crate) fn http_client() -> reqwest::Client {
 }
 
 /// `reqwest::Client::builder()` with the provider in place.
-#[cfg(any(test, feature = "provider-local", feature = "plugin-web-search"))]
+#[cfg(any(
+    test,
+    feature = "provider-local-download",
+    feature = "provider-local-distributed",
+    feature = "plugin-web-search"
+))]
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     ensure_crypto_provider();
     reqwest::Client::builder()

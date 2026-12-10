@@ -158,6 +158,7 @@ impl Transformer {
     /// Only the cache write of a latent attention layer: the latent rows of
     /// the normed input `h` go into the cache, and no query, attention or
     /// output projection runs. [`Transformer::mla_in`] stores the same bits.
+    #[cfg(feature = "provider-local-drafters")]
     pub(super) fn mla_store_in(
         &self,
         calls: &[AttnCall<'_>],
@@ -237,6 +238,13 @@ impl Transformer {
         // every head through `v_b`.
         let mut attended = Vec::with_capacity(t * nh * kvl);
         for call in calls {
+            #[cfg_attr(
+                not(feature = "provider-local-drafters"),
+                expect(
+                    irrefutable_let_patterns,
+                    reason = "only the in-trunk head's contiguous cache is not paged"
+                )
+            )]
             let KvAccess::Paged { layer, table, .. } = call.kv else {
                 return Err(candle_core::Error::msg(
                     "a latent layer reads a paged cache",

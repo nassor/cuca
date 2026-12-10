@@ -25,7 +25,7 @@
 //!       parser and stop matcher into its pending output, and takes one row;
 //!       a reply that ends with the token leaves the plan. Then each of those
 //!       sequences, oldest first, may add drafted tokens to its row within
-//!       the rows left (see [`Engine::draft`]; nothing drafts in a step where
+//!       the rows left (see `Engine::draft`; nothing drafts in a step where
 //!       a sequence prefills). Then the prefilling sequences, in admission
 //!       order, take chunks of their prompts with the rows left.
 //!    2. **Deliver** again, before the forward pass: the tokens sampled while
@@ -50,25 +50,27 @@ use std::time::Instant;
 
 use tokio::sync::mpsc::{self, error::TrySendError};
 
-use super::{
-    CostModel, Engine, Job, Msg, local_err, saturating_u32, saturating_u64, spec_class,
-    take_block_draft, take_draft,
-};
+#[cfg(feature = "provider-local-drafters")]
+use super::{CostModel, spec_class, take_block_draft, take_draft};
+use super::{Engine, Job, Msg, local_err, saturating_u32, saturating_u64};
 use crate::client::ResponseMetadataHandle;
 use crate::error::CucaError;
 use crate::provider::local::model::cpu::{Forward, Hidden};
+#[cfg(feature = "provider-local-drafters")]
 use crate::provider::local::model::mtp::{DraftPick, Drafter, Proposal};
 use crate::provider::local::model::paged::{BLOCK_SIZE, BlockKey, SeqBlocks, block_keys};
 use crate::provider::local::model::{Batch, RecurrentSnapshot, SeqRows, StateSlot, StepHint, Want};
 use crate::provider::local::output::OutputParser;
-use crate::provider::local::sampler::{
-    Dist, Scratch, SplitMix64, greedy, greedy_with_prob, sample,
-};
+#[cfg(feature = "provider-local-drafters")]
+use crate::provider::local::sampler::{Dist, greedy, greedy_with_prob};
+use crate::provider::local::sampler::{Scratch, SplitMix64, sample};
 use crate::provider::local::tokenizer::{Tokenizer, mask_suppressed};
 use crate::request::{PromptCacheUsage, TokenUsage};
 use crate::types::MessageContentBlock;
 
+#[cfg(feature = "provider-local-distributed")]
 mod transfer;
+#[cfg(feature = "provider-local-distributed")]
 pub(crate) use transfer::{Export, ExportReady, Import};
 
 /// One output item of a stream.
@@ -201,6 +203,7 @@ pub(super) struct Sequence {
     /// Output the consumer has not taken yet.
     pending: VecDeque<Item>,
     /// The export this sequence carries, when it is not a request.
+    #[cfg(feature = "provider-local-distributed")]
     export: Option<transfer::ExportTicket>,
 }
 
@@ -256,12 +259,24 @@ impl Sequence {
             hidden: None,
             forced: None,
             pending: VecDeque::new(),
+            #[cfg(feature = "provider-local-distributed")]
             export: None,
         }
     }
 
+    /// Whether nobody waits for the sequence any more: its stream was
+    /// dropped, or the peer of its export went away.
+    pub(super) fn closed(&self) -> bool {
+        #[cfg(feature = "provider-local-distributed")]
+        let peer_gone = self.export.as_ref().is_some_and(|t| t.alive.is_closed());
+        #[cfg(not(feature = "provider-local-distributed"))]
+        let peer_gone = false;
+        self.events.is_closed() || peer_gone
+    }
+
     /// Whether the request draws reproducible tokens (sampling with a fixed
     /// seed).
+    #[cfg(feature = "provider-local-drafters")]
     fn reproducible(&self) -> bool {
         self.temperature > 0.0 && self.seeded.is_some()
     }
@@ -381,11 +396,15 @@ enum Kind {
     /// A prompt chunk; `last` ends the prompt.
     Prefill { last: bool },
     /// The pending token (first of `tokens`) and the drafts after it.
-    Decode(Round),
+    Decode {
+        #[cfg(feature = "provider-local-drafters")]
+        round: Round,
+    },
 }
 
 /// The speculative round of a decoding sequence: its drafts and what the
 /// cost model needs to learn from it.
+#[cfg(feature = "provider-local-drafters")]
 struct Round {
     q_dists: Vec<Dist>,
     /// Drafter passes the round cost: one per step for a chained drafter,
@@ -398,6 +417,7 @@ struct Round {
 /// What the decoding sequences of one step share: the concurrency class the
 /// governor and cost model are kept for, the governor's one answer, and what
 /// the step measured for them.
+#[cfg(feature = "provider-local-drafters")]
 struct StepCtx {
     /// The [`spec_class`] of the step's decoding sequences.
     class: usize,
@@ -423,6 +443,7 @@ struct StepCtx {
     rows: usize,
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl StepCtx {
     fn new(class: usize, prefilling: bool, started: Instant) -> Self {
         Self {
@@ -453,6 +474,7 @@ pub(super) struct StepBufs {
     /// running, token)`.
     taken: Vec<(usize, u32)>,
     /// What planning left for applying the step: see [`StepCtx`].
+    #[cfg(feature = "provider-local-drafters")]
     step: Option<StepCtx>,
     /// Token buffers of applied plans, spare for the next step's (at most
     /// one per running sequence).
@@ -488,11 +510,11 @@ impl Engine {
 
     /// Whether nothing is queued, running or still being delivered.
     pub(super) fn idle(&self) -> bool {
-        self.running.is_empty()
-            && self.waiting.is_empty()
-            && self.draining.is_empty()
-            && self.exports.is_empty()
-            && self.imports.is_empty()
+        #[cfg(feature = "provider-local-distributed")]
+        let transfers = self.exports.is_empty() && self.imports.is_empty();
+        #[cfg(not(feature = "provider-local-distributed"))]
+        let transfers = true;
+        self.running.is_empty() && self.waiting.is_empty() && self.draining.is_empty() && transfers
     }
 
     /// Requests waiting for a slot.
@@ -503,12 +525,14 @@ impl Engine {
     /// Whether the drafters take the trunk's rows of every position
     /// ([`Drafter::observes`]): each state slot then has a drafter of its
     /// own.
+    #[cfg(feature = "provider-local-drafters")]
     fn observes(&self) -> bool {
         self.drafters.first().is_some_and(Drafter::observes)
     }
 
     /// The drafter serving state slot `slot`: the one shared assistant, or
     /// the slot's own.
+    #[cfg(feature = "provider-local-drafters")]
     fn drafter_index(&self, slot: usize) -> usize {
         if self.drafters.len() == 1 { 0 } else { slot }
     }
@@ -598,11 +622,12 @@ impl Engine {
     /// End the engine loop at its next turn (a server shutting down, whatever
     /// clones of the model are left): the running requests end with an error,
     /// the waiting ones just end, and the thread returns and drops the engine.
+    #[cfg(any(feature = "server", all(test, feature = "provider-local-distributed")))]
     pub(crate) fn stop(&mut self) {
         self.stopping = true;
     }
 
-    /// What [`Engine::stop`] does: deliver an error to the running requests
+    /// What `Engine::stop` does: deliver an error to the running requests
     /// and drop every sequence, which ends their streams.
     fn abandon(&mut self) {
         self.fail_running(&local_err("the local engine is shutting down"));
@@ -618,6 +643,7 @@ impl Engine {
     pub(super) fn receive(&mut self, msg: Msg) {
         match msg {
             Msg::Job(job) => self.submit(job),
+            #[cfg(any(feature = "provider-local-distributed", test))]
             Msg::Call(call) => {
                 if catch_unwind(AssertUnwindSafe(|| call(self))).is_err() {
                     self.fail_running(&local_err("local engine panicked; KV cache reset"));
@@ -678,7 +704,10 @@ impl Engine {
                 i += 1;
             }
         }
+        #[cfg(feature = "provider-local-distributed")]
         let transfers = self.collect_transfers();
+        #[cfg(not(feature = "provider-local-distributed"))]
+        let transfers = false;
         transfers || before != self.running.len() + self.waiting.len() + self.draining.len()
     }
 
@@ -688,6 +717,7 @@ impl Engine {
     fn deliver(&mut self) -> bool {
         fn flush(seq: &mut Sequence) -> bool {
             // An export's outcome goes to its requester, not to a stream.
+            #[cfg(feature = "provider-local-distributed")]
             if seq.export.is_some() {
                 return false;
             }
@@ -731,6 +761,7 @@ impl Engine {
     /// How many leading ids of `prompt` the drafter of state slot `slot`
     /// still holds pairs for: the ids the last sequence of the slot left
     /// behind, `drafter_ids[slot]`.
+    #[cfg(feature = "provider-local-drafters")]
     fn drafter_shared(&self, prompt: &[u32], slot: usize) -> usize {
         self.drafter_ids[slot]
             .iter()
@@ -744,14 +775,17 @@ impl Engine {
     /// prefix with `prompt` (the latest free one among equals). `None` when
     /// no slot is free.
     fn pick_slot(&self, prompt: &[u32]) -> Option<usize> {
+        #[cfg(not(feature = "provider-local-drafters"))]
+        let _ = prompt;
+        #[cfg(feature = "provider-local-drafters")]
         if self.observes() {
-            self.free_slots
+            return self
+                .free_slots
                 .iter()
                 .copied()
-                .max_by_key(|&slot| self.drafter_shared(prompt, slot))
-        } else {
-            self.free_slots.last().copied()
+                .max_by_key(|&slot| self.drafter_shared(prompt, slot));
         }
+        self.free_slots.last().copied()
     }
 
     /// The longest prefix of `prompt` the store can resume from, with a
@@ -762,10 +796,13 @@ impl Engine {
     /// drafter's cache (the one of state slot `slot`) must hold the same
     /// tokens, which bounds it by what the drafter last saw.
     fn prefix_for(&mut self, prompt: &[u32], slot: usize) -> SeqBlocks {
+        #[cfg(not(feature = "provider-local-drafters"))]
+        let _ = slot;
         if !self.batching.prefix_cache {
             return self.pools.seq();
         }
         let mut blocks = self.pools.lookup(prompt).into_seq();
+        #[cfg(feature = "provider-local-drafters")]
         if self.observes() {
             let shared = self.drafter_shared(prompt, slot);
             self.pools
@@ -845,6 +882,7 @@ impl Engine {
             // An observing drafter keeps the pairs the shared tokens still
             // determine, `reuse` and more; the replayed rows replace the
             // rest.
+            #[cfg(feature = "provider-local-drafters")]
             if self.observes() {
                 let shared = self.drafter_shared(&prompt, slot);
                 let at = self.drafter_index(slot);
@@ -885,7 +923,7 @@ impl Engine {
     /// Give back what `seq` holds: its blocks (filed in the prefix store when
     /// `share`) and its state slot. A drafter that observes every position
     /// keeps the pairs of the ids the sequence left in the slot's cache,
-    /// which the next prompt may share ([`Engine::drafter_shared`]).
+    /// which the next prompt may share (`Engine::drafter_shared`).
     fn release_seq(&mut self, seq: &mut Sequence, share: bool) {
         if share && self.batching.prefix_cache {
             self.pools.finish(&mut seq.blocks, &seq.ids);
@@ -894,6 +932,7 @@ impl Engine {
         }
         if let Some(slot) = seq.slot.take() {
             self.free_slots.push(slot);
+            #[cfg(feature = "provider-local-drafters")]
             if self.observes() {
                 self.drafter_ids[slot].clone_from(&seq.ids);
             }
@@ -926,6 +965,7 @@ impl Engine {
                 continue;
             };
             let mut seq = self.running.remove(i);
+            #[cfg(feature = "provider-local-distributed")]
             if seq.export.is_some() {
                 self.retire_export(seq, failed);
                 continue;
@@ -962,9 +1002,12 @@ impl Engine {
         // in the pools.
         self.pools.reset();
         self.snapshots.clear();
+        #[cfg(feature = "provider-local-drafters")]
         self.drafter_ids.iter_mut().for_each(Vec::clear);
+        #[cfg(feature = "provider-local-distributed")]
         self.forget_transfers();
         self.bufs.items.clear();
+        #[cfg(feature = "provider-local-drafters")]
         for drafter in &mut self.drafters {
             drafter.reset();
         }
@@ -1035,6 +1078,7 @@ impl Engine {
     /// left of those. Returns whether a sequence ended, failed or was
     /// preempted on the way.
     fn plan_step(&mut self, plans: &mut Vec<Plan>) -> bool {
+        #[cfg(feature = "provider-local-drafters")]
         let started = Instant::now();
         let mut progressed = false;
         let budget = self.batching.max_step_tokens;
@@ -1079,10 +1123,16 @@ impl Engine {
 
         // Pass 2: the rows of those sequences, which may carry drafts in the
         // rows the budget has left over their one row each.
+        #[cfg(feature = "provider-local-drafters")]
         let prefilling = self.running.iter().any(|s| s.phase == Phase::Prefill);
+        #[cfg(feature = "provider-local-drafters")]
         let mut ctx = StepCtx::new(spec_class(taken.len()), prefilling, started);
         for &(i, id) in &taken {
-            if let Some(plan) = self.plan_decode(i, id, budget - used, &mut ctx) {
+            #[cfg(feature = "provider-local-drafters")]
+            let plan = self.plan_decode(i, id, budget - used, &mut ctx);
+            #[cfg(not(feature = "provider-local-drafters"))]
+            let plan = self.plan_decode(i, id, budget - used);
+            if let Some(plan) = plan {
                 used += plan.tokens.len() - 1;
                 plans.push(plan);
             } else {
@@ -1090,7 +1140,10 @@ impl Engine {
             }
         }
         self.bufs.taken = taken;
-        self.bufs.step = Some(ctx);
+        #[cfg(feature = "provider-local-drafters")]
+        {
+            self.bufs.step = Some(ctx);
+        }
 
         // Prefilling sequences, in admission order, share what is left.
         for i in 0..self.running.len() {
@@ -1114,6 +1167,7 @@ impl Engine {
     /// Run the forward pass over `plans` and apply what it computed; a failed
     /// pass ends every running sequence.
     fn run_step(&mut self, plans: &mut Vec<Plan>) {
+        #[cfg(feature = "provider-local-drafters")]
         let mut ctx = self
             .bufs
             .step
@@ -1157,19 +1211,31 @@ impl Engine {
                         return None;
                     };
                     let seq = &self.running[p.seq];
+                    #[cfg(feature = "provider-local-distributed")]
                     let slot = seq.slot?;
+                    #[cfg(not(feature = "provider-local-distributed"))]
+                    seq.slot?;
                     let end = p.start + p.tokens.len();
-                    let next: &[u32] = if *last || seq.export.is_some() {
+                    #[cfg(feature = "provider-local-distributed")]
+                    let exporting = seq.export.is_some();
+                    #[cfg(not(feature = "provider-local-distributed"))]
+                    let exporting = false;
+                    let next: &[u32] = if *last || exporting {
                         &[]
                     } else {
                         let n = (seq.prompt.len() - end).min(self.batching.prefill_chunk);
                         &seq.prompt[end..end + n]
                     };
+                    #[cfg(feature = "provider-local-distributed")]
                     let snapshot = seq.snapshot_at == Some(end);
+                    #[cfg(not(feature = "provider-local-distributed"))]
+                    let snapshot = false;
                     (!next.is_empty() || snapshot).then(|| StepHint {
+                        #[cfg(feature = "provider-local-distributed")]
                         slot: StateSlot(slot),
                         history: &seq.prompt[..end],
                         next,
+                        #[cfg(feature = "provider-local-distributed")]
                         snapshot,
                     })
                 })
@@ -1186,8 +1252,11 @@ impl Engine {
         let forward = started.elapsed();
         let step_ns = saturating_u64(forward.as_nanos());
         let rows: usize = plans.iter().map(|p| p.tokens.len()).sum();
-        ctx.forward_secs = forward.as_secs_f64();
-        ctx.rows = rows;
+        #[cfg(feature = "provider-local-drafters")]
+        {
+            ctx.forward_secs = forward.as_secs_f64();
+            ctx.rows = rows;
+        }
         let prefill_rows: usize = plans
             .iter()
             .filter(|p| matches!(p.kind, Kind::Prefill { .. }))
@@ -1212,14 +1281,18 @@ impl Engine {
             } = plan;
             match kind {
                 Kind::Prefill { last } => self.apply_prefill(seq, start, &tokens, last, out),
-                Kind::Decode(round) => {
+                #[cfg(feature = "provider-local-drafters")]
+                Kind::Decode { round } => {
                     self.apply_decode(seq, start, &tokens, round, out, &mut ctx);
                 }
+                #[cfg(not(feature = "provider-local-drafters"))]
+                Kind::Decode {} => self.apply_decode(seq, start, &tokens, out),
             }
             self.bufs.tokens.push(tokens);
         }
         // What the step advanced per second, by concurrency class: a round
         // that drafted, or a plain one.
+        #[cfg(feature = "provider-local-drafters")]
         if !self.drafters.is_empty()
             && !ctx.prefilling
             && ctx.tokens > 0
@@ -1239,6 +1312,7 @@ impl Engine {
     /// is marked failed).
     fn plan_prefill(&mut self, i: usize, room: usize) -> Option<Plan> {
         // An export whose prefix was cached in full needs no pass.
+        #[cfg(feature = "provider-local-distributed")]
         if let Some(to) = self.running[i].export.as_ref().map(|t| t.to)
             && self.running[i].ids.len() >= to
         {
@@ -1246,14 +1320,12 @@ impl Engine {
             return None;
         }
         let chunk = self.batching.prefill_chunk;
-        let observes = self.observes();
-        let tap = !self.drafters.is_empty();
-        let features = self.drafters.first().and_then(Drafter::feature_rows);
         let (pos, end, last) = {
             let seq = &self.running[i];
             let pos = seq.ids.len();
             let mut n = (seq.prompt.len() - pos).min(chunk).min(room);
             // An export stops at the end of its prefix.
+            #[cfg(feature = "provider-local-distributed")]
             if let Some(t) = &seq.export {
                 n = n.min(t.to - pos);
             }
@@ -1269,21 +1341,25 @@ impl Engine {
         }
         let mut tokens = self.bufs.take_tokens();
         tokens.extend_from_slice(&self.running[i].prompt[pos..end]);
+        #[cfg(feature = "provider-local-drafters")]
+        let hidden = if let Some(rows) = self.drafters.first().and_then(Drafter::feature_rows) {
+            rows
+        } else if self.observes() {
+            Hidden::PostNormAll
+        } else if last && !self.drafters.is_empty() {
+            Hidden::PostNorm
+        } else {
+            Hidden::None
+        };
+        #[cfg(not(feature = "provider-local-drafters"))]
+        let hidden = Hidden::None;
         Some(Plan {
             seq: i,
             start: pos,
             tokens,
             want: if last { Want::Last } else { Want::None },
             greedy: self.running[i].temperature <= 0.0,
-            hidden: if let Some(rows) = features {
-                rows
-            } else if observes {
-                Hidden::PostNormAll
-            } else if last && tap {
-                Hidden::PostNorm
-            } else {
-                Hidden::None
-            },
+            hidden,
             kind: Kind::Prefill { last },
         })
     }
@@ -1326,11 +1402,22 @@ impl Engine {
     /// pass took: the token and the tokens the drafter proposes after it, at
     /// most `spare` of them. `None` when the round failed (the sequence is
     /// marked ended).
-    fn plan_decode(&mut self, i: usize, id: u32, spare: usize, ctx: &mut StepCtx) -> Option<Plan> {
+    fn plan_decode(
+        &mut self,
+        i: usize,
+        id: u32,
+        spare: usize,
+        #[cfg(feature = "provider-local-drafters")] ctx: &mut StepCtx,
+    ) -> Option<Plan> {
+        #[cfg(not(feature = "provider-local-drafters"))]
+        let _ = spare;
+        #[cfg(feature = "provider-local-drafters")]
         let tap = !self.drafters.is_empty();
+        #[cfg(feature = "provider-local-drafters")]
         let features = self.drafters.first().and_then(Drafter::feature_rows);
         let mut tokens = self.bufs.take_tokens();
         tokens.push(id);
+        #[cfg(feature = "provider-local-drafters")]
         let mut round = Round {
             q_dists: Vec::new(),
             draft_passes: 0,
@@ -1346,6 +1433,7 @@ impl Engine {
         // always drafts the full cap. No step drafts while a sequence
         // prefills: its rows are certain work, and the cost model learns
         // from pure decode steps only.
+        #[cfg(feature = "provider-local-drafters")]
         if tap && !ctx.prefilling {
             let class = ctx.class;
             let seq = &self.running[i];
@@ -1388,6 +1476,16 @@ impl Engine {
             self.fail(i, e);
             return None;
         }
+        #[cfg(feature = "provider-local-drafters")]
+        let hidden = if let Some(rows) = features {
+            rows
+        } else if tap {
+            Hidden::PostNorm
+        } else {
+            Hidden::None
+        };
+        #[cfg(not(feature = "provider-local-drafters"))]
+        let hidden = Hidden::None;
         Some(Plan {
             seq: i,
             start,
@@ -1397,15 +1495,12 @@ impl Engine {
                 Want::Last
             },
             greedy: self.running[i].temperature <= 0.0,
-            hidden: if let Some(rows) = features {
-                rows
-            } else if tap {
-                Hidden::PostNorm
-            } else {
-                Hidden::None
-            },
+            hidden,
             tokens,
-            kind: Kind::Decode(round),
+            kind: Kind::Decode {
+                #[cfg(feature = "provider-local-drafters")]
+                round,
+            },
         })
     }
 
@@ -1413,6 +1508,7 @@ impl Engine {
     /// onto `tokens`; what the cost model learns from the proposals goes into
     /// `round`. Nothing is drafted for a sequence with no hidden row to start
     /// from.
+    #[cfg(feature = "provider-local-drafters")]
     fn draft(
         &mut self,
         i: usize,
@@ -1494,10 +1590,13 @@ impl Engine {
             hidden,
             picks,
         } = out;
+        #[cfg(feature = "provider-local-drafters")]
         let observes = self.observes();
         let share = self.batching.prefix_cache;
         let end = pos + tokens.len();
+        #[cfg(feature = "provider-local-drafters")]
         let at = self.drafter_index(self.running[i].slot.unwrap_or(0));
+        #[cfg(feature = "provider-local-drafters")]
         if observes
             && let (Some(drafter), Some(rows)) = (self.drafters.get_mut(at), hidden.as_deref())
             && let Err(e) = drafter.observe(&self.model, pos, tokens, rows)
@@ -1525,6 +1624,7 @@ impl Engine {
         }
         // An export is done at the end of its prefix: its blocks are leased
         // when the sequence retires.
+        #[cfg(feature = "provider-local-distributed")]
         if seq.export.as_ref().is_some_and(|t| end >= t.to) {
             seq.phase = Phase::Ended { failed: false };
             return;
@@ -1551,13 +1651,20 @@ impl Engine {
         }
         let seq = &mut self.running[i];
         // Only the last row seeds the first draft.
-        seq.hidden = hidden.map(|h| {
-            if observes {
-                last_row(h, tokens.len())
-            } else {
-                h
-            }
-        });
+        #[cfg(feature = "provider-local-drafters")]
+        {
+            seq.hidden = hidden.map(|h| {
+                if observes {
+                    last_row(h, tokens.len())
+                } else {
+                    h
+                }
+            });
+        }
+        #[cfg(not(feature = "provider-local-drafters"))]
+        {
+            seq.hidden = hidden;
+        }
         seq.phase = if seq.budget == 0 {
             Phase::Ended { failed: false }
         } else {
@@ -1571,16 +1678,18 @@ impl Engine {
         i: usize,
         start: usize,
         batch: &[u32],
-        round: Round,
+        #[cfg(feature = "provider-local-drafters")] round: Round,
         out: Forward,
-        ctx: &mut StepCtx,
+        #[cfg(feature = "provider-local-drafters")] ctx: &mut StepCtx,
     ) {
+        #[cfg(feature = "provider-local-drafters")]
         let applying = Instant::now();
         let Forward {
             logits,
             hidden,
             picks,
         } = out;
+        #[cfg(feature = "provider-local-drafters")]
         let observes = self.observes();
         let share = self.batching.prefix_cache;
         let greedy_mode = self.running[i].temperature <= 0.0;
@@ -1605,38 +1714,45 @@ impl Engine {
             }
         }
         let seq = &mut self.running[i];
-        let (temperature, top_k, top_p) = (seq.temperature, seq.top_k, seq.top_p);
-        let shared_rng = &mut self.rng;
-        let rng = seq.seeded.as_mut().unwrap_or(shared_rng);
 
         // Accept the longest agreeing prefix of the drafts.
+        #[cfg(feature = "provider-local-drafters")]
         let mut accepted = 0usize;
-        for (j, &d) in drafts.iter().enumerate() {
-            let agrees = if greedy_mode {
-                match &picks {
-                    Some(p) => p[j] == d,
-                    None => greedy(&rows[j * vocab..(j + 1) * vocab]) == d,
-                }
-            } else {
-                let row = &mut rows[j * vocab..(j + 1) * vocab];
-                let p = Dist::warp(row, temperature, top_k, top_p, &mut seq.scratch);
-                let q = &round.q_dists[j];
-                let ratio = p.prob(d) / q.prob(d);
-                if rng.next_f32() < ratio.min(1.0) {
-                    true
+        #[cfg(feature = "provider-local-drafters")]
+        {
+            let (temperature, top_k, top_p) = (seq.temperature, seq.top_k, seq.top_p);
+            let shared_rng = &mut self.rng;
+            let rng = seq.seeded.as_mut().unwrap_or(shared_rng);
+            for (j, &d) in drafts.iter().enumerate() {
+                let agrees = if greedy_mode {
+                    match &picks {
+                        Some(p) => p[j] == d,
+                        None => greedy(&rows[j * vocab..(j + 1) * vocab]) == d,
+                    }
                 } else {
-                    seq.forced = Some(match p.residual(q) {
-                        Some(r) => r.draw(rng),
-                        None => p.draw(rng),
-                    });
-                    false
+                    let row = &mut rows[j * vocab..(j + 1) * vocab];
+                    let p = Dist::warp(row, temperature, top_k, top_p, &mut seq.scratch);
+                    let q = &round.q_dists[j];
+                    let ratio = p.prob(d) / q.prob(d);
+                    if rng.next_f32() < ratio.min(1.0) {
+                        true
+                    } else {
+                        seq.forced = Some(match p.residual(q) {
+                            Some(r) => r.draw(rng),
+                            None => p.draw(rng),
+                        });
+                        false
+                    }
+                };
+                if !agrees {
+                    break;
                 }
-            };
-            if !agrees {
-                break;
+                accepted += 1;
             }
-            accepted += 1;
         }
+        // Without drafters a round verifies no drafts.
+        #[cfg(not(feature = "provider-local-drafters"))]
+        let accepted = 0usize;
         if !drafts.is_empty() {
             let stats = &self.stats;
             stats.rounds.fetch_add(1, Ordering::Relaxed);
@@ -1700,7 +1816,9 @@ impl Engine {
         // (`Drafter::defer`): a drafter with a per-token upkeep takes the
         // rows it missed in one batched pass when a round drafts again
         // (`plan_decode`), so plain decoding does not pay for it.
+        #[cfg(feature = "provider-local-drafters")]
         let at = self.drafter_index(self.running[i].slot.unwrap_or(0));
+        #[cfg(feature = "provider-local-drafters")]
         if observes && let (Some(drafter), Some(h)) = (self.drafters.get_mut(at), hidden.as_deref())
         {
             let n = h.len() / batch.len();
@@ -1741,19 +1859,22 @@ impl Engine {
         // upkeep, and the round's share of the step's pass: what speculation
         // really costs per round. A step that prefilled tells nothing about
         // it.
-        if !self.drafters.is_empty() && !ctx.prefilling {
-            let verify_secs = ctx.share(batch.len()) + applying.elapsed().as_secs_f64();
-            self.cost[ctx.class].record_round(
-                batch.len(),
-                verify_secs,
-                round.draft_passes,
-                round.draft_secs,
-                round.predicted,
-                accepted,
-            );
+        #[cfg(feature = "provider-local-drafters")]
+        {
+            if !self.drafters.is_empty() && !ctx.prefilling {
+                let verify_secs = ctx.share(batch.len()) + applying.elapsed().as_secs_f64();
+                self.cost[ctx.class].record_round(
+                    batch.len(),
+                    verify_secs,
+                    round.draft_passes,
+                    round.draft_secs,
+                    round.predicted,
+                    accepted,
+                );
+            }
+            ctx.tokens += 1 + accepted;
+            ctx.drafted |= !drafts.is_empty();
         }
-        ctx.tokens += 1 + accepted;
-        ctx.drafted |= !drafts.is_empty();
         if ended {
             self.running[i].phase = Phase::Ended { failed: false };
         }
@@ -1767,6 +1888,7 @@ impl Engine {
 /// per second ([`take_draft`], [`take_block_draft`] for a block drafter),
 /// the first always (the governor already decided that the round drafts,
 /// and its acceptance keeps the calibration live).
+#[cfg(feature = "provider-local-drafters")]
 struct Chooser<'a> {
     /// The request decodes greedily: a step may hand over its greedy
     /// choice ([`Proposal::Greedy`]).
@@ -1794,6 +1916,7 @@ struct Chooser<'a> {
     rng: &'a mut SplitMix64,
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl Chooser<'_> {
     /// The predicted acceptance of draft `j` after drafts of chained
     /// probability `chained`.
@@ -1816,6 +1939,7 @@ impl Chooser<'_> {
     }
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl DraftPick for Chooser<'_> {
     fn greedy(&self) -> bool {
         self.greedy
@@ -1868,6 +1992,7 @@ impl DraftPick for Chooser<'_> {
 
 /// The last of the `rows` equal-width rows held in `h`, kept in the same
 /// buffer.
+#[cfg(feature = "provider-local-drafters")]
 fn last_row(mut h: Vec<f32>, rows: usize) -> Vec<f32> {
     if rows > 1 {
         let width = h.len() / rows;
@@ -1878,16 +2003,33 @@ fn last_row(mut h: Vec<f32>, rows: usize) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
+    use super::super::testing::engine_with_dspark;
+    #[cfg(feature = "provider-local-drafters")]
     use super::super::testing::{
-        engine_in_trunk, engine_sized, engine_with, engine_with_dflash, engine_with_drafter,
-        engine_with_dspark, engine_with_eagle, job,
+        engine_in_trunk, engine_with_dflash, engine_with_drafter, engine_with_eagle,
     };
+    use super::super::testing::{engine_sized, engine_with, job};
     use super::*;
+    #[cfg(feature = "provider-local-drafters")]
     use crate::provider::local::gguf;
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     use crate::provider::local::model::tiny::{
-        TinyDeepseek41, TinyDflash, TinyDspark, TinyEagle, TinyMistral4, TinyModel, TinyQwen35,
-        TinySpec, write_deepseek41, write_mistral4, write_qwen35, write_spec, write_tiny_dflash,
-        write_tiny_drafter, write_tiny_dspark, write_tiny_eagle, write_tiny_model,
+        TinyDeepseek41, TinyDspark, write_deepseek41, write_tiny_dspark,
+    };
+    #[cfg(feature = "provider-local-drafters")]
+    use crate::provider::local::model::tiny::{
+        TinyDflash, TinyEagle, TinyMistral4, write_mistral4, write_tiny_dflash, write_tiny_drafter,
+        write_tiny_eagle, write_tiny_model,
+    };
+    use crate::provider::local::model::tiny::{
+        TinyModel, TinyQwen35, TinySpec, write_qwen35, write_spec,
     };
 
     /// `n` token ids of the tiny vocabulary, none of them an end-of-turn id.
@@ -1973,6 +2115,7 @@ mod tests {
     /// The `n` prompts, of 8 to 16 tokens, whose greedy replies on `model`
     /// (a context of `ctx`) are the longest, up to `tokens` tokens: the
     /// random weights often end a reply early.
+    #[cfg(feature = "provider-local-drafters")]
     fn longest(model: &TinyModel, ctx: usize, n: usize, tokens: u32) -> Vec<Vec<u32>> {
         let mut all: Vec<(u32, Vec<u32>)> = (8..=16)
             .step_by(2)
@@ -2150,6 +2293,7 @@ mod tests {
     /// window-less pool is gated, a prompt waits until its blocks are free,
     /// and the replies are what they are alone.
     #[test]
+    #[cfg(feature = "provider-local-deepseek41")]
     fn requests_queue_on_a_model_with_compressed_pools() {
         use crate::provider::local::model::tiny::{TinyDeepseek41, write_deepseek41};
         let model = write_deepseek41(&TinyDeepseek41::default());
@@ -2202,6 +2346,7 @@ mod tests {
                 ..TinyQwen35::default()
             }),
         ));
+        #[cfg(feature = "provider-local-qwen4")]
         models.push((
             "qwen4exp",
             crate::provider::local::model::tiny::write_qwen4(
@@ -2255,6 +2400,7 @@ mod tests {
     /// The concurrency classes group the decoding sequences by powers of two
     /// and keep the largest for everything above.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn concurrency_classes_group_decoding_sequences_by_powers_of_two() {
         let classes: Vec<usize> = [0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64]
             .into_iter()
@@ -2267,6 +2413,7 @@ mod tests {
     /// concurrent greedy requests reply exactly what each replies alone
     /// without a drafter, and the engine drafted in the shared steps.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn speculation_with_several_sequences_equals_plain() {
         let context = |n: u32| vec![("context_length".to_string(), gguf::Value::U32(n))];
         let gemma = write_tiny_model();
@@ -2286,13 +2433,19 @@ mod tests {
             ..TinySpec::muse_glimmer()
         });
         let dflash = write_tiny_dflash(&TinyDflash::default());
+        #[cfg(feature = "provider-local-deepseek41")]
         let ds41 = write_deepseek41(&TinyDeepseek41 {
             mxfp4: true,
             ..TinyDeepseek41::default()
         });
+        #[cfg(feature = "provider-local-deepseek41")]
         let dspark = write_tiny_dspark(&TinyDspark::default());
         type Make<'a> = Box<dyn Fn() -> Engine + 'a>;
-        let cases: Vec<(&str, &TinyModel, usize, Make<'_>)> = vec![
+        #[cfg_attr(
+            not(feature = "provider-local-deepseek41"),
+            expect(unused_mut, reason = "only the DSpark case is pushed")
+        )]
+        let mut cases: Vec<(&str, &TinyModel, usize, Make<'_>)> = vec![
             (
                 "gemma4 assistant",
                 &gemma,
@@ -2317,13 +2470,14 @@ mod tests {
                 96,
                 Box::new(|| engine_with_dflash(&muse, &dflash, 96, 0.0, None, 4, 3)),
             ),
-            (
-                "deepseek41 DSpark",
-                &ds41,
-                96,
-                Box::new(|| engine_with_dspark(&ds41, &dspark, 96, 0.0, None, 4, 3)),
-            ),
         ];
+        #[cfg(feature = "provider-local-deepseek41")]
+        cases.push((
+            "deepseek41 DSpark",
+            &ds41,
+            96,
+            Box::new(|| engine_with_dspark(&ds41, &dspark, 96, 0.0, None, 4, 3)),
+        ));
         for (name, model, ctx, make) in &cases {
             let prompts = longest(model, *ctx, 3, 12);
             let mut e = make();
@@ -2361,6 +2515,7 @@ mod tests {
     }
 
     /// Blocks some sequence still references, over every pool.
+    #[cfg(feature = "provider-local-drafters")]
     fn used_blocks(e: &Engine) -> usize {
         e.pools.stats().iter().map(|s| s.used).sum()
     }
@@ -2369,6 +2524,7 @@ mod tests {
     /// every sequence's own row: it never preempts a sequence or fails one,
     /// and the replies and the preemptions are those of plain decoding.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn a_draft_never_preempts_a_sequence_when_the_pool_is_tight() {
         let gemma = write_tiny_model();
         let assistant = write_tiny_drafter();
@@ -2431,6 +2587,7 @@ mod tests {
     /// the slot whose cache shares its prefix: the second turn of each of
     /// two concurrent conversations resumes from its own first turn.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn an_observing_drafter_keeps_one_cache_per_conversation() {
         let model = write_qwen35(&TinyQwen35 {
             meta: vec![("context_length".into(), gguf::Value::U32(96))],

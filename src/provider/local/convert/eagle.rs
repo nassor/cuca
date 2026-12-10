@@ -25,12 +25,6 @@ use crate::error::CucaError;
 /// of the class vLLM runs this checkpoint with.
 pub(crate) const ARCHITECTURE: &str = "EagleMistralLarge3ForCausalLM";
 
-/// The Mistral-format hyperparameter file.
-pub(crate) const PARAMS_FILE: &str = "params.json";
-
-/// The weights file of a Mistral-format checkpoint.
-pub(crate) const WEIGHTS_FILE: &str = "consolidated.safetensors";
-
 /// `max_position_embeddings` of the Mistral Small 4 family, for a
 /// `params.json` that names none.
 const DEFAULT_MAX_POSITIONS: u64 = 1_048_576;
@@ -151,7 +145,7 @@ mod tests {
     use candle_core::Device;
     use candle_core::quantized::GgmlDType;
 
-    use super::super::hf::CheckpointDir;
+    use super::super::hf::{CheckpointDir, PARAMS_FILE, WEIGHTS_FILE};
     use super::super::safetensors::Shards;
     use super::*;
     use crate::provider::local::WeightQuant;

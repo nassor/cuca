@@ -19,7 +19,7 @@
 //!   has its own planner and streaming writers and converts to a split set
 //!   (and its DSpark drafter to a `dflash` file); [`engram`] holds the
 //!   numpy-compatible hash constants of its Engram layers;
-//! - [`qwen4`]: the tensors and `ple.*` keys Qwen4 adds to the Qwen 3.5 rules.
+//! - `qwen4`: the tensors and `ple.*` keys Qwen4 adds to the Qwen 3.5 rules.
 //!
 //! The header (metadata plus every tensor's name, shape and type) is known
 //! before any weight is read, so the writer streams. A tensor that needs no
@@ -34,25 +34,30 @@
 pub(crate) mod arch;
 pub(crate) mod chktxt;
 pub(crate) mod config;
+#[cfg(feature = "provider-local-deepseek41")]
 pub(crate) mod deepseek41;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) mod dflash;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) mod eagle;
+#[cfg(feature = "provider-local-deepseek41")]
 pub(crate) mod engram;
 pub(crate) mod gguf_writer;
 pub(crate) mod hf;
 #[cfg(test)]
 mod oracle;
-#[cfg(test)]
+#[cfg(all(test, feature = "provider-local-drafters"))]
 mod oracle_dflash;
-#[cfg(test)]
+#[cfg(all(test, feature = "provider-local-deepseek41"))]
 mod oracle_ds41;
 #[cfg(test)]
 mod oracle_local;
-#[cfg(test)]
+#[cfg(all(test, feature = "provider-local-qwen4"))]
 mod oracle_qwen4;
 #[cfg(test)]
 mod quant_e2e;
 pub(crate) mod quantmix;
+#[cfg(feature = "provider-local-qwen4")]
 mod qwen4;
 mod refquant;
 pub(crate) mod safetensors;
@@ -70,12 +75,11 @@ use crate::provider::local::gguf::Value;
 use sha2::{Digest, Sha256};
 
 use self::arch::ConvArch;
-pub(crate) use self::deepseek41::plan::Role;
 use self::gguf_writer::{Dtype, GgufWriter};
 use self::hf::CheckpointDir;
 use self::safetensors::Shards;
 use self::tensors::Plan;
-use super::download::{self, report};
+use super::cache::{self, report};
 use super::tokenizer::Tokenizer;
 use super::{ConvertConfig, DownloadProgressCallback, EngramQuant, ModelSource, WeightQuant};
 use crate::error::CucaError;
@@ -83,6 +87,16 @@ use crate::error::CucaError;
 /// A [`CucaError::Config`] from a message (shared by every converter module).
 fn cfg_err(msg: impl Into<String>) -> CucaError {
     CucaError::Config(msg.into())
+}
+
+/// Which model a plan is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// The model itself.
+    Main,
+    /// A drafter; for a DeepSeek-V4.1 checkpoint, its DSpark stages
+    /// (`dflash`).
+    Drafter,
 }
 
 /// Write buffer of the output file.
@@ -155,7 +169,7 @@ pub(crate) fn output_path(
     match source {
         ModelSource::Checkpoint { repo, revision } => {
             // Validates the components the way the download cache does.
-            download::cached_path(cache_dir, repo, revision, &file)?;
+            cache::cached_path(cache_dir, repo, revision, &file)?;
             Ok(cache_dir
                 .join("converted")
                 .join(repo.replace('/', "--"))
@@ -186,7 +200,7 @@ fn hash_file_stamp(hasher: &mut Sha256, name: &str, meta: &std::fs::Metadata) {
 
 /// The first 16 hex digits of a finished cache-key hash.
 fn short_digest(hasher: Sha256) -> String {
-    download::hex(&hasher.finalize()[..8])
+    cache::hex(&hasher.finalize()[..8])
 }
 
 /// The cache key of a checkpoint directory: SHA-256 over the canonical path of
@@ -205,7 +219,7 @@ fn dir_key(dir: &Path) -> Result<String, CucaError> {
         .filter(|p| {
             p.is_file()
                 && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n == "config.json" || n == eagle::PARAMS_FILE || n.ends_with(".safetensors")
+                    n == "config.json" || n == hf::PARAMS_FILE || n.ends_with(".safetensors")
                 })
         })
         .collect();
@@ -241,16 +255,20 @@ fn model_name(dir: &Path) -> String {
 /// The file to load for the nominal conversion output `out` of a model in
 /// `role`, if the conversion finished: `out` itself, or for a DeepSeek-V4.1
 /// checkpoint the first part of the split set its backbone converts to
-/// ([`deepseek41::finished_set`]; the first part is renamed into place last,
+/// (`deepseek41::finished_set`; the first part is renamed into place last,
 /// so it marks a complete set) or the file of its DSpark drafter
-/// ([`deepseek41::drafter_path`]).
+/// (`deepseek41::drafter_path`).
 pub(crate) fn converted(out: &Path, role: Role) -> Option<PathBuf> {
     if out.exists() {
         return Some(out.to_path_buf());
     }
     match role {
+        #[cfg(feature = "provider-local-deepseek41")]
         Role::Main => deepseek41::finished_set(out),
+        #[cfg(feature = "provider-local-deepseek41")]
         Role::Drafter => Some(deepseek41::drafter_path(out)).filter(|p| p.exists()),
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        Role::Main | Role::Drafter => None,
     }
 }
 
@@ -279,15 +297,16 @@ pub(crate) fn convert(
 /// `out` is left alone. `progress` receives the tensors converted so far in
 /// `downloaded_bytes` and the tensor count in `total_bytes`. A DeepSeek-V4.1
 /// checkpoint writes a split set (as the `Main` role) or its drafter's file (as
-/// the `Drafter` role) next to `out` instead (see [`deepseek41`]), and reports
+/// the `Drafter` role) next to `out` instead (see `deepseek41`), and reports
 /// bytes written and bytes to write; the returned path is the file to load. The
 /// role changes nothing for the other architectures.
 ///
 /// # Errors
 ///
 /// [`CucaError::Config`] for an architecture, tensor, rope scaling or
-/// tokenizer the converter does not support, or a checkpoint the engine could
-/// not load after conversion (naming the missing metadata key);
+/// tokenizer the converter does not support (a DeepSeek-V4.1 checkpoint
+/// without the `provider-local-deepseek41` cargo feature), or a checkpoint the
+/// engine could not load after conversion (naming the missing metadata key);
 /// [`CucaError::Io`] for file errors.
 pub(crate) fn convert_set(
     checkpoint: &CheckpointDir,
@@ -296,11 +315,19 @@ pub(crate) fn convert_set(
     role: Role,
     progress: Option<&DownloadProgressCallback>,
 ) -> Result<PathBuf, CucaError> {
-    if deepseek41::is_deepseek41(&checkpoint.config) {
+    #[cfg(not(feature = "provider-local-deepseek41"))]
+    let _ = role;
+    if arch::is_deepseek41(&checkpoint.config) {
+        #[cfg(feature = "provider-local-deepseek41")]
         return match role {
             Role::Main => deepseek41::convert(checkpoint, out, convert, progress),
             Role::Drafter => deepseek41::convert_drafter(checkpoint, out, convert, progress),
         };
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        return Err(super::feature_off(
+            "converting a DeepSeek-V4.1 checkpoint",
+            "provider-local-deepseek41",
+        ));
     }
     write_atomically(out, |partial| {
         convert_locked(checkpoint, partial, convert, progress)
@@ -319,12 +346,12 @@ pub(crate) fn write_atomically(
     out: &Path,
     build: impl FnOnce(&Path) -> Result<(), CucaError>,
 ) -> Result<(), CucaError> {
-    let _lock = download::lock_file(out)?;
+    let _lock = cache::lock_file(out)?;
     // Another loader may have built the file while this one waited.
     if out.exists() {
         return Ok(());
     }
-    let partial = download::with_suffix(out, ".partial");
+    let partial = cache::with_suffix(out, ".partial");
     let built = build(&partial).and_then(|()| std::fs::rename(&partial, out).map_err(Into::into));
     if built.is_err() {
         let _ = std::fs::remove_file(&partial);
@@ -391,10 +418,12 @@ fn convert_locked(
     let quant = convert.quant;
     // A DFlash drafter checkpoint has its own tensor set, no tokenizer and no
     // `ConvArch`: it converts on its own path.
+    #[cfg(feature = "provider-local-drafters")]
     if dflash::is_dflash(&ck.config) {
         return dflash::convert(ck, partial, quant, progress);
     }
     let arch = ConvArch::from_config(&ck.config)?;
+    arch::check_compiled(arch)?;
     let hp = config::Hp::new(&ck.config)?.with_defaults(arch);
     let shards = Shards::open(&ck.shards)?;
     let n_mtp = if arch.is_qwen_hybrid() {
@@ -402,7 +431,11 @@ fn convert_locked(
     } else {
         0
     };
+    #[cfg(feature = "provider-local-qwen4")]
     let mut meta = config::build(arch, &hp, &model_name(&ck.dir), quant, n_mtp)?;
+    #[cfg(not(feature = "provider-local-qwen4"))]
+    let meta = config::build(arch, &hp, &model_name(&ck.dir), quant, n_mtp)?;
+    #[cfg(feature = "provider-local-qwen4")]
     if arch == ConvArch::Qwen4Exp {
         meta.kv.extend(qwen4::ple_kv(&hp, &shards)?);
     }

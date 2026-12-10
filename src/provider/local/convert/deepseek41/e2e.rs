@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use super::super::Role;
 use super::super::engram;
 use super::super::hf::CheckpointDir;
 use super::super::safetensors::tests::{temp_dir, write_file};
 use super::super::safetensors::{E4M3, e8m0};
-use super::plan::Role;
 use crate::provider::local::convert::{convert_set, converted};
 use crate::provider::local::gguf::{Content, GgufType, Value};
 use crate::provider::local::model::quant::dequant_row;
@@ -1207,6 +1207,7 @@ fn a_k_quant_mix_converts_the_drafter_and_keeps_its_experts() {
 }
 
 #[test]
+#[cfg(feature = "provider-local-drafters")]
 fn a_directory_source_converts_in_place_and_the_drafter_resolves_to_its_own_file() {
     use crate::provider::local::{
         DrafterSource, LocalModelConfig, ModelSource, resolve_drafter_path, resolve_model_path,

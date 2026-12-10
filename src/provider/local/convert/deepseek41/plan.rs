@@ -28,7 +28,7 @@ use std::collections::HashSet;
 use super::super::gguf_writer::{Dtype, TensorSpec};
 use super::super::quantmix;
 use super::super::safetensors::{BLOCK, Shards, StDtype};
-use super::super::{cfg_err, engram_dtype};
+use super::super::{Role, cfg_err, engram_dtype};
 use super::hparams::Config;
 use crate::error::CucaError;
 use crate::provider::local::{EngramQuant, WeightQuant};
@@ -129,15 +129,6 @@ impl Plan {
     pub(crate) fn bytes(&self, part: Part) -> u64 {
         self.part(part).iter().map(|i| i.bytes()).sum()
     }
-}
-
-/// Which model a plan is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Role {
-    /// The backbone: `deepseek41`.
-    Main,
-    /// The DSpark drafter stages: `dflash`.
-    Drafter,
 }
 
 /// How a transformer-block tensor is stored.

@@ -5,7 +5,7 @@
 //! The row I/O is [`gather`] and [`store_rows`] over the layer's pool (the
 //! window or full-attention pool of [`Transformer::kv`], or, for a group of
 //! compressed rows, the compressed pool of `HyperModel::ckv`, whose rows sit
-//! at the addresses `hyper::pool_row` computes).
+//! at the addresses `rowops::pool_row` computes).
 
 use super::super::delta::DeltaState;
 use super::super::paged::BlockTable;
@@ -20,13 +20,16 @@ impl Transformer {
     /// engine holds one.
     fn transfer_layer(&self, compressed: bool, il: usize) -> Option<&KvLayer> {
         if compressed {
-            match &self.hyper {
-                Some(hy) => hy.ckv.get(il)?.as_deref(),
-                None => self.index.get(il)?.as_deref(),
+            #[cfg(feature = "provider-local-deepseek41")]
+            if let Some(hy) = &self.hyper {
+                return hy.ckv.get(il)?.as_deref();
             }
-        } else {
-            self.kv.get(il)?.as_deref()
+            #[cfg(feature = "provider-local-qwen4")]
+            return self.index.get(il)?.as_deref();
+            #[cfg(not(feature = "provider-local-qwen4"))]
+            return None;
         }
+        self.kv.get(il)?.as_deref()
     }
 
     /// See [`Model::export_rows`](super::super::Model::export_rows): the
@@ -160,9 +163,15 @@ impl Transformer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    )
+))]
 mod tests {
-    use super::super::hyper::pool_row;
+    use super::super::rowops::pool_row;
     use super::*;
     use crate::provider::local::model::paged::BLOCK_SIZE;
     use crate::provider::local::model::tiny::Lcg;

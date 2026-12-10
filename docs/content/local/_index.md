@@ -13,12 +13,12 @@ kicker = "Reference"
 <dt>In one line</dt>
 <dd>A language model, a GGUF file or a Hugging Face safetensors checkpoint, runs inside your program, on the CPU or a GPU. There is no server and no HTTP endpoint.</dd>
 <dt>You need</dt>
-<dd>Rust 1.100, a C compiler and the <code>provider-local</code> feature. A GPU needs <code>provider-local-vulkan</code>, <code>provider-local-metal</code>, <code>provider-local-cuda</code> or <code>provider-local-rocm</code> instead. Disk for the model file: 2.84 GB for the default.</dd>
+<dd>Rust 1.100, a C compiler and the <code>provider-local-download</code> feature (it turns on the core, <code>provider-local</code>, and fetches the model; the core alone needs no C compiler but only opens files already on disk or in the cache). A GPU adds <code>provider-local-vulkan</code>, <code>provider-local-metal</code>, <code>provider-local-cuda</code> or <code>provider-local-rocm</code>, for example <code>--features provider-local-vulkan,provider-local-download</code>. Disk for the model file: 2.84 GB for the default.</dd>
 <dt>Read this if</dt>
 <dd>You want a model that needs no external service, or you route requests through <code>ProviderEndpoint::Local</code>.</dd>
 </dl>
 
-`provider-local` runs a language model inside your own program. The model is a GGUF file, one file that holds the weights, the tokenizer and the chat template, or a Hugging Face safetensors checkpoint that CUCA converts once to a cached GGUF. See [Model files and downloads](@/local/model-sources.md). You load it from Rust, send it a request and read the reply as a stream.
+`provider-local` runs a language model inside your own program. The model is a GGUF file, one file that holds the weights, the tokenizer and the chat template, or a Hugging Face safetensors checkpoint that CUCA converts once to a cached GGUF (with the `provider-local-convert` feature). See [Model files and downloads](@/local/model-sources.md). You load it from Rust, send it a request and read the reply as a stream.
 
 The engine is written in Rust. It uses no llama.cpp and no FFI written by cuca. The [server](@/server/_index.md) runs the same engine behind an HTTP API.
 
@@ -82,12 +82,12 @@ You need:
 ### Step 1: add the crate
 
 ```bash,name=Runs the same on all three platforms
-cargo add cuca --path /path/to/cuca --features provider-local
+cargo add cuca --path /path/to/cuca --features provider-local-download
 cargo add tokio --features rt,macros
 cargo add tokio-stream
 ```
 
-Result: `Cargo.toml` lists `cuca` with the `provider-local` feature.
+Result: `Cargo.toml` lists `cuca` with the `provider-local-download` feature, which turns on `provider-local`.
 
 ### Step 2: build for your CPU
 
@@ -153,7 +153,7 @@ Result: the first run downloads the default preset, a 2.84 GB model file, into t
 The repository has the same program with flags. Run it from a checkout of the repository:
 
 ```bash,name=Runs the same on all three platforms
-cargo run --release --example local_model --features provider-local
+cargo run --release --example local_model --features provider-local-download
 ```
 
 ```text,name=What the example prints (numbers differ on your machine)
@@ -173,7 +173,7 @@ source "qwen3-0.6b-q8_0"
 ```
 
 ```bash,name=Runs the same on all three platforms
-cargo run --release --example local_model --features provider-local -- --config qwen.kdl
+cargo run --release --example local_model --features provider-local-download -- --config qwen.kdl
 ```
 
 Result: the example downloads the new file once, prints `loaded on cpu` and then the reply. `--prompt "Say hi"` changes the question. The other flags and every key of the file are on [Configuration](@/local/configuration.md).
@@ -192,7 +192,7 @@ Result: the example downloads the new file once, prints `loaded on cpu` and then
 
 | Fact | Value |
 |---|---|
-| Feature flag | `provider-local` (CPU) |
+| Feature flag | `provider-local` (CPU core)<br>`provider-local-download`, `-convert`, `-drafters`, `-distributed`, `-deepseek41`, `-qwen4`, or `-full` for all six |
 | GPU feature flags | `provider-local-vulkan`<br>`provider-local-metal`<br>`provider-local-cuda`<br>`provider-local-rocm` |
 | `ProviderEndpoint` variant | `Local` |
 | Base URL, route, auth header | none: there is no HTTP endpoint |
@@ -200,7 +200,7 @@ Result: the example downloads the new file once, prints `loaded on cpu` and then
 | Network use | the one-time model download from Hugging Face, nothing else |
 | Models per client | one; `UnifiedRequest::model` is not used for routing |
 
-Each GPU feature turns on `provider-local` and `provider-local-gpu`, the shared GPU engine, which picks no backend by itself. With the feature off, dispatching `ProviderEndpoint::Local` returns `CucaError::ProviderNotEnabled("provider-local")`.
+The core, `provider-local`, opens a GGUF file (a path, or a Hugging Face file already in the cache) and runs 17 of the 21 architectures as main models with plain decoding, batching, the prefix cache and tiered experts (DeepSeek-V4.1 and Qwen4 need their features, and the drafter architectures `gemma4-assistant` and `mistral4-eagle` need `provider-local-drafters`). The part features add downloads, checkpoint conversion, drafters, layer stages and K/V transfer, DeepSeek-V4.1 and Qwen4; a part whose feature is off fails `LocalModel::load` with `CucaError::Config` naming the feature. See [The feature matrix](@/reference/features.md). Each GPU feature turns on `provider-local` and `provider-local-gpu`, the shared GPU engine, which picks no backend by itself. With the feature off, dispatching `ProviderEndpoint::Local` returns `CucaError::ProviderNotEnabled("provider-local")`.
 
 There is no API key. The one credential is the optional Hugging Face token, `hf_token`, sent as a bearer token on downloads. It is anonymous when it is `None` or empty, and the pinned preset files download anonymously.
 

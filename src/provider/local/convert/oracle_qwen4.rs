@@ -12,8 +12,8 @@
 
 use std::path::PathBuf;
 
+use super::Role;
 use super::convert_set;
-use super::deepseek41::plan::Role;
 use super::hf::CheckpointDir;
 use super::safetensors::tests::temp_dir;
 use crate::provider::local::gguf::Content;

@@ -20,7 +20,7 @@
 //! ```sh
 //! # cuca-test.kdl: require_live #true; oracle { ref_dir ".omp/local-models/ref"; }
 //! RUSTFLAGS="-C target-cpu=native" cargo test --release --no-default-features \
-//!   --features provider-local --test provider_local_convert -- --test-threads=1 --nocapture
+//!   --features provider-local-full --test provider_local_convert -- --test-threads=1 --nocapture
 //! ```
 //!
 //! `oracle { convert_only "<substring>" }` restricts the run to the
@@ -44,7 +44,7 @@
 //! identical to this converter's). The comparison scripts live in
 //! `.omp/local-models/convert/` (gitignored).
 
-#![cfg(feature = "provider-local")]
+#![cfg(feature = "provider-local-full")]
 
 mod local_env;
 

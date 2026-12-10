@@ -33,18 +33,40 @@ use half::f16;
 use super::cpu::Transformer;
 use super::paged::Sizing;
 
+#[cfg(feature = "provider-local-deepseek41")]
 mod deepseek41;
+#[cfg(all(
+    feature = "provider-local-drafters",
+    feature = "provider-local-deepseek41"
+))]
 mod dspark;
+#[cfg(feature = "provider-local-drafters")]
 mod eagle;
+#[cfg(feature = "provider-local-qwen4")]
 pub(crate) mod qwen4;
-pub(crate) use deepseek41::{TinyDeepseek41, mxfp4_bytes, write_deepseek41};
+#[cfg(feature = "provider-local-deepseek41")]
+pub(crate) use deepseek41::{TinyDeepseek41, write_deepseek41};
+#[cfg(all(
+    feature = "provider-local-drafters",
+    feature = "provider-local-deepseek41"
+))]
 pub(crate) use dspark::{TinyDspark, write_tiny_dspark};
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) use eagle::{TinyEagle, write_tiny_eagle};
+#[cfg(feature = "provider-local-qwen4")]
 pub(crate) use qwen4::{TinyQwen4, write_qwen4};
 
 pub(crate) const VOCAB: usize = 16;
 pub(crate) const CONTEXT: usize = 32;
 pub(crate) const N_EMBD: usize = 64;
+
+/// The tiny `qwen4exp` model's `ple.eos_token_id`; the GPU drafter tests
+/// put it in their prompts too.
+#[cfg(any(
+    feature = "provider-local-qwen4",
+    all(feature = "provider-local-gpu", feature = "provider-local-drafters")
+))]
+pub(crate) const Q4_EOS: u32 = 1;
 
 /// Deterministic pseudo-random values in `[-scale, scale]`.
 pub(crate) struct Lcg(pub(crate) u64);
@@ -235,6 +257,36 @@ pub(crate) fn fix_scales(ty: GgufType, block: &mut [u8], pick: u32, base: f32) {
         GgufType::Nvfp4 => block[..4].iter_mut().for_each(|s| *s &= 0x1F),
         _ => {}
     }
+}
+
+/// MXFP4 blocks (17 bytes per 32 values: the E8M0 scale, then the nibbles of
+/// the first and second half) of `values`, whose length is a multiple of 32.
+pub(crate) fn mxfp4_bytes(values: &[f32]) -> Vec<u8> {
+    const GRID: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0];
+    let nearest = |v: f32| {
+        let m = GRID
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (v.abs() - a.1).abs().total_cmp(&(v.abs() - b.1).abs()))
+            .map_or(0, |(i, _)| i as u8);
+        if v < 0.0 && m != 0 { m | 8 } else { m }
+    };
+    let mut out = Vec::with_capacity(values.len() / 32 * 17);
+    for block in values.as_chunks::<32>().0 {
+        let amax = block.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let e = if amax > 0.0 {
+            ((amax.log2().floor() as i32) - 2 + 127).clamp(0, 254) as u8
+        } else {
+            0
+        };
+        let inv = 1.0 / crate::provider::local::model::quant::e8m0_half(e);
+        out.push(e);
+        let (lo, hi) = block.split_at(16);
+        for (a, b) in lo.iter().zip(hi) {
+            out.push(nearest(a * inv) | (nearest(b * inv) << 4));
+        }
+    }
+    out
 }
 
 /// `rows` rows of `cols` values of type `ty` as random but valid blocks (the
@@ -1376,6 +1428,7 @@ pub(crate) fn write_qwen35(s: &TinyQwen35) -> TinyModel {
 /// two layers (sliding, full) whose head dimensions (32 / 64) and single KV
 /// head match the target's caches, projections to and from the target's
 /// width of 64.
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) fn write_tiny_drafter() -> TinyModel {
     const N: usize = 32;
     const HEADS: usize = 2;
@@ -1454,6 +1507,7 @@ pub(crate) fn write_tiny_drafter() -> TinyModel {
 /// (the mask token is id 14) reading the outputs of the target layers
 /// `target_ids`.
 /// Code-bridge parameters of [`TinyDflash::dspine`].
+#[cfg(feature = "provider-local-drafters")]
 #[derive(Clone)]
 pub(crate) struct TinyDspine {
     pub(crate) vocab: usize,
@@ -1463,6 +1517,7 @@ pub(crate) struct TinyDspine {
     pub(crate) head_topk: usize,
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl TinyDspine {
     /// Default tiny DSpine dimensions for a target vocabulary size `vocab`.
     pub(crate) fn for_vocab(vocab: usize) -> Self {
@@ -1476,6 +1531,7 @@ impl TinyDspine {
     }
 }
 
+#[cfg(feature = "provider-local-drafters")]
 #[derive(Clone)]
 pub(crate) struct TinyDflash {
     pub(crate) layers: usize,
@@ -1500,6 +1556,7 @@ pub(crate) struct TinyDflash {
 }
 
 /// The DFlash 2 part of a [`TinyDflash`].
+#[cfg(feature = "provider-local-drafters")]
 #[derive(Clone)]
 pub(crate) struct TinyDflash2 {
     /// The target's vocabulary, which the selector's codebooks span.
@@ -1509,9 +1566,11 @@ pub(crate) struct TinyDflash2 {
     pub(crate) top_k: usize,
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl TinyDflash2 {
     /// A tiny selector over the `vocab` ids of a target, every id a
     /// candidate.
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) fn for_vocab(vocab: usize) -> Self {
         Self {
             vocab,
@@ -1522,6 +1581,7 @@ impl TinyDflash2 {
     }
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl Default for TinyDflash {
     fn default() -> Self {
         Self {
@@ -1539,14 +1599,20 @@ impl Default for TinyDflash {
     }
 }
 
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) const DFLASH_HEADS: usize = 4;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) const DFLASH_KV_HEADS: usize = 2;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) const DFLASH_HEAD_DIM: usize = 16;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) const DFLASH_FF: usize = 96;
 /// The mask token of a tiny DFlash drafter.
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) const DFLASH_MASK: u32 = 14;
 
 /// Write the drafter `s` describes.
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) fn write_tiny_dflash(s: &TinyDflash) -> TinyModel {
     let path = temp_path("dflash");
     let mut rng = Lcg(s.seed);

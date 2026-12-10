@@ -107,11 +107,13 @@ use super::super::draft_vocab::{DraftList, DraftRows, PREFIX_ROWS};
 use super::super::layout::{LayerLayout, name};
 use super::super::params::LayerSpec;
 use super::super::{candle_err, err};
+#[cfg(feature = "provider-local-qwen4")]
+use super::gated;
 use super::pairs::PairLog;
+#[cfg(feature = "provider-local-qwen4")]
 use super::qsa::{IndexAccess, IndexSlab};
 use super::{
-    AttnCall, Hidden, KvAccess, LayerWeights, Loader, Mixer, QMatMul, Transformer, gated,
-    load_layer, rms,
+    AttnCall, Hidden, KvAccess, LayerWeights, Loader, Mixer, QMatMul, Transformer, load_layer, rms,
 };
 use crate::error::CucaError;
 use crate::provider::local::DraftVocab;
@@ -121,6 +123,7 @@ enum HeadNorm {
     /// `nextn.shared_head_norm`.
     Rms(Tensor),
     /// The head site of a gated-residual model (`nextn.hc_head_*`).
+    #[cfg(feature = "provider-local-qwen4")]
     Gated(gated::Site),
 }
 
@@ -161,6 +164,7 @@ pub(crate) struct NextnHead {
     /// entry of pair `pairs[s]`; slots past `pairs.len()` are scratch.
     kv: (Tensor, Tensor),
     /// The index rows of a sparse-attention head block, one per slot.
+    #[cfg(feature = "provider-local-qwen4")]
     index: Option<Mutex<IndexSlab>>,
     /// The committed pairs and the tail; its capacity is the number of K/V
     /// slots.
@@ -210,6 +214,7 @@ impl NextnHead {
         Ok(Self {
             w: Arc::clone(&self.w),
             kv: (self.kv.0.zeros_like()?, self.kv.1.zeros_like()?),
+            #[cfg(feature = "provider-local-qwen4")]
             index: self
                 .w
                 .spec
@@ -223,10 +228,15 @@ impl NextnHead {
     /// The trunk rows the head reads when they are not the final-norm rows:
     /// the residual stream of a gated-residual model.
     pub(crate) fn features(&self) -> Option<Hidden> {
-        matches!(self.w.out, HeadNorm::Gated(_)).then_some(Hidden::Residual)
+        #[cfg(feature = "provider-local-qwen4")]
+        let gated = matches!(self.w.out, HeadNorm::Gated(_));
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let gated = false;
+        gated.then_some(Hidden::Residual)
     }
 
     /// The index rows of the head's cache, when its block attends sparsely.
+    #[cfg(feature = "provider-local-qwen4")]
     fn index_access(&self) -> Option<IndexAccess<'_>> {
         self.index.as_ref().map(IndexAccess::Slab)
     }
@@ -316,6 +326,7 @@ impl Transformer {
         let eh_proj = loader.matmul(&blk(name::NEXTN_EH_PROJ), &[n_embd, 2 * n_embd])?;
         let enorm = loader.vector(&blk(name::NEXTN_ENORM), n_embd)?;
         let hnorm = loader.vector(&blk(name::NEXTN_HNORM), width)?;
+        #[cfg(feature = "provider-local-qwen4")]
         let out = if gated {
             HeadNorm::Gated(gated::load_head_site(
                 &mut loader,
@@ -329,6 +340,8 @@ impl Transformer {
         } else {
             HeadNorm::Rms(loader.vector(&blk(name::NEXTN_SHARED_HEAD_NORM), n_embd)?)
         };
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let out = HeadNorm::Rms(loader.vector(&blk(name::NEXTN_SHARED_HEAD_NORM), n_embd)?);
         let capacity = self.context_length;
         let shape = (1, spec.n_kv_head, capacity, spec.head_dim);
         let zeros = || Tensor::zeros(shape, DType::F32, &Device::Cpu).map_err(candle_err);
@@ -354,6 +367,7 @@ impl Transformer {
             rows: w.fresh_rows(),
             w,
             kv: (zeros()?, zeros()?),
+            #[cfg(feature = "provider-local-qwen4")]
             index: spec.qsa.map(|q| Mutex::new(IndexSlab::new(capacity, &q))),
             log: PairLog::new(capacity),
         })
@@ -440,6 +454,7 @@ impl Transformer {
         let spec = &head.w.spec;
         let m = emb.len() / self.hp.n_embd;
         let x = self.head_input(head, emb, hidden)?;
+        #[cfg(feature = "provider-local-qwen4")]
         let h = match (&head.w.block.gated, &head.w.block.attn_norm) {
             (Some(g), _) => {
                 let gs = self
@@ -451,6 +466,11 @@ impl Transformer {
             (None, Some(w)) => rms(&x, w, self.hp.eps as f32)?,
             (None, None) => x.clone(),
         };
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let h = match &head.w.block.attn_norm {
+            Some(w) => rms(&x, w, self.hp.eps as f32)?,
+            None => x.clone(),
+        };
         let (k, v) = aw.project_kv(&h, spec.n_head, spec.n_kv_head, spec.head_dim)?;
         let call = AttnCall {
             spec,
@@ -459,10 +479,12 @@ impl Transformer {
             rope_start: first + 1,
             t: m,
             kv: KvAccess::Slab(&head.kv),
+            #[cfg(feature = "provider-local-qwen4")]
             index: head.index_access(),
         };
         let calls = std::slice::from_ref(&call);
         self.store_kv(calls, aw, &k, &v)?;
+        #[cfg(feature = "provider-local-qwen4")]
         if let Some(ix) = &aw.indexer {
             self.index_rows(calls, ix, &h)?;
         }
@@ -564,9 +586,22 @@ impl Transformer {
             rope_start: j + 1,
             t: 1,
             kv: KvAccess::Slab(&head.kv),
+            #[cfg(feature = "provider-local-qwen4")]
             index: head.index_access(),
         };
         let attend = |h: &Tensor| self.attention_in(std::slice::from_ref(&call), aw, h);
+        // A plain head: the next step reads the normed row, as the trunk's.
+        let plain = |w: &Tensor| -> candle_core::Result<(Tensor, Tensor)> {
+            let y = self.block(&head.w.block, &x, None, 1, attend)?;
+            let normed = rms(&y, w, self.hp.eps as f32)?;
+            Ok((normed.clone(), normed))
+        };
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let (y, normed) = {
+            let HeadNorm::Rms(w) = &head.w.out;
+            plain(w)?
+        };
+        #[cfg(feature = "provider-local-qwen4")]
         let (y, normed) = match (&head.w.block.gated, &head.w.out) {
             (Some(g), HeadNorm::Gated(site)) => {
                 let gs = self
@@ -578,12 +613,7 @@ impl Transformer {
                 // The next step reads the block's residual stream.
                 (y, normed)
             }
-            (_, HeadNorm::Rms(w)) => {
-                let y = self.block(&head.w.block, &x, None, 1, attend)?;
-                let normed = rms(&y, w, self.hp.eps as f32)?;
-                // The next step reads the normed row, as the trunk's.
-                (normed.clone(), normed)
-            }
+            (_, HeadNorm::Rms(w)) => plain(w)?,
             (None, HeadNorm::Gated(_)) => {
                 return Err(candle_core::Error::msg("a head site without block sites"));
             }

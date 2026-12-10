@@ -56,7 +56,8 @@ use bytes::Bytes;
 
 use super::Engine;
 use crate::error::CucaError;
-use crate::provider::local::model::cpu::dflash;
+#[cfg(feature = "provider-local-drafters")]
+use crate::provider::local::model::arch::DFLASH_ARCH;
 use crate::provider::local::model::err as local_err;
 use crate::provider::local::model::params::Hparams;
 use crate::provider::local::model::split::{LayerRange, StageOut, legal_cuts};
@@ -137,6 +138,8 @@ pub(super) fn check_stages(
     config: &LocalModelConfig,
     drafter_arch: &str,
 ) -> Result<(), CucaError> {
+    #[cfg(not(feature = "provider-local-drafters"))]
+    let _ = drafter_arch;
     let (arch, n) = (hp.arch.name(), hp.n_layer);
     let mut boundaries = Vec::new();
     if let Some(StageRange { first, layers }) = config.stage {
@@ -162,7 +165,8 @@ pub(super) fn check_stages(
             at += stage.layers;
             boundaries.push(at);
         }
-        if drafter_arch == dflash::ARCH {
+        #[cfg(feature = "provider-local-drafters")]
+        if drafter_arch == DFLASH_ARCH {
             return Err(CucaError::Config(
                 "the dflash drafter reads the hidden rows of several layers of the target, and a stage call returns none of a worker's: it cannot be combined with `remote_stage`"
                     .into(),

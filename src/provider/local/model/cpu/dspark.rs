@@ -56,7 +56,7 @@ use crate::provider::local::gguf;
 
 use super::super::arch::Arch;
 use super::super::csa::{HyperSpec, MoeExt, read_hyper, read_moe_ext};
-use super::super::hc::{collapse, dot};
+use super::super::hc::collapse;
 use super::super::kvquant;
 use super::super::layout::{name, tensor_info};
 use super::super::params::{Keys, Metadata, MoeSpec, value_usize};
@@ -66,8 +66,9 @@ use super::super::rope::{RopeKind, RopeSpec};
 use super::super::{candle_err, err, meta_err};
 use super::dflash::array_usize;
 use super::hyper::{
-    HcLayer, Rope, grouped_out, mm, qdq_disabled, rms_row, row_groups, sink_softmax, start_streams,
+    HcLayer, Rope, grouped_out, qdq_disabled, row_groups, sink_softmax, start_streams,
 };
+use super::rowops::{dot, mm, rms_row};
 use super::{
     CpuExpert, FfnWeights, LayerSet, Loader, QMatMul, RouterExt, SharedExpert, Transformer,
 };
@@ -75,14 +76,8 @@ use crate::error::CucaError;
 use candle_core::{Device, Tensor};
 
 /// `general.architecture` of the file: the DFlash name, told apart by
-/// [`is_dspark`].
-const PREFIX: &str = super::dflash::ARCH;
-
-/// Whether `md` describes a DSpark drafter (a `dflash` file with
-/// hyper-connection streams) rather than a plain DFlash one.
-pub(crate) fn is_dspark(md: &Metadata) -> bool {
-    md.contains_key(&format!("{PREFIX}.hyper_connection.count"))
-}
+/// [`super::dflash::is_dspark`].
+const PREFIX: &str = super::super::arch::DFLASH_ARCH;
 
 /// What the `dflash.*` metadata says.
 #[derive(Debug, Clone)]

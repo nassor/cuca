@@ -45,7 +45,7 @@ device "vulkan"
 ### 3. Run it
 
 ```bash,name=Runs the same on all three platforms
-cargo run --release --example local_model --features provider-local-vulkan -- --config vulkan.kdl
+cargo run --release --example local_model --features provider-local-vulkan,provider-local-download -- --config vulkan.kdl
 ```
 
 The example prints the load time, the device and the adapter it resolved to on stderr, then streams the reply:
@@ -70,7 +70,7 @@ The first request is slow. The GPU compiles and tunes its kernels (small GPU pro
 
 The same model and API as on the CPU. Only the device changes:
 
-```rust,name=Running on a GPU (provider-local-vulkan)
+```rust,name=Running on a GPU (provider-local-vulkan, provider-local-download)
 use cuca::{GpuAdapter, LocalDevice, LocalModel, LocalModelConfig};
 
 #[tokio::main(flavor = "current_thread")]
@@ -224,7 +224,7 @@ $env:PATH = "$dll;" + $env:PATH
 $env:HIP_PATH = $dll
 $env:HIP_DEVICE_LIB_PATH = "C:\TheRock\build\lib\llvm\amdgcn\bitcode"
 $env:RUSTFLAGS = "-C target-cpu=native"
-cargo run --release --no-default-features --features provider-local-rocm --example local_model -- --config rocm.kdl --prompt "Explain in two sentences what a mixture of experts model is." --thinking off
+cargo run --release --no-default-features --features provider-local-rocm,provider-local-download --example local_model -- --config rocm.kdl --prompt "Explain in two sentences what a mixture of experts model is." --thinking off
 ```
 
 The run prints `loaded on rocm:1` and then the reply. The `$env:` values last for one shell, so set them again in a new one.

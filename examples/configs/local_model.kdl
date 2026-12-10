@@ -1,6 +1,6 @@
 // A `LocalModelConfig` for the `local_model` example. Run it with:
 //
-//   cargo run --release --example local_model --features provider-local -- --config examples/configs/local_model.kdl --prompt "Say hi"
+//   cargo run --release --example local_model --features provider-local-download -- --config examples/configs/local_model.kdl --prompt "Say hi"
 //
 // Every key is a field of `cuca::LocalModelConfig`; only `source` is active,
 // the others show the syntax and are commented out.

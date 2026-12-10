@@ -12,7 +12,7 @@ weight = 9
 <dt>In one line</dt>
 <dd>A small drafter guesses the next few tokens and the main model (the target) checks them all in one pass. At temperature 0 the text is the same as without a drafter, and decoding can be faster.</dd>
 <dt>You need</dt>
-<dd>The <code>provider-local</code> feature, and a drafter that fits your model: a preset, a checkpoint source or a prediction head inside the model file.</dd>
+<dd>The <code>provider-local-drafters</code> feature (plus <code>provider-local-download</code> for a preset not yet in the cache, <code>provider-local-convert</code> for a checkpoint), and a drafter that fits your model: a preset, a checkpoint source or a prediction head inside the model file.</dd>
 <dt>Read this if</dt>
 <dd>You run one request at a time on the CPU and want faster decoding, or you need the pairings, the errors and the measured speedups.</dd>
 </dl>
@@ -80,7 +80,7 @@ Speculation pays when the target is limited by reading its weights, which is the
 
 ## Turn it on
 
-This pairs Gemma 4 E2B with its 170 MB assistant drafter on the CPU. The drafter downloads on the first run, like a model.
+This pairs Gemma 4 E2B with its 170 MB assistant drafter on the CPU. The drafter downloads on the first run, like a model. Drafting needs the `provider-local-drafters` feature; without it, `drafter` fails the load with `` `drafter` requires the `provider-local-drafters` cargo feature ``. A Qwen 4 target or `draft_vocab "qwen4"` also needs `provider-local-qwen4`, and the DSpark drafter `provider-local-deepseek41`; a layer-stage chain needs `provider-local-distributed`.
 
 ```kdl,name=gemma4-drafter.kdl
 source "gemma4-e2b-q4_0"
@@ -89,12 +89,12 @@ draft_tokens 5
 ```
 
 ```bash,name=Linux and macOS: the example with a drafter
-RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local -- --config gemma4-drafter.kdl
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local-download,provider-local-drafters -- --config gemma4-drafter.kdl
 ```
 
 ```powershell,name=Windows (PowerShell): the example with a drafter
 $env:RUSTFLAGS = "-C target-cpu=native"
-cargo run --release --example local_model --features provider-local -- --config gemma4-drafter.kdl
+cargo run --release --example local_model --features provider-local-download,provider-local-drafters -- --config gemma4-drafter.kdl
 ```
 
 After the reply, the example prints the draft counters on stderr:
@@ -107,7 +107,7 @@ The line is missing when no round drafted a token. The governor (see below) turn
 
 In Rust, set `drafter` and `draft_tokens` in `LocalModelConfig`:
 
-```rust,name=A Gemma 4 target with its drafter (provider-local)
+```rust,name=A Gemma 4 target with its drafter (provider-local-download, provider-local-drafters)
 use cuca::{LocalModel, LocalModelConfig, ModelSource};
 
 #[tokio::main(flavor = "current_thread")]

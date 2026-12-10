@@ -105,7 +105,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::provider::local::gguf::{self, Value};
 use candle_core::{Device, Tensor};
 
-use super::super::arch::Act;
+use super::super::arch::{Act, DFLASH_ARCH};
 use super::super::csa::array_of;
 use super::super::dflash2::{
     Dflash2Spec, Ranked, SELECTOR_PROJ, Selector, SelectorInputs, conv_base_name, conv_name,
@@ -118,9 +118,6 @@ use super::super::{candle_err, err, meta_err};
 use super::{FfnWeights, GateUp, LayerSet, Loader, QMatMul, Transformer, apply_rope, attend, rms};
 use crate::error::CucaError;
 use crate::provider::local::DraftVocab;
-
-/// `general.architecture` of a DFlash drafter file (llama.cpp's name).
-pub(crate) const ARCH: &str = "dflash";
 
 /// `fc.weight`: the projection of the concatenated target features.
 pub(crate) const FC: &str = "fc.weight";
@@ -176,12 +173,19 @@ pub(super) fn array_usize(md: &Metadata, key: &str) -> Result<Option<Vec<usize>>
     array_of(md.get(key), key, "not an unsigned integer", value_usize)
 }
 
+/// Whether `md` describes a DSpark drafter (a `dflash` file with
+/// hyper-connection streams) rather than a plain DFlash one.
+pub(crate) fn is_dspark(md: &Metadata) -> bool {
+    md.contains_key(&format!("{DFLASH_ARCH}.hyper_connection.count"))
+}
+
 /// Whether `md` describes a DFlash drafter this engine runs (the converter
 /// checks the metadata it writes with it).
 ///
 /// # Errors
 ///
 /// [`CucaError::Provider`] naming the key or the inconsistency.
+#[cfg(any(test, feature = "provider-local-convert"))]
 pub(crate) fn check_metadata(md: &Metadata) -> Result<(), CucaError> {
     read_geometry(md).map(|_| ())
 }
@@ -192,7 +196,7 @@ pub(crate) fn check_metadata(md: &Metadata) -> Result<(), CucaError> {
 ///
 /// As [`check_metadata`].
 pub(crate) fn read_geometry(md: &Metadata) -> Result<Geometry, CucaError> {
-    let k = Keys::new(md, ARCH);
+    let k = Keys::new(md, DFLASH_ARCH);
     let n_layer = k.usize("block_count")?;
     let n_embd = k.usize("embedding_length")?;
     let dflash2 = super::super::dflash2::read_spec(&k, n_embd)?;
@@ -221,11 +225,11 @@ pub(crate) fn read_geometry(md: &Metadata) -> Result<Geometry, CucaError> {
         || block_size < 2
     {
         return Err(err(format!(
-            "`{ARCH}` metadata: inconsistent geometry ({n_layer} layers, {n_head} heads over {n_kv_head} KV heads of {head_dim}, {rope_dims} rotated, blocks of {block_size})"
+            "`{DFLASH_ARCH}` metadata: inconsistent geometry ({n_layer} layers, {n_head} heads over {n_kv_head} KV heads of {head_dim}, {rope_dims} rotated, blocks of {block_size})"
         )));
     }
 
-    let target_key = format!("{ARCH}.target_layers");
+    let target_key = format!("{DFLASH_ARCH}.target_layers");
     let inputs = array_usize(md, &target_key)?
         .ok_or_else(|| meta_err(&target_key, "missing: the drafter needs its target layers"))?;
     // llama.cpp's entries are the layers whose *input* feeds the drafter.
@@ -248,12 +252,12 @@ pub(crate) fn read_geometry(md: &Metadata) -> Result<Geometry, CucaError> {
         None => vec![None; n_layer],
         Some(0) => {
             return Err(meta_err(
-                &format!("{ARCH}.attention.sliding_window"),
+                &format!("{DFLASH_ARCH}.attention.sliding_window"),
                 "a window of 0 tokens",
             ));
         }
         Some(w) => {
-            let key = format!("{ARCH}.attention.sliding_window_pattern");
+            let key = format!("{DFLASH_ARCH}.attention.sliding_window_pattern");
             match md.get(&key) {
                 None => vec![Some(w); n_layer],
                 Some(Value::Array(items)) if items.len() == n_layer => items
@@ -471,7 +475,10 @@ impl DflashNet {
     /// # Errors
     ///
     /// As [`DflashNet::open`].
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(feature = "provider-local-convert", feature = "provider-local-gpu")
+    ))]
     pub(crate) fn open_dequantized(
         content: &gguf::Content,
         target: &Transformer,
@@ -954,7 +961,11 @@ impl DflashNet {
 
     /// [`DflashNet::selector_rows`] of a draft of `k` tokens after `first`
     /// (tests: the GPU drafter's inputs are compared with these).
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "provider-local-qwen4",
+        any(feature = "provider-local-convert", feature = "provider-local-gpu")
+    ))]
     pub(crate) fn selector_inputs(
         &self,
         target: &Transformer,

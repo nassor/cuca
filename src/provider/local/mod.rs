@@ -259,27 +259,37 @@
 //! llama.cpp and 1.5x/1.8x on Apple M4/M5 Max (the Muse Glimmer assistant's
 //! model card).
 
+mod cache;
 mod chat;
 mod config_de;
+#[cfg(feature = "provider-local-convert")]
 mod convert;
+#[cfg(feature = "provider-local-download")]
 mod download;
 // The server's tests build ready models from its fixtures.
 pub(crate) mod engine;
 mod gguf;
+#[cfg(feature = "provider-local-distributed")]
 mod kv;
+#[cfg(feature = "provider-local-distributed")]
 pub(crate) mod kvframe;
 mod lifecycle;
 mod model;
 mod output;
 mod sampler;
 mod sampling;
+#[cfg(feature = "provider-local-distributed")]
 pub(crate) mod stageframe;
+#[cfg(feature = "provider-local-distributed")]
 mod stagestream;
 mod tokenizer;
+#[cfg(feature = "provider-local-distributed")]
 pub use kv::{KvExport, KvImport};
+#[cfg(feature = "provider-local-distributed")]
 pub use stagestream::{
     MAX_STAGE_FRAME_BYTES, MAX_STAGE_STREAMS, STAGE_STREAM_UPGRADE, StageStreamSlot,
 };
+#[cfg(feature = "provider-local-distributed")]
 pub(crate) mod wire;
 
 use std::fmt;
@@ -295,7 +305,8 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use self::chat::{ChatFormat, ChatTemplate, chat_prompt};
-use self::lifecycle::{ENGINE_STOP_WAIT, EngineLife, EngineStop, LoadGuard, SignalOnDrop};
+use self::lifecycle::{EngineLife, EngineStop, LoadGuard, SignalOnDrop};
+#[cfg(feature = "provider-local-distributed")]
 pub use self::model::chain::StageStats;
 pub use self::model::engram_io::EngramStats;
 pub use self::model::tier::{ExpertHeat, ExpertTierStats};
@@ -330,6 +341,7 @@ const MAX_STEP_TOKENS: usize = 8192;
 /// Largest accepted [`LocalModelConfig::draft_tokens`].
 pub(crate) const MAX_DRAFT_TOKENS: usize = 16;
 /// Connect timeout of the one-off download client.
+#[cfg(feature = "provider-local-download")]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One entry of the verified preset table, see [`ModelSource::PRESETS`].
@@ -1288,6 +1300,19 @@ pub(crate) fn device_unavailable(device: LocalDevice) -> Option<CucaError> {
     })
 }
 
+/// The [`CucaError::Config`] for a part of the engine whose cargo feature is off.
+#[cfg(not(all(
+    feature = "provider-local-download",
+    feature = "provider-local-convert",
+    feature = "provider-local-drafters",
+    feature = "provider-local-distributed",
+    feature = "provider-local-deepseek41",
+    feature = "provider-local-qwen4",
+)))]
+pub(crate) fn feature_off(what: &str, feature: &str) -> CucaError {
+    CucaError::Config(format!("{what} requires the `{feature}` cargo feature"))
+}
+
 /// Parses `cpu`, `vulkan[:<n>|:integrated:<n>]`, `metal[:<n>|:integrated:<n>]`,
 /// `cuda[:<n>]` or `rocm[:<n>]`, ASCII case-insensitive; see [`LocalDevice`].
 impl std::str::FromStr for LocalDevice {
@@ -1338,7 +1363,16 @@ pub struct DownloadProgress {
 ///
 /// It runs on the engine thread during [`LocalModel::load`]; keep it cheap.
 #[derive(Clone)]
-pub struct DownloadProgressCallback(Arc<dyn Fn(DownloadProgress) + Send + Sync>);
+pub struct DownloadProgressCallback(
+    #[cfg_attr(
+        not(any(
+            feature = "provider-local-download",
+            feature = "provider-local-convert"
+        )),
+        expect(dead_code, reason = "only downloads and conversions report progress")
+    )]
+    Arc<dyn Fn(DownloadProgress) + Send + Sync>,
+);
 
 impl DownloadProgressCallback {
     /// Wrap `f` as a progress callback.
@@ -1493,6 +1527,7 @@ impl WeightQuant {
 
     /// Whether each tensor's type is chosen by llama.cpp's mixing rules (the
     /// K-quant file types) rather than being one type for every matrix.
+    #[cfg(feature = "provider-local-convert")]
     pub(crate) fn is_mixed(self) -> bool {
         matches!(self, Self::Q4KS | Self::Q4KM | Self::Q5KM | Self::Q6K)
     }
@@ -1869,9 +1904,11 @@ pub struct StageRange {
 /// [`StageReply::compute`]); the coordinator subtracts it from the call's
 /// wall time to get the network share ([`StageStats`]). Optional: a worker
 /// that omits it counts as zero compute.
+#[cfg(feature = "provider-local-distributed")]
 pub const STAGE_COMPUTE_HEADER: &str = "x-cuca-stage-compute-ns";
 
 /// A layer-stage worker's answer to one frame, see [`LocalModel::stage_call`].
+#[cfg(feature = "provider-local-distributed")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StageReply {
@@ -2142,6 +2179,7 @@ struct LocalModelInner {
     engram: Option<Arc<model::engram_io::EngramCounters>>,
     /// The remote stages' call counters with their names (empty unless the
     /// model coordinates layer stages), see [`LocalModel::stage_stats`].
+    #[cfg(feature = "provider-local-distributed")]
     stages: Vec<(String, Arc<model::chain::StageCounters>)>,
     /// Layers on the GPU and in all when the model runs split over the CPU
     /// and the GPU ([`LocalModelConfig::gpu_layers`]).
@@ -2151,13 +2189,17 @@ struct LocalModelInner {
     /// Size of the GGUF file, see [`LocalModel::weights_file_bytes`].
     file_bytes: u64,
     /// See [`LocalModel::fingerprint`].
+    #[cfg(feature = "provider-local-distributed")]
     fingerprint: u64,
     /// See [`LocalModel::imports_kv`].
+    #[cfg(feature = "provider-local-distributed")]
     imports_kv: bool,
     /// See [`LocalModel::is_stage`].
+    #[cfg(feature = "provider-local-distributed")]
     is_stage: bool,
     /// Frame streams the worker serves now, see
     /// [`LocalModel::reserve_stage_stream`].
+    #[cfg(feature = "provider-local-distributed")]
     stage_streams: Arc<std::sync::atomic::AtomicUsize>,
     /// Waits for the engine thread when the last clone drops. Keep it the last
     /// field: fields drop in declaration order, so `jobs` (declared first) has
@@ -2533,6 +2575,7 @@ impl LocalModel {
     /// time, the compute time the worker reported, and bytes, cumulative
     /// since load (see [`StageStats`]). Empty unless the model coordinates
     /// layer stages.
+    #[cfg(feature = "provider-local-distributed")]
     pub fn stage_stats(&self) -> Vec<StageStats> {
         self.inner
             .stages
@@ -2555,7 +2598,9 @@ impl LocalModel {
     /// `context_length`, non-finite `temperature`, `top_p` outside `(0, 1]`,
     /// a [`LocalDevice`] whose cargo feature is not enabled, an
     /// [`ExpertPlacement::Tiered`] whose budgets do not fit the device or the
-    /// model, or that is set on a model without experts);
+    /// model, or that is set on a model without experts; a download, a
+    /// checkpoint source, a drafter, a layer stage, `kv_export`, or a preset
+    /// or architecture whose cargo feature is not enabled);
     /// [`CucaError::Io`] when the file is missing or unreadable or the thread
     /// cannot start; [`CucaError::Transport`] and [`CucaError::Http`] for
     /// download failures; [`CucaError::Provider`] for an unsupported or
@@ -2571,6 +2616,7 @@ impl LocalModel {
         let uses_device = config.device != LocalDevice::Cpu || !config.shards.is_empty();
         Self::start(stats, move |life| {
             let path = resolve_model_path(&config, &config.source)?;
+            #[cfg(feature = "provider-local-drafters")]
             let drafter = match &config.drafter {
                 None => None,
                 Some(DrafterSource::File(source)) => Some(engine::ResolvedDrafter::File(
@@ -2578,6 +2624,9 @@ impl LocalModel {
                 )),
                 Some(DrafterSource::InTrunk) => Some(engine::ResolvedDrafter::InTrunk),
             };
+            // `validate` refused a drafter.
+            #[cfg(not(feature = "provider-local-drafters"))]
+            let drafter: Option<engine::ResolvedDrafter> = None;
             let chat_template = resolve_chat_template(&config)?;
             // A caller that went away during the download or the conversion
             // (a shutdown) is not worth a device: stop before it is touched.
@@ -2651,9 +2700,13 @@ impl LocalModel {
                                 context_length: engine.context_length(),
                                 kv_cache_bytes: engine.kv_cache_bytes(),
                                 file_bytes: engine.file_bytes(),
+                                #[cfg(feature = "provider-local-distributed")]
                                 fingerprint: engine.fingerprint(),
+                                #[cfg(feature = "provider-local-distributed")]
                                 imports_kv: engine.imports_kv(),
+                                #[cfg(feature = "provider-local-distributed")]
                                 is_stage: engine.is_stage(),
+                                #[cfg(feature = "provider-local-distributed")]
                                 stage_streams: Arc::default(),
                                 _stop: EngineStop(Arc::clone(&thread_life)),
                                 sampling: engine.sampling().config(),
@@ -2661,6 +2714,7 @@ impl LocalModel {
                                 serving: engine.serving_counters(),
                                 tiers: engine.expert_tiers(),
                                 engram: engine.engram_counters(),
+                                #[cfg(feature = "provider-local-distributed")]
                                 stages: engine.stage_counters(),
                                 layer_split: engine.layer_split(),
                                 gpus: engine.gpus().to_vec(),
@@ -2729,12 +2783,21 @@ fn check_top_p(name: &str, top_p: f32) -> Result<(), CucaError> {
 
 /// Reject configurations the engine cannot honor, before any thread starts.
 fn validate(config: &LocalModelConfig) -> Result<(), CucaError> {
+    #[cfg(not(all(
+        feature = "provider-local-distributed",
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    )))]
+    validate_features(config)?;
     if config.context_length == Some(0) {
         return Err(invalid("context_length must be at least 1"));
     }
+    #[cfg(feature = "provider-local-distributed")]
     validate_kv_export(config)?;
     validate_shards(config)?;
     validate_gpu_layers(config)?;
+    #[cfg(feature = "provider-local-distributed")]
     validate_stages(config)?;
     validate_batching(&config.batching)?;
     if let Some(temperature) = config.sampling.temperature {
@@ -2749,6 +2812,58 @@ fn validate(config: &LocalModelConfig) -> Result<(), CucaError> {
     validate_drafter(config)?;
     validate_experts(config)?;
     config.engram.validate()
+}
+
+/// Refuses configuration that selects a part this build lacks.
+#[cfg(not(all(
+    feature = "provider-local-distributed",
+    feature = "provider-local-drafters",
+    feature = "provider-local-deepseek41",
+    feature = "provider-local-qwen4"
+)))]
+fn validate_features(config: &LocalModelConfig) -> Result<(), CucaError> {
+    #[cfg(not(feature = "provider-local-distributed"))]
+    {
+        if config.kv_export.is_some() {
+            return Err(feature_off("`kv_export`", "provider-local-distributed"));
+        }
+        if config.stage.is_some() || !config.remote_stages.is_empty() {
+            return Err(feature_off(
+                "a layer stage (`stage`, `remote_stage`)",
+                "provider-local-distributed",
+            ));
+        }
+    }
+    #[cfg(not(feature = "provider-local-drafters"))]
+    {
+        if config.drafter.is_some() {
+            return Err(feature_off("`drafter`", "provider-local-drafters"));
+        }
+    }
+    // A preset of a compiled-out architecture, refused before any download.
+    #[cfg(not(all(
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    )))]
+    {
+        if let ModelSource::HuggingFace {
+            repo,
+            revision,
+            file,
+            ..
+        } = &config.source
+            && let Some(preset) = ModelSource::PRESETS
+                .iter()
+                .find(|p| p.repo == repo && p.revision == revision && p.file == file)
+            && let Some(feature) = model::arch::missing_feature(preset.architecture)
+        {
+            return Err(feature_off(
+                &format!("architecture `{}`", preset.architecture),
+                feature,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Tensor parallelism: every device a GPU of one backend, no drafter, resident
@@ -2807,11 +2922,14 @@ fn validate_gpu_layers(config: &LocalModelConfig) -> Result<(), CucaError> {
 }
 
 /// The most remote stages one coordinator chains.
+#[cfg(feature = "provider-local-distributed")]
 const MAX_REMOTE_STAGES: usize = 16;
 /// The most K/V exports a model serves at once.
+#[cfg(feature = "provider-local-distributed")]
 const MAX_KV_EXPORTS: usize = 16;
 
 /// K/V export: a bounded number of leases, not with tensor parallelism.
+#[cfg(feature = "provider-local-distributed")]
 fn validate_kv_export(config: &LocalModelConfig) -> Result<(), CucaError> {
     let Some(export) = &config.kv_export else {
         return Ok(());
@@ -2834,6 +2952,7 @@ fn validate_kv_export(config: &LocalModelConfig) -> Result<(), CucaError> {
 /// none of tensor parallelism, layer offload, K/V export or a drafter that
 /// would need the layers on one machine. What depends on the model's
 /// hyperparameters is checked when the file is read.
+#[cfg(feature = "provider-local-distributed")]
 fn validate_stages(config: &LocalModelConfig) -> Result<(), CucaError> {
     if config.stage.is_none() && config.remote_stages.is_empty() {
         return Ok(());
@@ -2961,12 +3080,13 @@ fn validate_experts(config: &LocalModelConfig) -> Result<(), CucaError> {
 
 /// The cache directory: [`LocalModelConfig::cache_dir`], else the platform's.
 fn cache_root(config: &LocalModelConfig) -> Result<PathBuf, CucaError> {
-    download::resolve_cache_dir(config.cache_dir.as_deref())
+    cache::resolve_cache_dir(config.cache_dir.as_deref())
 }
 
 /// A private current-thread runtime and HTTP client for one download. Drop
 /// both before returning to the engine loop, which blocks on a channel and
 /// must not do so inside a runtime.
+#[cfg(feature = "provider-local-download")]
 fn download_runtime() -> Result<(tokio::runtime::Runtime, reqwest::Client), CucaError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2978,7 +3098,7 @@ fn download_runtime() -> Result<(tokio::runtime::Runtime, reqwest::Client), Cuca
 }
 
 /// Make sure `path` holds the verified `file` of `repo` at `revision`,
-/// downloading it when absent.
+/// downloading it when absent (a download needs `provider-local-download`).
 fn ensure_file(
     config: &LocalModelConfig,
     repo: &str,
@@ -2990,18 +3110,29 @@ fn ensure_file(
     if path.exists() {
         return Ok(());
     }
-    let (runtime, client) = download_runtime()?;
-    runtime.block_on(download::ensure_downloaded(
-        &client,
-        download::HF_ENDPOINT,
-        repo,
-        revision,
-        file,
-        sha256,
-        path,
-        hf_token(config),
-        config.on_download_progress.as_ref(),
-    ))
+    #[cfg(feature = "provider-local-download")]
+    {
+        let (runtime, client) = download_runtime()?;
+        runtime.block_on(download::ensure_downloaded(
+            &client,
+            download::HF_ENDPOINT,
+            repo,
+            revision,
+            file,
+            sha256,
+            path,
+            hf_token(config),
+            config.on_download_progress.as_ref(),
+        ))
+    }
+    #[cfg(not(feature = "provider-local-download"))]
+    {
+        let _ = (config, repo, revision, file, sha256);
+        Err(feature_off(
+            "a Hugging Face download",
+            "provider-local-download",
+        ))
+    }
 }
 
 /// The GGUF path for `source`, downloading (and, for a checkpoint,
@@ -3013,29 +3144,40 @@ fn ensure_file(
 /// inside a runtime. A checkpoint ([`ModelSource::Checkpoint`],
 /// [`ModelSource::Dir`]) is converted to
 /// `<cache>/converted/.../model-<quant>.gguf` once; an existing result is
-/// reused without touching the network or the shards.
+/// reused without touching the network or the shards. A checkpoint needs
+/// `provider-local-convert`, a download `provider-local-download`.
 fn resolve_model_path(
     config: &LocalModelConfig,
     source: &ModelSource,
 ) -> Result<PathBuf, CucaError> {
-    resolve_role_path(config, source, convert::Role::Main)
+    resolve_role_path(config, source, false)
 }
 
 /// [`resolve_model_path`] for a drafter: a checkpoint source that is also the
 /// target's (DeepSeek-V4.1's DSpark stages live in the target's checkpoint)
 /// converts to the drafter's own file.
+#[cfg(feature = "provider-local-drafters")]
 fn resolve_drafter_path(
     config: &LocalModelConfig,
     source: &ModelSource,
 ) -> Result<PathBuf, CucaError> {
-    resolve_role_path(config, source, convert::Role::Drafter)
+    resolve_role_path(config, source, true)
 }
 
+/// [`resolve_model_path`] for the main model, or a `drafter`.
 fn resolve_role_path(
     config: &LocalModelConfig,
     source: &ModelSource,
-    role: convert::Role,
+    drafter: bool,
 ) -> Result<PathBuf, CucaError> {
+    #[cfg(feature = "provider-local-convert")]
+    let role = if drafter {
+        convert::Role::Drafter
+    } else {
+        convert::Role::Main
+    };
+    #[cfg(not(feature = "provider-local-convert"))]
+    let _ = drafter;
     match source {
         ModelSource::File(path) => resolve_file(path),
         ModelSource::HuggingFace {
@@ -3046,9 +3188,11 @@ fn resolve_role_path(
             parts,
             ..
         } => resolve_hugging_face(config, repo, revision, file, sha256.as_deref(), parts),
+        #[cfg(feature = "provider-local-convert")]
         ModelSource::Checkpoint { repo, revision } => {
             let cache_dir = cache_root(config)?;
-            convert_cached(config, source, &cache_dir, role, || {
+            #[cfg(feature = "provider-local-download")]
+            let fetch = || {
                 let (runtime, client) = download_runtime()?;
                 runtime.block_on(convert::hf::fetch(
                     &client,
@@ -3059,8 +3203,18 @@ fn resolve_role_path(
                     hf_token(config),
                     config.on_download_progress.as_ref(),
                 ))
-            })
+            };
+            #[cfg(not(feature = "provider-local-download"))]
+            let fetch = || {
+                let _ = (repo, revision);
+                Err(feature_off(
+                    "downloading a checkpoint",
+                    "provider-local-download",
+                ))
+            };
+            convert_cached(config, source, &cache_dir, role, fetch)
         }
+        #[cfg(feature = "provider-local-convert")]
         ModelSource::Dir(dir) => {
             if !dir.is_dir() {
                 return Err(CucaError::Io {
@@ -3071,6 +3225,10 @@ fn resolve_role_path(
             convert_cached(config, source, &cache_dir, role, || {
                 convert::hf::CheckpointDir::open(dir)
             })
+        }
+        #[cfg(not(feature = "provider-local-convert"))]
+        ModelSource::Checkpoint { .. } | ModelSource::Dir(_) => {
+            Err(feature_off("a checkpoint source", "provider-local-convert"))
         }
     }
 }
@@ -3090,6 +3248,7 @@ fn resolve_file(path: &Path) -> Result<PathBuf, CucaError> {
 
 /// A file of a Hugging Face repository, downloaded and verified into the
 /// cache; a split GGUF downloads every part and the first part names the set.
+/// Without `provider-local-download` only files already in the cache resolve.
 fn resolve_hugging_face(
     config: &LocalModelConfig,
     repo: &str,
@@ -3106,22 +3265,40 @@ fn resolve_hugging_face(
                 parts.len()
             )));
         }
-        let path = download::cached_path(&cache_dir, repo, revision, file)?;
+        let path = cache::cached_path(&cache_dir, repo, revision, file)?;
         ensure_file(config, repo, revision, file, sha256, &path)?;
         return Ok(path);
     };
     let wanted = split_parts(file, &names, sha256, parts)?;
-    let (runtime, client) = download_runtime()?;
-    runtime.block_on(download::ensure_parts_downloaded(
-        &client,
-        download::HF_ENDPOINT,
-        &cache_dir,
-        repo,
-        revision,
-        &wanted,
-        hf_token(config),
-        config.on_download_progress.as_ref(),
-    ))
+    #[cfg(feature = "provider-local-download")]
+    {
+        let (runtime, client) = download_runtime()?;
+        runtime.block_on(download::ensure_parts_downloaded(
+            &client,
+            download::HF_ENDPOINT,
+            &cache_dir,
+            repo,
+            revision,
+            &wanted,
+            hf_token(config),
+            config.on_download_progress.as_ref(),
+        ))
+    }
+    #[cfg(not(feature = "provider-local-download"))]
+    {
+        let mut first = None;
+        for (part, _) in &wanted {
+            let path = cache::cached_path(&cache_dir, repo, revision, part)?;
+            if !path.exists() {
+                return Err(feature_off(
+                    "a Hugging Face download",
+                    "provider-local-download",
+                ));
+            }
+            first.get_or_insert(path);
+        }
+        first.ok_or_else(|| CucaError::Config("a split GGUF set with no parts".into()))
+    }
 }
 
 /// The repository paths of every part of the split GGUF `file` (a repository
@@ -3178,6 +3355,7 @@ fn split_parts(
 
 /// The converted GGUF of a checkpoint `source` under `cache_dir`, for a model
 /// in `role`; `open` supplies the checkpoint, only when it is not converted yet.
+#[cfg(feature = "provider-local-convert")]
 fn convert_cached(
     config: &LocalModelConfig,
     source: &ModelSource,
@@ -3223,7 +3401,7 @@ fn resolve_chat_template(config: &LocalModelConfig) -> Result<Option<String>, Cu
     else {
         return Ok(None);
     };
-    let path = download::cached_path(&cache_root(config)?, &t.repo, &t.revision, &t.file)?;
+    let path = cache::cached_path(&cache_root(config)?, &t.repo, &t.revision, &t.file)?;
     ensure_file(
         config,
         &t.repo,
@@ -3242,6 +3420,7 @@ fn resolve_chat_template(config: &LocalModelConfig) -> Result<Option<String>, Cu
 
 /// The Hugging Face token; an empty one (what `"${HF_TOKEN:-}"` yields when the
 /// variable is unset) means anonymous access.
+#[cfg(feature = "provider-local-download")]
 fn hf_token(config: &LocalModelConfig) -> Option<&str> {
     config.hf_token.as_deref().filter(|t| !t.is_empty())
 }
@@ -3369,7 +3548,7 @@ impl LocalModel {
 
     /// The prompt tokens `req` renders to: the first half of
     /// [`LocalModel::generate`], for a caller that needs the tokens before
-    /// the request runs (K/V transfer: [`LocalModel::kv_hit`] and the peer's
+    /// the request runs (K/V transfer: `LocalModel::kv_hit` and the peer's
     /// export take them).
     ///
     /// # Errors
@@ -3379,6 +3558,7 @@ impl LocalModel {
     /// block) or the prompt has `context_length` or more tokens.
     pub fn tokenize(&self, req: &UnifiedRequest) -> Result<PromptTokens, CucaError> {
         let inner = &self.inner;
+        #[cfg(feature = "provider-local-distributed")]
         if inner.is_stage {
             return Err(CucaError::Config(
                 "this model is a layer stage: it serves stage calls only".into(),
@@ -3462,6 +3642,7 @@ impl LocalModel {
 
     /// Whether this model is a layer-stage worker ([`LocalModelConfig::stage`]):
     /// it serves [`LocalModel::stage_call`] only, no requests.
+    #[cfg(feature = "provider-local-distributed")]
     pub fn is_stage(&self) -> bool {
         self.inner.is_stage
     }
@@ -3480,6 +3661,7 @@ impl LocalModel {
     /// worker (another file, layers, sizing or session) or a model that is
     /// not a stage; [`CucaError::Provider`] for a malformed frame, a failed
     /// pass or an engine that has shut down.
+    #[cfg(feature = "provider-local-distributed")]
     pub async fn stage_call(&self, frame: Vec<u8>) -> Result<StageReply, CucaError> {
         self.call(move |engine| {
             let started = std::time::Instant::now();
@@ -3492,18 +3674,19 @@ impl LocalModel {
     }
 
     /// Stop the engine thread now, whatever clones of this model are left, and
-    /// wait (at most [`ENGINE_STOP_WAIT`]) until it has dropped its engine and
+    /// wait (at most [`lifecycle::ENGINE_STOP_WAIT`]) until it has dropped its engine and
     /// with it the device: the shutdown of a server, whose connection tasks and
     /// stage-stream threads can hold handles, and whose clients can still read
     /// replies, past the point where the process exits. The requests that run
     /// end with an error, and every later call fails as on an engine that has
     /// shut down. Returns whether the thread had ended in time.
+    #[cfg(any(feature = "server", all(test, feature = "provider-local-distributed")))]
     pub(crate) async fn shutdown(&self) -> bool {
         let stop = engine::Msg::Call(Box::new(engine::Engine::stop));
         // A full queue (every slot a waiting request) is given a moment.
         let _ = tokio::time::timeout(Duration::from_secs(5), self.inner.jobs.send(stop)).await;
         let life = Arc::clone(&self.inner._stop.0);
-        tokio::task::spawn_blocking(move || life.wait(ENGINE_STOP_WAIT))
+        tokio::task::spawn_blocking(move || life.wait(lifecycle::ENGINE_STOP_WAIT))
             .await
             .unwrap_or(false)
     }
@@ -3515,6 +3698,7 @@ impl LocalModel {
     /// # Errors
     ///
     /// [`CucaError::Provider`] when the engine has shut down.
+    #[cfg(feature = "provider-local-distributed")]
     async fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut engine::Engine) -> T + Send + 'static,
@@ -3735,7 +3919,7 @@ mod tests {
         let preset = ModelSource::preset("ministral3-3b-reasoning-q4_0").unwrap();
         let t = preset.template.expect("the preset pins a template");
         let cache = std::env::temp_dir().join(format!("cuca-tpl-cache-{}", std::process::id()));
-        let path = download::cached_path(&cache, t.repo, t.revision, t.file).unwrap();
+        let path = cache::cached_path(&cache, t.repo, t.revision, t.file).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "pinned {{ messages | length }}").unwrap();
         let mut config = LocalModelConfig {
@@ -3960,20 +4144,6 @@ mod tests {
                 "batching.max_step_tokens",
             ),
             (
-                config_with(|c| {
-                    c.drafter = Some(DrafterSource::InTrunk);
-                    c.draft_tokens = 0;
-                }),
-                "draft_tokens must be in 1..=16",
-            ),
-            (
-                config_with(|c| {
-                    c.drafter = Some(DrafterSource::InTrunk);
-                    c.draft_tokens = MAX_DRAFT_TOKENS + 1;
-                }),
-                "draft_tokens must be in 1..=16",
-            ),
-            (
                 config_with(|c| c.draft_vocab = DraftVocab::Qwen4),
                 "needs a drafter that ranks a vocabulary",
             ),
@@ -4013,6 +4183,16 @@ mod tests {
         for (config, needle) in &cases {
             assert_rejected(config, needle);
         }
+        #[cfg(feature = "provider-local-drafters")]
+        for draft_tokens in [0, MAX_DRAFT_TOKENS + 1] {
+            assert_rejected(
+                &config_with(|c| {
+                    c.drafter = Some(DrafterSource::InTrunk);
+                    c.draft_tokens = draft_tokens;
+                }),
+                "draft_tokens must be in 1..=16",
+            );
+        }
     }
 
     #[test]
@@ -4031,6 +4211,7 @@ mod tests {
             assert!(validate(&config).is_ok(), "{props}");
         }
         // The in-trunk head, with any draft vocabulary.
+        #[cfg(feature = "provider-local-drafters")]
         for draft_tokens in [1, MAX_DRAFT_TOKENS] {
             for draft_vocab in [DraftVocab::Prefix, DraftVocab::Full, DraftVocab::Qwen4] {
                 let config = config_with(|c| {
@@ -4448,6 +4629,7 @@ source {
         {
             let feature = "`provider-local-vulkan`";
             assert_rejected(&config_with(|c| c.device = vulkan), feature);
+            #[cfg(feature = "provider-local-drafters")]
             assert_rejected(
                 &config_with(|c| {
                     c.device = vulkan;
@@ -4487,6 +4669,7 @@ source {
                 c.shards = vec![vulkan, LocalDevice::Vulkan(GpuAdapter::Discrete(1))];
             });
             assert!(validate(&two).is_ok());
+            #[cfg(feature = "provider-local-drafters")]
             assert_rejected(
                 &split(|c| c.drafter = Some(DrafterSource::InTrunk)),
                 "drafter",
@@ -4500,6 +4683,7 @@ source {
                 "host experts",
             );
             // The in-trunk head runs on a GPU too (the model decides).
+            #[cfg(feature = "provider-local-drafters")]
             assert!(
                 validate(&config_with(|c| {
                     c.device = vulkan;
@@ -4521,6 +4705,7 @@ source {
                 &offload(|c| c.shards = vec![vulkan]),
                 "gpu_layers cannot be combined with tensor parallelism",
             );
+            #[cfg(feature = "provider-local-drafters")]
             assert_rejected(
                 &offload(|c| {
                     c.drafter = Some(DrafterSource::File(ModelSource::File("d.gguf".into())));
@@ -4764,6 +4949,7 @@ source {
 
     /// The reply text of a generation, and what the engine reported, once it
     /// ended.
+    #[cfg(feature = "provider-local-distributed")]
     async fn reply_of(mut generation: LocalGeneration) -> (String, GenerationReport) {
         let mut text = String::new();
         while let Some(item) = generation.next().await {
@@ -4779,6 +4965,7 @@ source {
     /// it refuses to tokenize and generate, opens only for a caller that
     /// matches it, and a model that is not a stage answers no frame.
     #[tokio::test]
+    #[cfg(feature = "provider-local-distributed")]
     async fn a_stage_worker_serves_frames_and_no_requests() {
         use crate::provider::local::engine::testing::{stage_worker_at, tiny_sizing};
         use crate::provider::local::model::split::LayerRange;
@@ -4849,6 +5036,7 @@ source {
     /// second one's store, and the reply is what a model that prefilled the
     /// prompt itself gives.
     #[tokio::test]
+    #[cfg(feature = "provider-local-distributed")]
     async fn a_prefix_moves_between_two_local_models() {
         let file = write_spec(&TinySpec {
             context: 128,
@@ -4960,6 +5148,203 @@ source {
     }
 }
 
+/// What a build without a part does when a configuration selects it.
+#[cfg(all(
+    test,
+    not(all(
+        feature = "provider-local-download",
+        feature = "provider-local-convert",
+        feature = "provider-local-drafters",
+        feature = "provider-local-distributed",
+        feature = "provider-local-qwen4"
+    ))
+))]
+mod feature_tests {
+    use super::*;
+
+    /// A fresh directory path under the temp directory (not created).
+    #[cfg(not(all(
+        feature = "provider-local-download",
+        feature = "provider-local-convert",
+        feature = "provider-local-qwen4"
+    )))]
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cuca-feature-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// `LocalModel::load(config)` fails with the configuration error that
+    /// names `feature`.
+    async fn refused(config: LocalModelConfig, feature: &str) {
+        let err = LocalModel::load(config).await.unwrap_err();
+        let needle = format!("requires the `{feature}` cargo feature");
+        assert!(
+            matches!(&err, CucaError::Config(m) if m.contains(&needle)),
+            "{needle}: {err}"
+        );
+    }
+
+    #[cfg(not(feature = "provider-local-download"))]
+    #[tokio::test]
+    async fn a_download_is_refused_by_name() {
+        let cache = temp_dir("download");
+        let config = LocalModelConfig {
+            source: ModelSource::hugging_face("o/r", "rev", "m.gguf"),
+            cache_dir: Some(cache.clone()),
+            ..LocalModelConfig::default()
+        };
+        refused(config, "provider-local-download").await;
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    /// A Hugging Face file already in the cache is served as it is: only a
+    /// fetch needs the network.
+    #[cfg(not(feature = "provider-local-download"))]
+    #[tokio::test]
+    async fn a_cached_hub_file_loads_without_downloads() {
+        use tokio_stream::StreamExt;
+
+        use crate::provider::local::gguf::Value;
+        use crate::provider::local::model::tiny::{TinyOptions, write_tiny_model_with_meta};
+
+        let pieces = [
+            "<pad>",
+            "<eos>",
+            "<bos>",
+            "<turn|>",
+            "<|tool_response>",
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call>",
+            "<tool_call|>",
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "f",
+            "g",
+        ];
+        let types = (0..pieces.len())
+            .map(|i| Value::I32(if i < 9 { 3 } else { 1 }))
+            .collect();
+        let pieces = pieces
+            .into_iter()
+            .map(|s| Value::String(s.to_string()))
+            .collect();
+        let meta = [
+            ("tokenizer.ggml.model", Value::String("gemma4".into())),
+            ("tokenizer.ggml.tokens", Value::Array(pieces)),
+            ("tokenizer.ggml.token_type", Value::Array(types)),
+            ("tokenizer.ggml.merges", Value::Array(Vec::new())),
+            ("tokenizer.ggml.bos_token_id", Value::U32(2)),
+            ("tokenizer.ggml.eos_token_id", Value::U32(1)),
+            (
+                "tokenizer.chat_template",
+                Value::String("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+            ),
+        ]
+        .map(|(key, value)| (key.to_string(), value));
+        let tiny = write_tiny_model_with_meta(TinyOptions::default(), &meta);
+        let cache = temp_dir("cached");
+        let path = cache::cached_path(&cache, "o/r", "rev", "m.gguf").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(&tiny.path, &path).unwrap();
+
+        let config = LocalModelConfig {
+            source: ModelSource::hugging_face("o/r", "rev", "m.gguf"),
+            cache_dir: Some(cache.clone()),
+            context_length: Some(32),
+            ..LocalModelConfig::default()
+        };
+        let model = LocalModel::load(config).await.unwrap();
+        let client = CucaClient::builder()
+            .with_provider(ProviderEndpoint::Local)
+            .with_local_model(model)
+            .build()
+            .unwrap();
+        let request = UnifiedRequest::new("m")
+            .add_user_message("abc")
+            .set_temperature(0.0)
+            .set_max_tokens(3);
+        let (mut stream, response) = client.generate_stream_with_response(request).await.unwrap();
+        while stream.next().await.is_some() {}
+        let usage = response.take().unwrap().usage.unwrap();
+        assert!(usage.completion_tokens >= 1, "{usage:?}");
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[cfg(not(feature = "provider-local-convert"))]
+    #[tokio::test]
+    async fn a_checkpoint_source_is_refused_by_name() {
+        let dir = temp_dir("checkpoint");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = LocalModelConfig {
+            source: ModelSource::Dir(dir.clone()),
+            cache_dir: Some(dir.join("cache")),
+            ..LocalModelConfig::default()
+        };
+        refused(config, "provider-local-convert").await;
+        assert!(!dir.join("cache").exists(), "nothing was cached");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(feature = "provider-local-drafters"))]
+    #[tokio::test]
+    async fn a_drafter_is_refused_by_name() {
+        let config = LocalModelConfig {
+            drafter: Some(DrafterSource::InTrunk),
+            ..LocalModelConfig::default()
+        };
+        refused(config, "provider-local-drafters").await;
+    }
+
+    #[cfg(not(feature = "provider-local-distributed"))]
+    #[tokio::test]
+    async fn stages_and_kv_export_are_refused_by_name() {
+        let configs = [
+            LocalModelConfig {
+                kv_export: Some(KvExportConfig::default()),
+                ..LocalModelConfig::default()
+            },
+            LocalModelConfig {
+                stage: Some(StageRange {
+                    first: 0,
+                    layers: 1,
+                }),
+                ..LocalModelConfig::default()
+            },
+            LocalModelConfig {
+                remote_stages: vec![RemoteStage {
+                    url: "http://127.0.0.1:1".into(),
+                    layers: 1,
+                    ..RemoteStage::default()
+                }],
+                ..LocalModelConfig::default()
+            },
+        ];
+        for config in configs {
+            refused(config, "provider-local-distributed").await;
+        }
+    }
+
+    #[cfg(not(feature = "provider-local-qwen4"))]
+    #[tokio::test]
+    async fn a_preset_of_a_compiled_out_family_is_refused_before_any_download() {
+        let cache = temp_dir("preset");
+        let config = LocalModelConfig {
+            source: ModelSource::preset("qwen4-35b-a3b-q4_k_m")
+                .unwrap()
+                .source(),
+            cache_dir: Some(cache.clone()),
+            ..LocalModelConfig::default()
+        };
+        refused(config, "provider-local-qwen4").await;
+        assert!(!cache.exists(), "nothing was written");
+    }
+}
+
 #[cfg(test)]
 mod distributed_config_tests {
     use super::*;
@@ -4968,6 +5353,7 @@ mod distributed_config_tests {
         crate::config::load_kdl_str(text).unwrap()
     }
 
+    #[cfg(feature = "provider-local-distributed")]
     fn rejected(config: &LocalModelConfig, needle: &str) {
         let err = validate_kv_export(config)
             .and_then(|()| validate_stages(config))
@@ -4993,10 +5379,12 @@ mod distributed_config_tests {
         assert_eq!(bare.kv_export.unwrap().max_exports, 2);
         let set = parse("source \"qwen3-0.6b-q8_0\"\nkv_export max_exports=5\n");
         assert_eq!(set.kv_export.unwrap().max_exports, 5);
+        #[cfg(feature = "provider-local-distributed")]
         assert!(validate(&set).is_ok());
     }
 
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn kv_export_bounds_and_tensor_parallelism_are_rejected() {
         for n in [0, 17] {
             let c = LocalModelConfig {
@@ -5070,6 +5458,7 @@ mod distributed_config_tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("carry"), "{e}");
+        #[cfg(feature = "provider-local-distributed")]
         validate_stages(&c).unwrap();
 
         let one = parse("source \"qwen3-0.6b-q8_0\"\nremote_stage url=\"http://a:1\" layers=3\n");
@@ -5083,6 +5472,7 @@ mod distributed_config_tests {
                 layers: 14
             })
         );
+        #[cfg(feature = "provider-local-distributed")]
         validate_stages(&worker).unwrap();
         assert!(parse("source \"qwen3-0.6b-q8_0\"\n").stage.is_none());
     }
@@ -5102,6 +5492,7 @@ mod distributed_config_tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn invalid_stage_combinations_are_rejected_with_their_messages() {
         let worker = || StageRange {
             first: 0,
@@ -5206,10 +5597,12 @@ mod shutdown_tests {
     use tokio_stream::StreamExt;
 
     use super::*;
-    use crate::provider::local::engine::testing::{
-        Loopback, chain_engine, stage_worker, tiny_local_model,
-    };
+    use crate::provider::local::engine::testing::tiny_local_model;
+    #[cfg(feature = "provider-local-distributed")]
+    use crate::provider::local::engine::testing::{Loopback, chain_engine, stage_worker};
+    #[cfg(feature = "provider-local-distributed")]
     use crate::provider::local::model::chain::{StageCounters, StageTransport};
+    #[cfg(feature = "provider-local-distributed")]
     use crate::provider::local::model::split::LayerRange;
     use crate::provider::local::model::tiny::{TinyModel, TinySpec, write_spec};
 
@@ -5229,11 +5622,13 @@ mod shutdown_tests {
     /// A stage transport that owns a [`SlowDrop`]: a chain engine holds it, so
     /// it is dropped with the engine, standing in for the GPU memory a real
     /// engine gives back then.
+    #[cfg(feature = "provider-local-distributed")]
     struct DeviceLike {
         link: Box<dyn StageTransport>,
         _device: SlowDrop,
     }
 
+    #[cfg(feature = "provider-local-distributed")]
     impl StageTransport for DeviceLike {
         fn call(&self, frame: Vec<u8>) -> Result<Vec<u8>, CucaError> {
             self.link.call(frame)
@@ -5261,6 +5656,7 @@ mod shutdown_tests {
 
     /// A ready model whose engine takes 300 ms to drop (`freed` is set when it
     /// has).
+    #[cfg(feature = "provider-local-distributed")]
     async fn model_with_slow_teardown(file: &TinyModel, freed: &Arc<AtomicBool>) -> LocalModel {
         let freed = Arc::clone(freed);
         tiny_local_model(file.path.clone(), 32, move |path| {
@@ -5284,6 +5680,7 @@ mod shutdown_tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "provider-local-distributed")]
     async fn dropping_the_last_clone_waits_for_the_engine_to_drop() {
         let file = llama_file();
         let freed = Arc::new(AtomicBool::new(false));
@@ -5303,6 +5700,7 @@ mod shutdown_tests {
     /// The last clone can be dropped on the engine thread (inside a call that
     /// runs there): it must not wait for itself.
     #[tokio::test]
+    #[cfg(feature = "provider-local-distributed")]
     async fn the_last_clone_dropped_on_the_engine_thread_does_not_wait_for_itself() {
         let file = llama_file();
         let freed = Arc::new(AtomicBool::new(false));
@@ -5358,6 +5756,7 @@ mod shutdown_tests {
     /// `shutdown` ends the engine with handles left and a reply nobody reads,
     /// and the device is dropped by the time it returns.
     #[tokio::test]
+    #[cfg(feature = "provider-local-distributed")]
     async fn shutdown_stops_the_engine_while_clones_and_streams_are_alive() {
         let file = llama_file();
         let freed = Arc::new(AtomicBool::new(false));
@@ -5473,6 +5872,7 @@ mod shutdown_tests {
 
     /// A failed load is reported as before, and a ready one is not cancelled by
     /// its own guard.
+    #[cfg(feature = "provider-local-distributed")]
     #[tokio::test]
     async fn a_load_that_completes_or_fails_is_not_affected() {
         let err = LocalModel::start(Arc::default(), |life| {

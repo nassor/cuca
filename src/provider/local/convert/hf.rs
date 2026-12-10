@@ -1,17 +1,23 @@
 //! A Hugging Face checkpoint on disk: the files the converter reads, and the
-//! download of those files for [`super::super::ModelSource::Checkpoint`].
+//! download of those files for [`super::super::ModelSource::Checkpoint`]
+//! (with `provider-local-download`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{cfg_err, eagle};
+use super::cfg_err;
+#[cfg(feature = "provider-local-drafters")]
+use super::eagle;
 use crate::error::CucaError;
+#[cfg(feature = "provider-local-download")]
 use crate::provider::local::DownloadProgressCallback;
-use crate::provider::local::download;
+#[cfg(feature = "provider-local-download")]
+use crate::provider::local::{cache, download};
 
 /// Optional files of a checkpoint, fetched when the repository has them.
+#[cfg(feature = "provider-local-download")]
 const OPTIONAL_FILES: [&str; 11] = [
     "generation_config.json",
     "tekken.json",
@@ -32,6 +38,15 @@ const TOKENIZER_COMPAT: &str = "tokenizer-compat";
 const INDEX_FILE: &str = "model.safetensors.index.json";
 /// The weights of an unsharded checkpoint.
 const SINGLE_FILE: &str = "model.safetensors";
+/// The hyperparameter file of a Mistral-format checkpoint (the EAGLE
+/// drafter's), in place of `config.json`.
+pub(crate) const PARAMS_FILE: &str = "params.json";
+/// The weights file of a Mistral-format checkpoint.
+#[cfg(any(
+    feature = "provider-local-download",
+    all(test, feature = "provider-local-drafters")
+))]
+pub(crate) const WEIGHTS_FILE: &str = "consolidated.safetensors";
 
 /// The files of one checkpoint directory.
 #[derive(Debug)]
@@ -64,13 +79,17 @@ fn read_json_opt(path: &Path) -> Result<Option<Value>, CucaError> {
 }
 
 /// `config.json`, or, for the Mistral-format EAGLE drafter (which ships
-/// `params.json` and no `config.json`), the config [`eagle::config_from_params`]
-/// derives. A directory with neither fails reading `config.json`.
+/// `params.json` and no `config.json`), the config `eagle::config_from_params`
+/// derives (with `provider-local-drafters`). A directory with neither fails
+/// reading `config.json`.
 fn read_config(dir: &Path) -> Result<Value, CucaError> {
     let config = dir.join("config.json");
-    let params = dir.join(eagle::PARAMS_FILE);
-    if !config.is_file() && params.is_file() {
-        return eagle::config_from_params(&read_json(&params)?);
+    #[cfg(feature = "provider-local-drafters")]
+    {
+        let params = dir.join(PARAMS_FILE);
+        if !config.is_file() && params.is_file() {
+            return eagle::config_from_params(&read_json(&params)?);
+        }
     }
     read_json(&config)
 }
@@ -170,6 +189,7 @@ impl CheckpointDir {
 /// lowercase hex SHA-256)`. A download of one of them is verified like a
 /// preset's GGUF; every other checkpoint file is pinned by its revision
 /// alone.
+#[cfg(feature = "provider-local-download")]
 const PINNED_FILES: &[(&str, &str, &str, &str)] = &[(
     // RadixArk's DFlash 2 block drafter of Qwen4-35B-A3B.
     "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -179,6 +199,7 @@ const PINNED_FILES: &[(&str, &str, &str, &str)] = &[(
 )];
 
 /// A repository revision being downloaded into its cache directory.
+#[cfg(feature = "provider-local-download")]
 struct Source<'a> {
     client: &'a reqwest::Client,
     endpoint: &'a str,
@@ -189,6 +210,7 @@ struct Source<'a> {
     progress: Option<&'a DownloadProgressCallback>,
 }
 
+#[cfg(feature = "provider-local-download")]
 impl Source<'_> {
     /// Download `file`; `Ok(false)` when the repository has no such file.
     async fn optional(&self, file: &str) -> Result<bool, CucaError> {
@@ -215,7 +237,7 @@ impl Source<'_> {
             self.revision,
             file,
             sha256,
-            &download::cached_path(self.cache_dir, self.repo, self.revision, file)?,
+            &cache::cached_path(self.cache_dir, self.repo, self.revision, file)?,
             self.token,
             self.progress,
         )
@@ -229,6 +251,7 @@ impl Source<'_> {
 /// `config.json` comes first: an architecture without a converter fails
 /// before any weight is downloaded (the Mistral-format EAGLE drafter has
 /// `params.json` in its place). Missing optional files are skipped.
+#[cfg(feature = "provider-local-download")]
 pub(crate) async fn fetch(
     client: &reqwest::Client,
     endpoint: &str,
@@ -247,18 +270,21 @@ pub(crate) async fn fetch(
         token,
         progress,
     };
-    let dir = download::cached_path(cache_dir, repo, revision, "config.json")?
+    let dir = cache::cached_path(cache_dir, repo, revision, "config.json")?
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| cfg_err("checkpoint path has no parent"))?;
     let has_config = source.optional("config.json").await?;
-    if !has_config && !source.optional(eagle::PARAMS_FILE).await? {
+    if !has_config && !source.optional(PARAMS_FILE).await? {
         return Err(cfg_err(format!(
-            "checkpoint `{repo}` at `{revision}` has neither config.json nor {}",
-            eagle::PARAMS_FILE
+            "checkpoint `{repo}` at `{revision}` has neither config.json nor {PARAMS_FILE}"
         )));
     }
-    super::dflash::check_architecture(&read_config(&dir)?)?;
+    let config = read_config(&dir)?;
+    #[cfg(feature = "provider-local-drafters")]
+    super::dflash::check_architecture(&config)?;
+    #[cfg(not(feature = "provider-local-drafters"))]
+    super::arch::check_compiled(super::arch::ConvArch::from_config(&config)?)?;
 
     for file in OPTIONAL_FILES.iter().chain(&[INDEX_FILE]) {
         source.optional(file).await?;
@@ -269,7 +295,7 @@ pub(crate) async fn fetch(
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
             .collect(),
         None if has_config => vec![SINGLE_FILE.to_string()],
-        None => vec![eagle::WEIGHTS_FILE.to_string()],
+        None => vec![WEIGHTS_FILE.to_string()],
     };
     for shard in &shards {
         source.required(shard).await?;
@@ -279,7 +305,6 @@ pub(crate) async fn fetch(
 
 #[cfg(test)]
 mod tests {
-    use super::super::arch::ConvArch;
     use super::*;
     use crate::provider::local::convert::safetensors::tests::temp_dir;
 
@@ -321,7 +346,10 @@ mod tests {
     /// The Mistral-format EAGLE drafter has `params.json` and
     /// `consolidated.safetensors` and no `config.json`: its config is derived.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn opens_a_params_json_drafter_without_config_json() {
+        use super::super::arch::ConvArch;
+
         let dir = temp_dir("hf-eagle");
         assert!(CheckpointDir::open(&dir).is_err(), "nothing there");
         std::fs::write(dir.join("consolidated.safetensors"), b"x").unwrap();

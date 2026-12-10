@@ -165,7 +165,7 @@ Use this for a dense model that is bigger than VRAM. It is llama.cpp's `-ngl`. T
 2. Run it:
 
    ```bash,name=Runs the same on all three platforms
-   cargo run --release --example local_model --features provider-local-vulkan -- --config gemma4-offload.kdl
+   cargo run --release --example local_model --features provider-local-vulkan,provider-local-download -- --config gemma4-offload.kdl
    ```
 
 3. Check the split on stderr:
@@ -207,7 +207,7 @@ experts { tiered device_bytes="4g" ram_bytes="12g"; }
 ```
 
 ```bash,name=Runs the same on all three platforms
-cargo run --release --example local_model --features provider-local-vulkan -- --config qwen-moe.kdl
+cargo run --release --example local_model --features provider-local-vulkan,provider-local-download -- --config qwen-moe.kdl
 ```
 
 The example prints the split on stderr, and after the reply a line that starts with `expert tiers: ExpertTierStats {`.
@@ -220,12 +220,12 @@ experts { tiered ram_bytes="48g"; }
 ```
 
 ```bash,name=Linux and macOS
-RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local -- --config mistral-tiered.kdl
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local-download -- --config mistral-tiered.kdl
 ```
 
 ```powershell,name=Windows (PowerShell)
 $env:RUSTFLAGS = "-C target-cpu=native"
-cargo run --release --example local_model --features provider-local -- --config mistral-tiered.kdl
+cargo run --release --example local_model --features provider-local-download -- --config mistral-tiered.kdl
 ```
 
 ## Combinations that load
@@ -258,7 +258,7 @@ serve {
 
 In Rust the keys are fields of `LocalModelConfig`. `gpu_layers: Some(38)` is layer offload, and `ExpertPlacement::Host { layers: None }` is `experts { host; }`:
 
-```rust,name=The qwen-moe placement in library mode (provider-local-vulkan)
+```rust,name=The qwen-moe placement in library mode (provider-local-vulkan, provider-local-download)
 use cuca::{
     ExpertPlacement, ExpertTiers, GpuAdapter, LocalDevice, LocalModel, LocalModelConfig,
     ModelSource,

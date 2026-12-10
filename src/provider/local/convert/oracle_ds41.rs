@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::deepseek41::plan::Role;
+use super::Role;
 use super::hf::CheckpointDir;
 use super::safetensors::Shards;
 use super::safetensors::tests::temp_dir;

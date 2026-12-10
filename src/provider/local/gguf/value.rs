@@ -112,7 +112,14 @@ pub(crate) enum Value {
     Array(Vec<Value>),
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "provider-local-convert",
+    any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    )
+))]
 macro_rules! getter {
     ($name:ident, $variant:ident, $ty:ty) => {
         pub(crate) fn $name(&self) -> Result<$ty> {
@@ -144,10 +151,17 @@ impl Value {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "provider-local-convert",
+        any(
+            feature = "provider-local-drafters",
+            feature = "provider-local-deepseek41"
+        )
+    ))]
     getter!(to_f32, F32, f32);
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "provider-local-convert"))]
     pub(crate) fn to_vec(&self) -> Result<&Vec<Value>> {
         match self {
             Self::Array(v) => Ok(v),
@@ -155,6 +169,10 @@ impl Value {
         }
     }
 
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-convert"
+    ))]
     pub(crate) fn to_u32(&self) -> Result<u32> {
         match self {
             Self::U32(v) => Ok(*v),

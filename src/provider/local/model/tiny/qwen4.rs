@@ -10,8 +10,8 @@
 //! into a 64-row table of 16-wide rows.
 
 use super::{
-    GgmlDType, Lcg, N_EMBD, TinyModel, VOCAB, Value, f32_tensor, kv, norm, overlay, quantize,
-    quantized, temp_path, u, write_retyped,
+    GgmlDType, Lcg, N_EMBD, Q4_EOS, TinyModel, VOCAB, Value, f32_tensor, kv, norm, overlay,
+    quantize, quantized, temp_path, u, write_retyped,
 };
 use candle_core::quantized::QTensor;
 
@@ -38,7 +38,6 @@ pub(crate) const Q4_NGRAM_HEADS: usize = 2;
 pub(crate) const Q4_ROW_DIM: usize = 16;
 pub(crate) const Q4_PLE_KERNEL: usize = 4;
 pub(crate) const Q4_PLE_LAYER: usize = 1;
-pub(crate) const Q4_EOS: u32 = 1;
 pub(crate) const Q4_SIZES: [u64; 4] = [11, 13, 17, 19];
 pub(crate) const Q4_OFFSETS: [u64; 4] = [0, 11, 24, 41];
 pub(crate) const Q4_MULT: [u64; 3] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 1_442_695_041];

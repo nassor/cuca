@@ -12,7 +12,7 @@ weight = 3
 <dt>In one line</dt>
 <dd><code>source</code> says where the model comes from: a preset name, a GGUF file on Hugging Face or on your disk, or a safetensors checkpoint that CUCA converts once to a cached GGUF. Downloads resume, verify and cache.</dd>
 <dt>You need</dt>
-<dd>The <code>provider-local</code> feature. Network access once, for a Hugging Face source.</dd>
+<dd>The <code>provider-local</code> feature for a file on disk or already in the cache; <code>provider-local-download</code> and network access once to fetch a Hugging Face source; <code>provider-local-convert</code> for a checkpoint.</dd>
 <dt>Read this if</dt>
 <dd>You are choosing where the model file comes from, or debugging a download, a split set, the cache or a conversion.</dd>
 </dl>
@@ -127,7 +127,7 @@ fn main() {
 gemma4-e2b-q4_0              gemma4                2841481184 bytes  ggml-org/gemma-4-E2B-it-GGUF
 ```
 
-```rust,name=Pick a different preset (provider-local)
+```rust,name=Pick a different preset (provider-local-download)
 use cuca::{LocalModel, LocalModelConfig, ModelSource};
 
 #[tokio::main(flavor = "current_thread")]
@@ -151,7 +151,7 @@ The first run downloads 0.64 GB. The number is the default context length, 8,192
 
 ## Download and cache
 
-A Hugging Face source downloads once from `https://huggingface.co/{repo}/resolve/{revision}/{file}` into the cache directory.
+A Hugging Face source downloads once from `https://huggingface.co/{repo}/resolve/{revision}/{file}` into the cache directory. Fetching needs the `provider-local-download` feature; without it, a source whose files are already in the cache still loads, and one that would download fails with ``a Hugging Face download requires the `provider-local-download` cargo feature``.
 
 - The cache root is `cache_dir` (KDL `cache_dir "D:/cuca-cache"`). With `None`, the default is the platform directory in the table below. Empty environment values count as unset. No `CUCA_*` variable exists.
 - The file lands at `<cache>/huggingface/<repo with / as -->/<revision>/<file>`.
@@ -170,7 +170,7 @@ A Hugging Face source downloads once from `https://huggingface.co/{repo}/resolve
 
 `on_download_progress` takes a `DownloadProgressCallback` that receives `DownloadProgress { downloaded_bytes, total_bytes }` at the start, about every mebibyte and at the end. `total_bytes` is `None` when the server reports no size. The callback runs on the engine thread during `load`, so keep it cheap.
 
-```rust,name=Print the progress (provider-local)
+```rust,name=Print the progress (provider-local-download)
 use cuca::{DownloadProgressCallback, LocalModelConfig};
 
 fn config() -> LocalModelConfig {
@@ -203,9 +203,9 @@ shard_dirs "E:/parts" "F:/parts"
 
 ## Convert a safetensors checkpoint
 
-A checkpoint is the model as its authors publish it: `config.json`, `model.safetensors` or several shards, and the tokenizer files. When no GGUF exists, `ModelSource::Checkpoint` and `ModelSource::Dir` convert the checkpoint once, in pure Rust, then load the result like any file.
+A checkpoint is the model as its authors publish it: `config.json`, `model.safetensors` or several shards, and the tokenizer files. When no GGUF exists, `ModelSource::Checkpoint` and `ModelSource::Dir` convert the checkpoint once, in pure Rust, then load the result like any file. Conversion needs the `provider-local-convert` feature (and `provider-local-download` to fetch the shards); without it, both sources fail with ``a checkpoint source requires the `provider-local-convert` cargo feature``. Converting a DeepSeek-V4.1 or Qwen4 checkpoint also needs `provider-local-deepseek41` or `provider-local-qwen4`.
 
-```rust,name=Load a checkpoint (provider-local)
+```rust,name=Load a checkpoint (provider-local-download, provider-local-convert)
 use cuca::{ConvertConfig, LocalModel, LocalModelConfig, WeightQuant};
 
 #[tokio::main(flavor = "current_thread")]

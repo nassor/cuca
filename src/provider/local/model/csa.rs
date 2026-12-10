@@ -137,6 +137,7 @@ pub(crate) struct EngramSpec {
     pub(crate) token_map: Vec<u32>,
 }
 
+#[cfg(feature = "provider-local-deepseek41")]
 impl EngramSpec {
     /// Table rows each token reads per engram layer.
     pub(crate) fn cols(&self) -> usize {

@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "provider-local-deepseek41")]
 use super::csa::EngramSpec;
 use super::engram_io::EngramCounters;
 use super::err;
@@ -32,10 +33,15 @@ pub(crate) trait RowSource: Send + Sync {
     /// # Errors
     ///
     /// [`CucaError`] for an index outside the table or a failed read.
+    #[cfg(any(
+        test,
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    ))]
     fn rows(&self, ids: &[u64], out: &mut [f32]) -> Result<(), CucaError>;
 
     /// Start reading `ids` in the background, so that a later
-    /// [`RowSource::rows`] that asks for them finds them: a hint that never
+    /// `RowSource::rows` that asks for them finds them: a hint that never
     /// fails and changes no value.
     fn prefetch(&self, ids: &[u64]);
 
@@ -91,6 +97,7 @@ pub(crate) fn open_table(
 /// `window[s]` is the token `s` positions back. `token_at(back)` returns the
 /// raw id `back` positions before the position, `None` before the start of the
 /// sequence; once one is missing every older one is the pad token.
+#[cfg(feature = "provider-local-deepseek41")]
 pub(crate) fn window(
     spec: &EngramSpec,
     token_at: impl Fn(usize) -> Option<u32>,
@@ -115,6 +122,7 @@ pub(crate) fn window(
 /// The table rows (absolute indices) of one position at the engram layer with
 /// ordinal `layer` among the engram layers: `cols()` of them, order `2` first,
 /// every head of an order together.
+#[cfg(feature = "provider-local-deepseek41")]
 pub(crate) fn row_ids(spec: &EngramSpec, layer: usize, window: &[u32; MAX_NGRAM], out: &mut [u64]) {
     let mult = &spec.multipliers[layer * spec.ngram..(layer + 1) * spec.ngram];
     let per_layer = spec.cols();
@@ -134,6 +142,7 @@ pub(crate) fn row_ids(spec: &EngramSpec, layer: usize, window: &[u32; MAX_NGRAM]
 /// one sequence, `spec.cols()` per token in `out`: the n-grams end at each
 /// token and reach back into `history` (the tokens before the first one) and,
 /// past its start, into the pad token.
+#[cfg(feature = "provider-local-deepseek41")]
 pub(crate) fn sequence_row_ids(
     spec: &EngramSpec,
     ordinal: usize,

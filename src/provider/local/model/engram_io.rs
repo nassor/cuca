@@ -43,11 +43,17 @@
 //!
 //! A row's values are the dequantization of its file bytes, whoever read them
 //! and whenever, so the cache and the threads change timing only: the output of
-//! [`RowSource::rows`] equals reading each row alone.
+//! `RowSource::rows` equals reading each row alone.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(
+    test,
+    feature = "provider-local-deepseek41",
+    feature = "provider-local-qwen4"
+))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -55,12 +61,23 @@ use std::thread::JoinHandle;
 use super::engram::RowSource;
 use super::err;
 use super::layout::tensor_info;
+#[cfg(any(
+    test,
+    feature = "provider-local-deepseek41",
+    feature = "provider-local-qwen4"
+))]
 use super::pool::par_chunks;
 use super::quant::dequant_row;
 use super::tier::read_exact_at;
 use crate::error::CucaError;
 use crate::provider::local::EngramCache;
-use crate::provider::local::gguf::{self, GgufType};
+use crate::provider::local::gguf;
+#[cfg(any(
+    test,
+    feature = "provider-local-deepseek41",
+    feature = "provider-local-qwen4"
+))]
+use crate::provider::local::gguf::GgufType;
 
 /// Bytes the cache accounts per row besides the row's own bytes: the key, the
 /// two list links and the index entry.
@@ -201,6 +218,11 @@ impl RowCache {
 
     /// Copy the row `id` into `out` and mark it most recently used; whether
     /// the cache holds it.
+    #[cfg(any(
+        test,
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    ))]
     fn get(&mut self, id: u64, out: &mut [u8]) -> bool {
         let Some(&slot) = self.slot_of.get(&id) else {
             return false;
@@ -273,8 +295,18 @@ struct Shared {
     file: File,
     /// File offset of row 0.
     base: u64,
+    #[cfg(any(
+        test,
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    ))]
     dtype: GgufType,
     rows: u64,
+    #[cfg(any(
+        test,
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    ))]
     row_dim: usize,
     row_bytes: usize,
     state: Mutex<State>,
@@ -491,8 +523,18 @@ impl EngramTable {
             tensor,
             file,
             base,
+            #[cfg(any(
+                test,
+                feature = "provider-local-deepseek41",
+                feature = "provider-local-qwen4"
+            ))]
             dtype,
             rows: dims[0] as u64,
+            #[cfg(any(
+                test,
+                feature = "provider-local-deepseek41",
+                feature = "provider-local-qwen4"
+            ))]
             row_dim,
             row_bytes,
             state: Mutex::new(State {
@@ -616,6 +658,11 @@ impl RowSource for EngramTable {
         let _ = self.dispatch(&wanted, None, 0);
     }
 
+    #[cfg(any(
+        test,
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    ))]
     fn rows(&self, ids: &[u64], out: &mut [f32]) -> Result<(), CucaError> {
         let sh = &*self.shared;
         let (rb, dim) = (sh.row_bytes, sh.row_dim);

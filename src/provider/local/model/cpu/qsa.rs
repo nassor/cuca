@@ -4,7 +4,7 @@
 //! selected position runs.
 //!
 //! The index rows are `[raw key | pooled key]`, `2 * dim` floats per
-//! position, at the addresses `hyper::pool_row` gives in the layer's index
+//! position, at the addresses `rowops::pool_row` gives in the layer's index
 //! pool (the compressed group of the [`KvLayout`](super::super::paged::KvLayout)),
 //! or in an [`IndexSlab`] for the prediction head's own cache. A selection is
 //! a function of the row, its position and the index rows before it, all
@@ -17,9 +17,11 @@ use candle_core::{Device, Tensor};
 use super::super::pool::for_each;
 use super::super::qsa::{self, QsaSpec};
 use super::super::rope::CosSin;
-use super::hyper::{mm, pool_row};
+#[cfg(feature = "provider-local-drafters")]
+use super::attend;
 use super::paged_attn::{PoolShape, attend_paged_runs};
-use super::{AttnCall, KvAccess, KvLayer, QMatMul, Transformer, attend};
+use super::rowops::{mm, pool_row};
+use super::{AttnCall, KvAccess, KvLayer, QMatMul, Transformer};
 
 /// The indexer of one sparse-attention layer.
 pub(super) struct Indexer {
@@ -34,12 +36,14 @@ pub(super) struct Indexer {
 
 /// The index rows of a contiguous cache (the prediction head's): one row per
 /// slot, with the RoPE position each slot was written at.
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) struct IndexSlab {
     rows: Vec<f32>,
     pos: Vec<u32>,
     width: usize,
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl IndexSlab {
     /// Zeroed rows for `capacity` slots of `spec`'s layer.
     pub(super) fn new(capacity: usize, spec: &QsaSpec) -> Self {
@@ -58,6 +62,7 @@ pub(super) enum IndexAccess<'a> {
         layer: &'a KvLayer,
         table: &'a [u32],
     },
+    #[cfg(feature = "provider-local-drafters")]
     Slab(&'a Mutex<IndexSlab>),
 }
 
@@ -69,6 +74,7 @@ enum Store<'a> {
         table: &'a [u32],
         width: usize,
     },
+    #[cfg(feature = "provider-local-drafters")]
     Slab(std::sync::MutexGuard<'a, IndexSlab>),
 }
 
@@ -80,6 +86,7 @@ impl Store<'_> {
                 table,
                 width: spec.row_width(),
             },
+            #[cfg(feature = "provider-local-drafters")]
             IndexAccess::Slab(slab) => {
                 Store::Slab(slab.lock().unwrap_or_else(PoisonError::into_inner))
             }
@@ -91,6 +98,7 @@ impl Store<'_> {
             Store::Paged { rows, table, width } => {
                 (pool_row(table, rank, *width), rows.k.len(), *width)
             }
+            #[cfg(feature = "provider-local-drafters")]
             Store::Slab(s) => (
                 (rank < s.pos.len()).then_some(rank * s.width),
                 s.rows.len(),
@@ -104,6 +112,7 @@ impl Store<'_> {
     fn rows(&self) -> &[f32] {
         match self {
             Store::Paged { rows, .. } => &rows.k,
+            #[cfg(feature = "provider-local-drafters")]
             Store::Slab(s) => &s.rows,
         }
     }
@@ -111,6 +120,7 @@ impl Store<'_> {
     fn rows_mut(&mut self) -> &mut [f32] {
         match self {
             Store::Paged { rows, .. } => &mut rows.k,
+            #[cfg(feature = "provider-local-drafters")]
             Store::Slab(s) => &mut s.rows,
         }
     }
@@ -119,6 +129,7 @@ impl Store<'_> {
     fn pos(&self, rank: usize) -> usize {
         match self {
             Store::Paged { .. } => rank,
+            #[cfg(feature = "provider-local-drafters")]
             Store::Slab(s) => s.pos[rank] as usize,
         }
     }
@@ -169,6 +180,7 @@ impl Transformer {
                 candle_core::Error::msg("a sparse-attention layer needs its index rows")
             })?;
             let mut store = Store::open(access, &spec);
+            #[cfg(feature = "provider-local-drafters")]
             if let Store::Slab(s) = &mut store {
                 for i in 0..call.t {
                     if let Some(p) = s.pos.get_mut(call.start + i) {
@@ -285,6 +297,7 @@ impl Transformer {
                     attend_paged_runs(&rows, t, runs, table, &data.k, &data.v, shape, spec.scale)?;
                 Tensor::from_vec(out, (1, t, nh * d), &Device::Cpu)
             }
+            #[cfg(feature = "provider-local-drafters")]
             KvAccess::Slab((cache_k, cache_v)) => {
                 let [row] = runs else {
                     return Err(candle_core::Error::msg(

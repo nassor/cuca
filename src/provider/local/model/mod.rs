@@ -39,7 +39,7 @@
 //!   `nextn_predict_layers` blocks are a multi-token-prediction head, not
 //!   trunk layers: the trunk loaders ignore them and their tensors stay in
 //!   the file for the head ([`layout::name`] `nextn.*`), which
-//!   [`mtp::Drafter::InTrunk`] drives (module docs of [`cpu::NextnHead`]). The
+//!   `mtp::Drafter::InTrunk` drives (module docs of `cpu::NextnHead`). The
 //!   final-norm hidden rows it reads, one per position, come from
 //!   `forward_ext(.., Hidden::PostNormAll, ..)`. The GPU engine runs only the
 //!   gated-residual head of `qwen4exp` ([`gpu::GpuNextnHead`]); a Qwen 3.5
@@ -164,7 +164,7 @@
 //!   the 0.8B model) and a K/V cache of one attention layer
 //!   (`2 * 4 * n_kv_head * head_dim` bytes per position, 4 KB for the 0.8B
 //!   model: 33.5 MB at 8192 positions) for each state slot (the engine forks
-//!   the head once per `max_sequences`); see [`cpu::NextnHead`].
+//!   the head once per `max_sequences`); see `cpu::NextnHead`.
 //! - RoPE cos/sin tables are built once for `context_length` positions, one
 //!   pair per distinct rotary embedding.
 //! - A prefill call processes at most [`prefill_chunk`] tokens, which bounds
@@ -172,6 +172,7 @@
 //!   full-attention layer to `n_head * 8 MB`.
 
 pub(crate) mod arch;
+#[cfg(feature = "provider-local-distributed")]
 pub(crate) mod chain;
 pub(crate) mod cpu;
 pub(crate) mod csa;
@@ -180,22 +181,26 @@ pub(crate) mod csa_kernel;
 pub(crate) mod delta;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod delta_kernel;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) mod dflash2;
-#[cfg(feature = "provider-local-gpu")]
+#[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
 pub(crate) mod dflash_kernel;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) mod draft_vocab;
 pub(crate) mod engram;
 pub(crate) mod engram_io;
 pub(crate) mod gated;
-#[cfg(feature = "provider-local-gpu")]
+#[cfg(all(feature = "provider-local-gpu", feature = "provider-local-qwen4"))]
 pub(crate) mod gated_kernel;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod gpu;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod greedy_kernel;
+#[cfg(feature = "provider-local-deepseek41")]
 pub(crate) mod hc;
-#[cfg(feature = "provider-local-gpu")]
+#[cfg(all(feature = "provider-local-gpu", feature = "provider-local-deepseek41"))]
 pub(crate) mod hc_kernel;
+#[cfg(feature = "provider-local-deepseek41")]
 pub(crate) mod kvquant;
 pub(crate) mod layout;
 #[cfg(feature = "provider-local-gpu")]
@@ -203,6 +208,7 @@ pub(crate) mod mla_kernel;
 pub(crate) mod moe;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod moe_kernel;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) mod mtp;
 pub(crate) mod ngram;
 #[cfg(feature = "provider-local-gpu")]
@@ -212,7 +218,7 @@ pub(crate) mod paged;
 pub(crate) mod paged_kernel;
 pub(crate) mod params;
 mod pool;
-#[cfg(feature = "provider-local-gpu")]
+#[cfg(all(feature = "provider-local-gpu", feature = "provider-local-deepseek41"))]
 pub(crate) mod qdq_kernel;
 pub(crate) mod qmm;
 pub(crate) mod qsa;
@@ -339,6 +345,7 @@ impl<'a> Batch<'a> {
 /// can use around the pass; see [`Model::forward_batch_hinting`].
 pub(crate) struct StepHint<'a> {
     /// The sequence's state slot, which the step's row of it carries.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) slot: StateSlot,
     /// The sequence's tokens up to the end of this step.
     pub(crate) history: &'a [u32],
@@ -348,6 +355,7 @@ pub(crate) struct StepHint<'a> {
     /// The scheduler snapshots the slot's recurrent state after this pass
     /// ([`Model::snapshot`]): a chain's workers take their copies during the
     /// pass instead of in a call of their own.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) snapshot: bool,
 }
 
@@ -363,7 +371,8 @@ pub(crate) enum RecurrentSnapshot {
     #[cfg(feature = "provider-local-gpu")]
     Split(split::SplitSnapshot),
     /// The local stage's and every worker's state of a model whose first
-    /// layers run on other machines ([`chain`]).
+    /// layers run on other machines (`chain`).
+    #[cfg(feature = "provider-local-distributed")]
     Chain(chain::ChainSnapshot),
 }
 
@@ -376,6 +385,7 @@ impl RecurrentSnapshot {
             RecurrentSnapshot::Gpu(snapshot) => snapshot.bytes(),
             #[cfg(feature = "provider-local-gpu")]
             RecurrentSnapshot::Split(snapshot) => snapshot.bytes(),
+            #[cfg(feature = "provider-local-distributed")]
             RecurrentSnapshot::Chain(snapshot) => snapshot.bytes(),
         }
     }
@@ -443,6 +453,11 @@ pub(crate) fn prefill_rows(hp: &Hparams, context_length: usize, tiered: bool) ->
 /// Most rows one forward call writes: the largest [`prefill_chunk`], and the
 /// widest verification call ([`cpu::MAX_VERIFY_ROWS`]). The sliding-window
 /// block pools are sized for it ([`paged::KvLayout::new`]).
+#[cfg(any(
+    feature = "provider-local-drafters",
+    feature = "provider-local-distributed",
+    test
+))]
 pub(crate) fn max_call_rows(context_length: usize) -> usize {
     prefill_chunk(context_length).max(cpu::MAX_VERIFY_ROWS)
 }
@@ -515,17 +530,17 @@ pub(crate) fn check_context(hp: &Hparams, context_length: usize) -> Result<(), C
 /// # Errors
 ///
 /// [`CucaError::Provider`] for a DFlash drafter file (it needs a target, see
-/// [`mtp::Drafter`]) or whatever [`Hparams::from_metadata`] rejects.
+/// `mtp::Drafter`) or whatever [`Hparams::from_metadata`] rejects.
 pub(crate) fn read_hparams(content: &gguf::Content) -> Result<Hparams, CucaError> {
     if content
         .metadata
         .get("general.architecture")
         .and_then(|v| v.to_string().ok())
-        .is_some_and(|a| a == cpu::dflash::ARCH)
+        .is_some_and(|a| a == arch::DFLASH_ARCH)
     {
         return Err(err(format!(
             "`{}` is a block-diffusion drafter, not a standalone model: pass it as the `drafter` of the model it was trained for",
-            cpu::dflash::ARCH
+            arch::DFLASH_ARCH
         )));
     }
     Hparams::from_metadata(&content.metadata, &|n| content.tensor_infos.contains_key(n))
@@ -546,6 +561,7 @@ fn cpu_experts(experts: &ExpertPlacement) -> ExpertPlacement {
 
 /// Whether an Engram layer or the n-gram layer of `hp` is in `range`: the
 /// stage that holds one opens the table.
+#[cfg(feature = "provider-local-distributed")]
 fn holds_engram(hp: &Hparams, range: split::LayerRange) -> bool {
     hp.engram
         .as_ref()
@@ -565,7 +581,7 @@ pub(crate) struct Adapter {
 
 /// The loaded model on the device `LocalModelConfig::device` selected: candle
 /// on the CPU, burn on a GPU, or both with some layers offloaded to the GPU
-/// ([`split`]), or with the first layers on other machines ([`chain`]). All
+/// ([`split`]), or with the first layers on other machines (`chain`). All
 /// expose the same calls the engine makes.
 // One `Model` exists per engine, so the size gap between the variants costs
 // nothing worth a box.
@@ -577,6 +593,7 @@ pub(crate) enum Model {
     #[cfg(feature = "provider-local-gpu")]
     Split(split::SplitModel),
     /// The last layers here, the first on remote stages.
+    #[cfg(feature = "provider-local-distributed")]
     Chain(chain::ChainModel),
 }
 
@@ -590,12 +607,14 @@ macro_rules! on_model {
             Model::Gpu($m) => $call,
             #[cfg(feature = "provider-local-gpu")]
             Model::Split($m) => $call,
+            #[cfg(feature = "provider-local-distributed")]
             Model::Chain($m) => $call,
         }
     };
 }
 
 // After `on_model!`, which it uses.
+#[cfg(feature = "provider-local-distributed")]
 pub(crate) mod transfer;
 
 impl Model {
@@ -752,6 +771,7 @@ impl Model {
     ///
     /// [`CucaError::Config`] for a `device` compiled out or a range that is
     /// no part of the model; otherwise as [`Model::load`].
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn load_stage(
         content: &gguf::Content,
         context_length: usize,
@@ -780,6 +800,7 @@ impl Model {
         clippy::too_many_arguments,
         reason = "the load's independent inputs; a struct would only rename them"
     )]
+    #[cfg(feature = "provider-local-distributed")]
     fn load_part(
         content: &gguf::Content,
         context_length: usize,
@@ -840,6 +861,7 @@ impl Model {
     /// The first worker's refusal (unreachable, another file, range or
     /// sizing), a range that leaves the local stage no layer, or as
     /// [`Model::load`].
+    #[cfg(feature = "provider-local-distributed")]
     #[expect(
         clippy::too_many_arguments,
         reason = "the load's independent inputs; a struct would only rename them"
@@ -884,6 +906,7 @@ impl Model {
     /// # Errors
     ///
     /// As [`Model::load_chain`].
+    #[cfg(feature = "provider-local-distributed")]
     #[expect(
         clippy::too_many_arguments,
         reason = "the load's independent inputs; a struct would only rename them"
@@ -899,6 +922,8 @@ impl Model {
         embedding: bool,
         fingerprint: u64,
     ) -> Result<Self, CucaError> {
+        #[cfg(not(feature = "provider-local-drafters"))]
+        let _ = embedding;
         let hp = read_hparams(content)?;
         let Some(first) = links.last().map(|(range, _)| range.end) else {
             return Err(CucaError::Config(
@@ -909,7 +934,7 @@ impl Model {
             first,
             end: hp.n_layer,
         };
-        let mut local = Self::load_part(
+        let local = Self::load_part(
             content,
             context_length,
             device,
@@ -921,9 +946,14 @@ impl Model {
         )?;
         // A drafter starts from a token's embedding: the last stage keeps
         // the table even when its head is not tied to it.
-        if embedding && let Model::Cpu(stage) = &mut local {
-            stage.keep_embedding(content)?;
-        }
+        #[cfg(feature = "provider-local-drafters")]
+        let local = {
+            let mut local = local;
+            if embedding && let Model::Cpu(stage) = &mut local {
+                stage.keep_embedding(content)?;
+            }
+            local
+        };
         let links = links
             .into_iter()
             .map(|(range, transport)| (range, transport, holds_engram(&hp, range)))
@@ -950,6 +980,7 @@ impl Model {
     ///
     /// As [`cpu::Transformer::forward_stage`]; [`CucaError::Provider`] for a
     /// model that is not a single-device stage.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn forward_stage(
         &mut self,
         batch: &Batch<'_>,
@@ -967,15 +998,18 @@ impl Model {
 
     /// The zero recurrent state at position 0 for `slot` (a sequence start,
     /// or after a failed pass), on a model that is not a chain's.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn reset_slot(&mut self, slot: StateSlot) {
         on_model!(self, m => m.reset_slot(slot.0));
     }
 
     /// The CPU engine that runs the layers a drafter reads the K/V of: the
     /// model itself, or the last stage of a chain.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn local_cpu(&self) -> Option<&cpu::Transformer> {
         match self {
             Model::Cpu(m) => Some(m),
+            #[cfg(feature = "provider-local-distributed")]
             Model::Chain(m) => m.local().local_cpu(),
             #[cfg(feature = "provider-local-gpu")]
             _ => None,
@@ -984,10 +1018,11 @@ impl Model {
 
     /// The GPU engine that runs the layers a drafter reads the K/V of: the
     /// model itself, or the last stage of a chain.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     pub(crate) fn local_gpu(&self) -> Option<&gpu::GpuTransformer> {
         match self {
             Model::Gpu(m) => Some(m),
+            #[cfg(feature = "provider-local-distributed")]
             Model::Chain(m) => m.local().local_gpu(),
             _ => None,
         }
@@ -1002,6 +1037,7 @@ impl Model {
             Model::Gpu(_) => None,
             #[cfg(feature = "provider-local-gpu")]
             Model::Split(m) => Some((m.gpu_layers(), m.n_layer())),
+            #[cfg(feature = "provider-local-distributed")]
             Model::Chain(_) => None,
         }
     }
@@ -1015,6 +1051,7 @@ impl Model {
             Model::Cpu(_) => Vec::new(),
             Model::Gpu(m) => m.adapters(),
             Model::Split(m) => m.adapters(),
+            #[cfg(feature = "provider-local-distributed")]
             Model::Chain(m) => m.local().adapters(),
         }
     }
@@ -1034,12 +1071,14 @@ impl Model {
             Model::Gpu(m) => m.engram_counters(),
             #[cfg(feature = "provider-local-gpu")]
             Model::Split(m) => m.engram_counters(),
+            #[cfg(feature = "provider-local-distributed")]
             Model::Chain(m) => m.engram_counters(),
         }
     }
 
     /// The call counters of the remote stages, in layer order with their
     /// names; empty unless the model is a chain.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn stage_counters(&self) -> Vec<(String, std::sync::Arc<chain::StageCounters>)> {
         match self {
             Model::Chain(m) => m.stage_counters(),
@@ -1060,6 +1099,7 @@ impl Model {
             Model::Gpu(m) => m.engram_prefetch(history, tokens),
             #[cfg(feature = "provider-local-gpu")]
             Model::Split(m) => m.engram_prefetch(history, tokens),
+            #[cfg(feature = "provider-local-distributed")]
             Model::Chain(m) => m.local().engram_prefetch(history, tokens),
         }
     }
@@ -1106,6 +1146,7 @@ impl Model {
         batch: &Batch<'_>,
         hints: &[StepHint<'_>],
     ) -> Result<Vec<cpu::Forward>, CucaError> {
+        #[cfg(feature = "provider-local-distributed")]
         if let Model::Chain(m) = self {
             return m.forward_batch_hinting(batch, hints);
         }
@@ -1117,6 +1158,7 @@ impl Model {
     }
 
     /// The architecture.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn arch(&self) -> arch::Arch {
         on_model!(self, m => m.arch())
     }
@@ -1144,6 +1186,7 @@ impl Model {
             Model::Gpu(m) => m.snapshot(slot.0).map(RecurrentSnapshot::Gpu),
             #[cfg(feature = "provider-local-gpu")]
             Model::Split(m) => m.snapshot(slot.0).map(RecurrentSnapshot::Split),
+            #[cfg(feature = "provider-local-distributed")]
             Model::Chain(m) => m.snapshot(slot.0),
         }
     }
@@ -1166,6 +1209,7 @@ impl Model {
             return Ok(());
         }
         match (self, snapshot) {
+            #[cfg(feature = "provider-local-distributed")]
             (Model::Chain(m), snapshot) => m.restore(slot.0, snapshot, len),
             (Model::Cpu(m), None) => {
                 m.reset_slot(slot.0);
@@ -1190,6 +1234,7 @@ impl Model {
             (Model::Split(m), Some(RecurrentSnapshot::Split(snapshot))) => {
                 m.restore(slot.0, snapshot, len)
             }
+            #[cfg(any(feature = "provider-local-gpu", feature = "provider-local-distributed"))]
             _ => Err(err("the snapshot comes from another device")),
         }
     }
@@ -1206,6 +1251,10 @@ impl Model {
     /// [`Model::rewind`]: unbounded unless the model is hybrid
     /// ([`cpu::MAX_VERIFY_ROWS`] then, on either device). A layer stage's
     /// answer follows its workers' (see `chain`).
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-distributed"
+    ))]
     pub(crate) fn rollback_rows(&self) -> usize {
         on_model!(self, m => m.rollback_rows())
     }
@@ -1225,12 +1274,15 @@ impl Model {
     /// engine masks them in the logits it reads. The models that only
     /// return logits ignore it.
     pub(crate) fn set_suppressed(&mut self, ids: &[u32]) {
+        #[cfg(not(any(feature = "provider-local-gpu", feature = "provider-local-distributed")))]
+        let _ = ids;
         match self {
             Model::Cpu(_) => {}
             #[cfg(feature = "provider-local-gpu")]
             Model::Gpu(m) => m.set_suppressed(ids),
             #[cfg(feature = "provider-local-gpu")]
             Model::Split(m) => m.set_suppressed(ids),
+            #[cfg(feature = "provider-local-distributed")]
             Model::Chain(m) => m.set_suppressed(ids),
         }
     }

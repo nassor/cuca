@@ -25,8 +25,9 @@
 //! asks for it.
 
 use super::arch::Arch;
+#[cfg(any(test, feature = "provider-local-qwen4"))]
+use super::cpu::rowops::dot;
 use super::csa::usize_array;
-use super::hc::dot;
 use super::meta_err;
 use super::params::Keys;
 use crate::error::CucaError;
@@ -53,11 +54,13 @@ impl QsaSpec {
     }
 
     /// Complete groups a query at `rank` sees.
+    #[cfg(any(test, feature = "provider-local-qwen4"))]
     pub(crate) fn visible(&self, rank: usize) -> usize {
         (rank + 1) / self.ratio
     }
 
     /// Whether a query at `rank` attends to every position before it.
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) fn dense(&self, rank: usize) -> bool {
         self.visible(rank) <= self.blocks
     }
@@ -143,6 +146,7 @@ pub(crate) fn read_qsa(
 
 /// The score of one group for one query: `(sum over heads h of
 /// max(0, iq_h . key)) / sqrt(dim)`, heads in ascending order.
+#[cfg(any(test, feature = "provider-local-qwen4"))]
 pub(crate) fn score(spec: &QsaSpec, iq: &[f32], key: &[f32]) -> f32 {
     let mut sum = 0.0f32;
     for head in iq.chunks_exact(spec.dim).take(spec.heads) {
@@ -152,6 +156,7 @@ pub(crate) fn score(spec: &QsaSpec, iq: &[f32], key: &[f32]) -> f32 {
 }
 
 /// In place `rms(v) * norm` of one vector.
+#[cfg(any(test, feature = "provider-local-qwen4"))]
 pub(crate) fn norm_row(v: &mut [f32], norm: &[f32], eps: f32) {
     let inv = ((dot(v, v) / v.len() as f32) + eps).sqrt().recip();
     for (x, w) in v.iter_mut().zip(norm) {
@@ -162,6 +167,7 @@ pub(crate) fn norm_row(v: &mut [f32], norm: &[f32], eps: f32) {
 /// The pooled key of one group: the mean of the `ratio` member rows of
 /// `members` (`ratio * dim` floats, ascending rank, summed in that order and
 /// multiplied by `1 / ratio`), then `rms * norm`. The caller rotates it.
+#[cfg(any(test, feature = "provider-local-qwen4"))]
 pub(crate) fn pool(spec: &QsaSpec, members: &[f32], norm: &[f32], eps: f32, out: &mut [f32]) {
     out.fill(0.0);
     for row in members.chunks_exact(spec.dim).take(spec.ratio) {
@@ -178,6 +184,7 @@ pub(crate) fn pool(spec: &QsaSpec, members: &[f32], norm: &[f32], eps: f32, out:
 
 /// NEOX rotation of the first `2 * cos.len()` values of `v`: the pair
 /// `(v[i], v[i + half])` becomes `(a cos - b sin, a sin + b cos)`.
+#[cfg(any(test, feature = "provider-local-qwen4"))]
 pub(crate) fn rotate(v: &mut [f32], cos: &[f32], sin: &[f32]) {
     let half = cos.len();
     for i in 0..half {
@@ -193,6 +200,7 @@ pub(crate) fn rotate(v: &mut [f32], cos: &[f32], sin: &[f32]) {
 /// query is dense the single run is `(0, rank + 1)`; past that it is every
 /// member of the `blocks` best groups (score descending, ties to the lower
 /// group) plus the tail `[ratio * visible, rank + 1)`.
+#[cfg(any(test, feature = "provider-local-qwen4"))]
 pub(crate) fn runs(spec: &QsaSpec, rank: usize, scores: &[f32], out: &mut Vec<(usize, usize)>) {
     out.clear();
     let visible = spec.visible(rank);

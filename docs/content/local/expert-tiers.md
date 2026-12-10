@@ -31,12 +31,12 @@ experts { tiered ram_bytes="600m"; }
 ```
 
 ```bash,name=Linux and macOS: the example with tiered experts
-RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local -- --config olmoe-tiered.kdl
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local-download -- --config olmoe-tiered.kdl
 ```
 
 ```powershell,name=Windows (PowerShell): the example with tiered experts
 $env:RUSTFLAGS = "-C target-cpu=native"
-cargo run --release --example local_model --features provider-local -- --config olmoe-tiered.kdl
+cargo run --release --example local_model --features provider-local-download -- --config olmoe-tiered.kdl
 ```
 
 After the reply, the example prints the cache counters on stderr:
@@ -144,7 +144,7 @@ The shared expert and the router are dense weights and always stay in memory. A 
 
 Heat counts how often each expert was picked. A model starts cold, with empty caches. `LocalModel::expert_heat()` returns the learned counters as `Option<ExpertHeat>`. `ExpertHeat` implements serde's `Serialize` and `Deserialize`. Pass it back as `ExpertTiers::warm_from` and the next load starts warm: it seeds the counters and loads the hottest experts of every layer at startup, the device tier first and then the RAM tier. A heat file from a model of another shape fails the load.
 
-```rust,name=Save the heat and start warm next time (provider-local)
+```rust,name=Save the heat and start warm next time (provider-local-download)
 use cuca::{ExpertHeat, ExpertPlacement, ExpertTiers, LocalModel, LocalModelConfig, ModelSource};
 
 const HEAT_FILE: &str = "olmoe-heat.json";
@@ -180,7 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The example needs `cargo add serde_json` and `cargo add tokio --features rt,macros` next to `cuca` with the `provider-local` feature. Heat lives in memory only: the library writes no file.
+The example needs `cargo add serde_json` and `cargo add tokio --features rt,macros` next to `cuca` with the `provider-local-download` feature (it downloads the preset; `provider-local` alone loads it once it is in the cache). Heat lives in memory only: the library writes no file.
 
 ## Counters
 

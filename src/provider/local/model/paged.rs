@@ -136,6 +136,11 @@ pub(crate) struct Sizing {
 impl Sizing {
     /// One sequence over twice `context_length` positions, in the largest
     /// calls the engine makes.
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-distributed",
+        test
+    ))]
     pub(crate) fn single(context_length: usize) -> Self {
         Self {
             max_sequences: 1,
@@ -235,6 +240,7 @@ impl KvLayout {
     /// The least common multiple of the groups' strides: a prefix that ends
     /// at a multiple of `BLOCK_SIZE * step` positions ends at a block of
     /// every group.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn step(&self) -> usize {
         self.groups.iter().map(|g| g.stride).fold(1, lcm)
     }
@@ -603,6 +609,7 @@ impl KvPools {
     /// `0..upto`: every pool, a sliding group's too (`reserve` fills those
     /// whether or not [`KvPools::can_give`] gates them), has the free and the
     /// cached blocks (evicted on demand) the sequence still needs.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn fits(&self, seq: &SeqBlocks, upto: usize) -> bool {
         self.groups
             .iter()
@@ -644,6 +651,7 @@ impl KvPools {
 
     /// The least common multiple of the groups' strides, see
     /// [`KvLayout::step`].
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn step(&self) -> usize {
         self.groups.iter().map(|g| g.stride).fold(1, lcm)
     }
@@ -666,6 +674,7 @@ impl KvPools {
     /// `BLOCK_SIZE * step`, `to` exceeds `ids`, the store no longer holds the
     /// first `from` positions, or a pool lacks the blocks (the pools are as
     /// they were).
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn adopt(
         &mut self,
         ids: &[u32],
@@ -1377,6 +1386,7 @@ mod tests {
     /// An imported prefix gets no block below the window of a sliding group,
     /// and is named only once the caller files it.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn adopt_gives_a_sliding_group_only_the_blocks_of_its_window() {
         let mut p = pools(&[(None, 16), (Some(20), 16)]);
         let toks = ids(0, 100);
@@ -1407,6 +1417,7 @@ mod tests {
     /// An import that does not fit changes nothing, and one that is
     /// abandoned gives every block back.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_failed_or_abandoned_adopt_leaves_the_pools_as_they_were() {
         let mut p = pools(&[(None, 6)]);
         let toks = ids(0, 96);
@@ -1454,6 +1465,7 @@ mod tests {
     /// A prefix imported behind blocks the store already holds is found in
     /// full once filed, in whole blocks of every group.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn an_adopted_prefix_is_found_whole_after_finish() {
         let mut p = strided_pools(&[(None, 1, 16), (None, 2, 16)]);
         let toks = ids(0, 100);

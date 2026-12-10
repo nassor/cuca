@@ -16,13 +16,16 @@ use std::path::{Path, PathBuf};
 use crate::provider::local::gguf;
 use serde_json::Value;
 
+use crate::provider::local::model::Want;
 use crate::provider::local::model::cpu::{Hidden, Transformer};
-use crate::provider::local::model::{Want, prefill_chunk};
+#[cfg(feature = "provider-local-download")]
+use crate::provider::local::model::prefill_chunk;
 use crate::provider::local::{
     ConvertConfig, LocalModelConfig, ModelSource, WeightQuant, resolve_model_path,
 };
 
 /// `(repo, revision)` of the checkpoints with a safetensors oracle.
+#[cfg(feature = "provider-local-download")]
 const PINNED: &[(&str, &str)] = &[
     (
         "allenai/OLMo-2-0425-1B-Instruct",
@@ -146,6 +149,7 @@ pub(super) fn greedy_continuation(
 }
 
 /// The oracle dump made from `repo@revision`'s own safetensors.
+#[cfg(feature = "provider-local-download")]
 fn dump_for(dir: &Path, repo: &str, revision: &str) -> Option<Value> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         if entry.path().extension().is_none_or(|e| e != "json") {
@@ -165,6 +169,7 @@ fn dump_for(dir: &Path, repo: &str, revision: &str) -> Option<Value> {
     None
 }
 
+#[cfg(feature = "provider-local-download")]
 fn ids(v: &Value) -> Vec<u32> {
     v.as_array()
         .map(|a| {
@@ -177,6 +182,7 @@ fn ids(v: &Value) -> Vec<u32> {
 }
 
 #[test]
+#[cfg(feature = "provider-local-download")]
 fn converted_checkpoints_match_the_transformers_oracle() {
     let Some(ref_dir) = crate::test_config::get().oracle.ref_dir.clone() else {
         return skip("set `oracle { ref_dir \"...\" }` in cuca-test.kdl to the oracle dumps");

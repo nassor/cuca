@@ -29,7 +29,7 @@
 //! `chat_template` or `chat_template_file` (the template replaces the GGUF's);
 //! `device` (`cpu`, the default, `vulkan`, `vulkan:<n>`, `metal`,
 //! `cuda[:<n>]` or `rocm[:<n>]`; a GPU device needs its feature,
-//! `--features provider-local-vulkan`, ...) and `shards` (more devices to
+//! `--features provider-local-full,provider-local-vulkan`, ...) and `shards` (more devices to
 //! split the model over: tensor parallelism; `device "vulkan:0"` with
 //! `shards "vulkan:0"` exercises the path on one GPU); `gpu_layers` (layer
 //! offload: the last `n` layers on the GPU device, the rest on the CPU; the
@@ -41,7 +41,7 @@
 //!
 //! ```sh
 //! # cuca-test.kdl: local { model { source "qwen3-0.6b-q8_0"; }; }
-//! RUSTFLAGS="-C target-cpu=native" cargo test --release --features provider-local --test provider_local -- --test-threads=1 --nocapture
+//! RUSTFLAGS="-C target-cpu=native" cargo test --release --features provider-local-full --test provider_local -- --test-threads=1 --nocapture
 //! ```
 //!
 //! # Scenarios and capabilities
@@ -85,7 +85,7 @@
 //! else the built-in `SamplingConfig` ones) with the fixed request seed 1, and
 //! print `MATRIX|<scenario>|DECODING|...`; the run stays reproducible.
 
-#![cfg(feature = "provider-local")]
+#![cfg(feature = "provider-local-full")]
 
 mod local_env;
 

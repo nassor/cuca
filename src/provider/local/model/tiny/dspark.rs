@@ -8,11 +8,11 @@ use std::fs::File;
 
 use super::deepseek41::{
     DS_FF, DS_HEAD_DIM, DS_HEADS, DS_OUT_GROUPS, DS_OUT_RANK, DS_Q_LORA, DS_ROT, DS_STREAMS,
-    DS_WINDOW, Raw, mxfp4_bytes, raw_f32, raw_q,
+    DS_WINDOW, Raw, raw_f32, raw_q,
 };
 use super::{
-    DFLASH_MASK, GgmlDType, Lcg, N_EMBD, TinyModel, VOCAB, Value, gguf, kv, norm, overlay,
-    quantized, temp_path, u,
+    DFLASH_MASK, GgmlDType, Lcg, N_EMBD, TinyModel, VOCAB, Value, gguf, kv, mxfp4_bytes, norm,
+    overlay, quantized, temp_path, u,
 };
 use crate::provider::local::gguf::GgufType;
 

@@ -63,6 +63,7 @@ use crate::error::CucaError;
 const SPACE_MARK: char = '\u{2581}';
 
 /// Whether `name` is a `tokenizer.ggml.pre` value this module implements.
+#[cfg(feature = "provider-local-convert")]
 pub(crate) fn supports_pre(name: &str) -> bool {
     Pre::from_name(Some(name)).is_some()
 }

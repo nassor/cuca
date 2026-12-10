@@ -48,6 +48,7 @@ use std::sync::{Mutex, PoisonError};
 
 use super::params::DeltaSpec;
 use super::pool::for_each;
+#[cfg(feature = "provider-local-distributed")]
 use super::transfer::DeltaRows;
 
 /// The l2 normalisation epsilon of the query and key (the reference
@@ -98,6 +99,7 @@ impl DeltaState {
     }
 
     /// The state as flat rows, for a transfer.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn to_rows(&self) -> DeltaRows {
         DeltaRows {
             conv: self.conv.clone(),
@@ -106,6 +108,7 @@ impl DeltaState {
     }
 
     /// The state a [`DeltaState::to_rows`] made.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn from_rows(rows: DeltaRows) -> Self {
         Self {
             conv: rows.conv,
@@ -115,6 +118,7 @@ impl DeltaState {
 
     /// A state with only a convolution history (an n-gram cell's snapshot,
     /// [`NgramCell`](super::ngram::NgramCell)).
+    #[cfg(any(test, feature = "provider-local-qwen4"))]
     pub(crate) fn from_conv(conv: Vec<f32>) -> Self {
         Self {
             conv,

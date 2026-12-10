@@ -42,9 +42,11 @@ use super::super::engram_io::EngramCounters;
 use super::super::paged::{BLOCK_SIZE, KvLayout, NO_BLOCK};
 use super::super::params::{Hparams, LayerSpec};
 use super::super::{csa_kernel, hc_kernel, qdq_kernel, topk_kernel};
+#[cfg(feature = "provider-local-distributed")]
+use super::BlockWrite;
 use super::{
-    BlockWrite, Cut, LayerRange, LayerWeights, Mixer, Ran, Seg, Weight, WeightReader, Weights, err,
-    linear, name, read_f32, rms,
+    Cut, LayerRange, LayerWeights, Mixer, Ran, Seg, Weight, WeightReader, Weights, err, linear,
+    name, read_f32, rms,
 };
 use crate::error::CucaError;
 
@@ -485,6 +487,7 @@ impl HyperState {
 /// CPU engine's pool of one head. A window pool holds no separate values
 /// (a position's key row is also its value), which is the canonical empty `v`
 /// of a `kv_is_value` layer.
+#[cfg(feature = "provider-local-distributed")]
 impl HyperState {
     /// The pool of layer `il`'s window rows or, with `compressed`, of its
     /// compressed rows.

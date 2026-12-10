@@ -32,7 +32,7 @@ You build a `UnifiedRequest`, and `CucaClient::generate_stream` returns a stream
 
 ## Local engine
 
-`provider-local` runs a GGUF model in Rust, with no llama.cpp and no FFI written by cuca: candle on the CPU, burn and CubeCL on a GPU through the `provider-local-vulkan`, `-metal`, `-cuda` or `-rocm` feature. It reads the architecture from the file and supports 21, among them Gemma 4, Qwen 3.5, Qwen 4, Mistral Small 4 and DeepSeek-V4.1. A preset name downloads a pinned file, and a Hugging Face safetensors checkpoint is converted once to a cached GGUF. See [Choose a model](https://nassor.github.io/cuca/local/models/) and [Model files and downloads](https://nassor.github.io/cuca/local/model-sources/).
+`provider-local` runs a GGUF model in Rust, with no llama.cpp and no FFI written by cuca: candle on the CPU, burn and CubeCL on a GPU through the `provider-local-vulkan`, `-metal`, `-cuda` or `-rocm` feature. It reads the architecture from the file and supports 21, among them Gemma 4, Qwen 3.5, Qwen 4, Mistral Small 4 and DeepSeek-V4.1. A preset name downloads a pinned file, and a Hugging Face safetensors checkpoint is converted once to a cached GGUF. The `provider-local` feature is the core (a GGUF file on the CPU, 17 of the 21 architectures as main models, no C build; the drafter architectures need `provider-local-drafters`); `provider-local-download`, `-convert`, `-drafters`, `-distributed`, `-deepseek41` and `-qwen4` add downloads, checkpoint conversion, speculative decoding, layer stages, DeepSeek-V4.1 and Qwen4, and `provider-local-full` turns on all of them. See [Choose a model](https://nassor.github.io/cuca/local/models/) and [Model files and downloads](https://nassor.github.io/cuca/local/model-sources/).
 
 ### VRAM, RAM and SSD
 
@@ -54,7 +54,7 @@ experts { tiered device_bytes="4g" ram_bytes="12g"; }
 ```
 
 ```
-cargo run --release --example local_model --features provider-local-vulkan -- --config moe.kdl
+cargo run --release --example local_model --features provider-local-vulkan,provider-local-download -- --config moe.kdl
 ```
 
 The same keys go in a `model` node of the server's `serve` section, and in library mode they are the fields of `LocalModelConfig`. On an RX 9070 XT (16 GB) with 125 GB of RAM, Muse Glimmer 30B (16.27 GB) decodes at 8.3 tokens/s with 38 of 52 layers on the GPU, against 3.5 on the CPU alone. DeepSeek-V4.1, a 507 GB converted set, runs from an NVMe SSD behind 90 GiB of expert cache in RAM: 2.15 tokens/s on the CPU alone, 1.96 with attention on the GPU in 12.5 GiB of VRAM. [Fit a large model](https://nassor.github.io/cuca/local/placement/) explains each option, and [Run DeepSeek-V4.1](https://nassor.github.io/cuca/local/deepseek-v41/) walks through the largest model.
@@ -63,7 +63,7 @@ The same keys go in a `model` node of the server's `serve` section, and in libra
 
 <img src="docs/static/mode-library.svg" alt="LocalModel::load reads a preset, a GGUF file or a checkpoint and starts an engine thread in your process. Your application sends a UnifiedRequest to it through a CucaClient and receives Text, Thinking and ToolCall blocks." width="660">
 
-The model runs inside your program, through the same `CucaClient` as the HTTP providers. With `cuca` added with `--features provider-local`, plus `tokio` and `futures-util`:
+The model runs inside your program, through the same `CucaClient` as the HTTP providers. With `cuca` added with `--features provider-local-download` (the default model is downloaded on first use), plus `tokio` and `futures-util`:
 
 ```rust
 use cuca::types::{MessageContentBlock, ProviderEndpoint};

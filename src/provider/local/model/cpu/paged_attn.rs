@@ -223,6 +223,7 @@ pub(crate) fn attend_paged_rows(
 /// # Errors
 ///
 /// As [`attend_paged_rows`], and a row without runs.
+#[cfg(feature = "provider-local-qwen4")]
 #[expect(
     clippy::too_many_arguments,
     reason = "one attention call's inputs; a struct would only rename them"

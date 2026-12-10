@@ -63,6 +63,7 @@ fn by_logit_desc(a: &(f32, u32), b: &(f32, u32)) -> Ordering {
 /// order of [`sample`]: the surviving candidates with their normalised
 /// probabilities. Speculative sampling needs both the target's and the
 /// drafter's distribution of the same token.
+#[cfg(any(feature = "provider-local-drafters", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct Dist {
     /// `(probability, id)` of the surviving candidates (in no particular
@@ -70,11 +71,12 @@ pub(crate) struct Dist {
     candidates: Vec<(f32, u32)>,
 }
 
-/// Reusable candidate buffer for [`sample`] and [`Dist::warp`]: it keeps its
+/// Reusable candidate buffer for [`sample`] and `Dist::warp`: it keeps its
 /// capacity between tokens.
 #[derive(Debug, Default)]
 pub(crate) struct Scratch(Vec<(f32, u32)>);
 
+#[cfg(any(feature = "provider-local-drafters", test))]
 impl Dist {
     /// Warp `logits` (scaled in place by `temperature`): top-k, softmax,
     /// top-p. `temperature` must be positive. The returned distribution owns
@@ -149,7 +151,7 @@ const NUCLEUS_FIRST: usize = 256;
 /// the survivors with unnormalised (post-softmax, pre-renormalisation)
 /// probabilities of the full distribution. A top-p cut leaves them most likely
 /// first; without one (whole vocabulary, `top_p >= 1`) they stay in
-/// vocabulary order, which [`sample`] and [`Dist`] do not depend on.
+/// vocabulary order, which [`sample`] and `Dist` do not depend on.
 ///
 /// With `top_k` set, only the `top_k` best are kept ([`select_top_k`]) and
 /// sorted. Without it the vocabulary is never sorted: the softmax runs over
@@ -333,6 +335,10 @@ pub(crate) fn sample(
 /// The greedy choice of `logits` (as [`greedy`]) and its probability under a
 /// softmax at temperature 1, in one pass over the logits (0 when no logit is
 /// finite).
+#[cfg(any(
+    feature = "provider-local-drafters",
+    all(test, feature = "provider-local-gpu")
+))]
 pub(crate) fn greedy_with_prob(logits: &[f32]) -> (u32, f32) {
     let mut best = 0usize;
     let mut max = f32::NEG_INFINITY;

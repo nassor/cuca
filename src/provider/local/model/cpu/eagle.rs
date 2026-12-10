@@ -170,6 +170,7 @@ impl EagleHead {
                 table: &self.table,
                 read_len: None,
             },
+            #[cfg(feature = "provider-local-qwen4")]
             index: None,
         }
     }
@@ -493,11 +494,16 @@ pub(crate) fn check_compat(
 #[cfg(test)]
 mod tests {
     use crate::provider::local::gguf::Value;
+    #[cfg(feature = "provider-local-convert")]
     use serde_json::Value as Json;
 
-    use super::super::hybrid_tests::{content_of, load_dequantized};
+    use super::super::hybrid_tests::content_of;
+    #[cfg(feature = "provider-local-convert")]
+    use super::super::hybrid_tests::load_dequantized;
     use super::*;
+    #[cfg(feature = "provider-local-convert")]
     use crate::provider::local::WeightQuant;
+    #[cfg(feature = "provider-local-convert")]
     use crate::provider::local::convert::{convert, hf::CheckpointDir};
     use crate::provider::local::model::tiny::{
         CONTEXT, Lcg, N_EMBD, TinyEagle, TinyMistral4, TinyModel, VOCAB, load, write_mistral4,
@@ -543,6 +549,7 @@ mod tests {
     }
 
     /// Every float of a JSON array of arrays of numbers, in order.
+    #[cfg(feature = "provider-local-convert")]
     fn flat(v: &Json) -> Vec<f32> {
         match v {
             Json::Array(items) => items.iter().flat_map(flat).collect(),
@@ -550,6 +557,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "provider-local-convert")]
     fn max_diff(a: &[f32], b: &[f32]) -> f32 {
         assert_eq!(a.len(), b.len());
         a.iter().zip(b).fold(0.0, |m, (x, y)| m.max((x - y).abs()))
@@ -565,6 +573,7 @@ mod tests {
     /// (hidden row first, no Llama 4 query scaling, RoPE position `j + 1`) is
     /// far from the engine's logits, so the comparison notices each mistake.
     #[test]
+    #[cfg(feature = "provider-local-convert")]
     fn the_converted_drafter_matches_the_transformers_reference() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/provider/local/testdata/eagle");
@@ -938,6 +947,7 @@ mod tests {
     /// `local { model { drafter dir="..." } }` (the drafter checkpoint directory), both in cuca-test.kdl. Skips
     /// without them.
     #[test]
+    #[cfg(feature = "provider-local-convert")]
     fn the_published_drafter_matches_the_published_target_header() {
         let config = crate::test_config::get();
         let (Some(model), Some(dir)) = (config.local_path(), config.drafter_path()) else {

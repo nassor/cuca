@@ -34,6 +34,7 @@ use super::super::paged::{BLOCK_SIZE, KvLayout, NO_BLOCK};
 use super::super::params::Hparams;
 use super::super::qsa::{self, QsaSpec};
 use super::super::{csa_kernel, topk_kernel};
+use super::merged::{GPair, load_pair};
 use super::{
     DeltaSlot, GEMV_ROWS, KvLayers, LayerWeights, Mixer, Pass, RopeRows, Seg, Weight, WeightReader,
     Weights, attend, err, gather_view, linear, read_f32, rms, rope, row_range, take_pool,
@@ -41,52 +42,6 @@ use super::{
 use crate::error::CucaError;
 
 // ---- weights --------------------------------------------------------------
-
-/// Two projections of one input: one merged `[a | b]` matrix (with the first
-/// part's output rows) or the two matrices.
-pub(super) enum GPair {
-    Merged(Weight, usize),
-    Split(Weight, Weight),
-}
-
-impl GPair {
-    /// Both outputs over `x [t, in]`, split along the last dimension.
-    pub(super) fn forward(&self, x: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
-        match self {
-            GPair::Merged(w, first) => {
-                let y = linear(x, w);
-                let [_, n] = y.dims();
-                (
-                    y.clone().narrow(1, 0, *first),
-                    y.narrow(1, *first, n - first),
-                )
-            }
-            GPair::Split(a, b) => (linear(x.clone(), a), linear(x, b)),
-        }
-    }
-}
-
-/// The pair `names` (full tensor names: the merged one, then the halves)
-/// with `rows` output rows per part over `cols` inputs.
-pub(super) fn load_pair(
-    reader: &mut WeightReader<'_>,
-    merged: bool,
-    names: [&str; 3],
-    rows: [usize; 2],
-    cols: usize,
-) -> Result<GPair, CucaError> {
-    if merged {
-        Ok(GPair::Merged(
-            reader.matrix(names[0], rows[0] + rows[1], cols)?,
-            rows[0],
-        ))
-    } else {
-        Ok(GPair::Split(
-            reader.matrix(names[1], rows[0], cols)?,
-            reader.matrix(names[2], rows[1], cols)?,
-        ))
-    }
-}
 
 /// The down projection of a site: a block site's also yields the
 /// write-back weights.
@@ -114,6 +69,7 @@ pub(super) struct GLayer {
 impl GLayer {
     /// The attention site's block input of the stream `x [t, S * D]`: what
     /// a prediction head projects its K/V rows from.
+    #[cfg(feature = "provider-local-drafters")]
     pub(super) fn attn_input(&self, x: Tensor<2>, spec: GatedSpec, eps: f64) -> Tensor<2> {
         self.attn.mix(x, spec, eps).0
     }
@@ -557,7 +513,7 @@ impl Weights {
                     None => y,
                 }
             }
-            Mixer::Mla(_) | Mixer::Csa(_) => {
+            _ => {
                 return Err(err(format!(
                     "layer {il}: a gated-residual layer has a delta-net or attention mixer"
                 )));

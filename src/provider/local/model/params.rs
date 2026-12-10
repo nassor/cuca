@@ -332,6 +332,10 @@ pub(crate) struct Hparams {
     pub(crate) n_embd: usize,
     /// Width of the hidden state the model exchanges with its partner: the
     /// target's `n_embd` for a drafter (`embedding_length_out`), else `n_embd`.
+    #[cfg_attr(
+        not(feature = "provider-local-drafters"),
+        expect(dead_code, reason = "only a drafter's partner reads it")
+    )]
     pub(crate) n_embd_out: usize,
     /// Maximum context length the checkpoint was trained for.
     pub(crate) n_ctx_train: usize,
@@ -368,11 +372,19 @@ pub(crate) struct Hparams {
     /// for architectures that embed them) that hold a multi-token-prediction
     /// head instead of trunk layers: blocks `n_layer..n_layer +
     /// nextn_predict_layers`. The trunk loaders ignore them.
+    #[cfg_attr(
+        not(any(feature = "provider-local-drafters", test)),
+        expect(dead_code, reason = "only the in-trunk head reads it")
+    )]
     pub(crate) nextn_predict_layers: usize,
     /// Geometry of the first prediction block, block `n_layer` (an
     /// attention block that owns its K/V; `None` without prediction
     /// blocks). It is not part of [`Hparams::layers`], so the trunk's K/V
     /// accounting ([`KvLayout`](super::paged::KvLayout)) leaves it out.
+    #[cfg_attr(
+        not(any(feature = "provider-local-drafters", test)),
+        expect(dead_code, reason = "only the in-trunk head reads it")
+    )]
     pub(crate) nextn: Option<LayerSpec>,
     /// Hyper-connection residual streams
     /// ([`Behavior::hyper_connections`](super::arch::Behavior)).
@@ -1214,7 +1226,9 @@ pub(crate) fn md(entries: &[(&str, Value)]) -> Metadata {
 
 #[cfg(test)]
 mod tests {
-    use crate::provider::local::gguf::Value::{Array, Bool, F32, I32, String as Str, U32, U64};
+    use crate::provider::local::gguf::Value::{Array, Bool, F32, String as Str, U32};
+    #[cfg(feature = "provider-local-qwen4")]
+    use crate::provider::local::gguf::Value::{I32, U64};
 
     use super::super::paged::KvLayout;
     use super::super::rope::RopeKind;
@@ -2117,6 +2131,7 @@ mod tests {
     /// The metadata of unsloth's Qwen4-35B-A3B (part 1 of `UD-Q4_K_M`),
     /// without the tokenizer keys. The bucket counts between the first two
     /// and the last are stand-ins of the same size.
+    #[cfg(feature = "provider-local-qwen4")]
     pub(crate) fn qwen4_metadata() -> Metadata {
         let recurrent: Vec<Value> = (0..41)
             .map(|il| Bool(il < 40 && (il + 1) % 4 != 0))
@@ -2189,6 +2204,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-qwen4")]
     fn qwen4_resolves_gated_streams_sparse_attention_and_the_ngram_layer() {
         use super::super::qsa::QsaSpec;
         let p = Hparams::from_metadata(&qwen4_metadata(), &none).unwrap();
@@ -2243,6 +2259,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-qwen4")]
     fn qwen4_recurrent_layers_are_checked() {
         let mut meta = qwen4_metadata();
         meta.insert(

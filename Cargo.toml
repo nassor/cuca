@@ -24,6 +24,13 @@ features = [
     "provider-vllm",
     "provider-lmstudio",
     "provider-local",
+    "provider-local-download",
+    "provider-local-convert",
+    "provider-local-drafters",
+    "provider-local-distributed",
+    "provider-local-deepseek41",
+    "provider-local-qwen4",
+    "provider-local-full",
     "provider-local-gpu",
     "provider-local-vulkan",
     "provider-local-metal",
@@ -75,8 +82,9 @@ doctest = false
 #   tracing (plugin-guardrails + plugin-telemetry + plugin-redaction + provider-local-gpu, for
 #   the info line naming the adapter a device opened), tiktoken-rs
 #   (plugin-memory + plugin-cost), sha2 (provider-anthropic + service-prompt-cache +
-#   provider-local), and reqwest/rustls-no-provider + rustls (providers + plugin-web-search +
-#   provider-local). reqwest is built with default-features = false; HTTPS users explicitly
+#   provider-local-download + provider-local-convert), and reqwest/rustls-no-provider + rustls
+#   (providers + plugin-web-search + provider-local-download + provider-local-distributed).
+#   reqwest is built with default-features = false; HTTPS users explicitly
 #   enable its rustls backend, with aws-lc-rs as the crypto provider (src/tls.rs).
 # - opentelemetry_sdk is optional under plugin-telemetry (used only by that plugin's tests).
 # - jsonschema is built with default-features = false: guardrails.rs only compiles inline
@@ -102,15 +110,33 @@ provider-deepseek = ["dep:reqwest", "dep:tokio-stream", "reqwest/rustls-no-provi
 provider-llamacpp = ["dep:reqwest", "dep:tokio-stream", "reqwest/rustls-no-provider", "dep:rustls"]
 provider-vllm = ["dep:reqwest", "dep:tokio-stream", "reqwest/rustls-no-provider", "dep:rustls"]
 provider-lmstudio = ["dep:reqwest", "dep:tokio-stream", "reqwest/rustls-no-provider", "dep:rustls"]
-# provider-local: in-process GGUF language-model inference on CPU or GPU (src/provider/local/). Pure Rust:
-# no HTTP endpoint, no llama.cpp. reqwest is used only for the one-time model download
-# (a private client, not the CucaClient HTTP client); sha2 verifies the downloaded file;
-# fs4 answers the converter's free-space preflight.
-provider-local = ["config-kdl", "dep:candle-core", "dep:candle-nn", "dep:half", "dep:minijinja", "dep:minijinja-contrib", "dep:reqwest", "dep:sha2", "dep:fs4", "dep:tokio", "tokio/net", "dep:tokenizers", "dep:unicode-general-category", "dep:wide", "reqwest/rustls-no-provider", "dep:rustls", "serde_json/preserve_order"]
+# provider-local: in-process GGUF language-model inference (src/provider/local/), the minimal
+# core: a GGUF file (a path, or a Hugging Face file already in the cache) on the CPU with plain
+# decoding, batching and tiered experts. Pure Rust: no HTTP endpoint, no llama.cpp. The
+# features below add parts back; a part whose feature is off is refused with
+# `CucaError::Config` naming the feature.
+provider-local = ["config-kdl", "dep:candle-core", "dep:candle-nn", "dep:half", "dep:minijinja", "dep:minijinja-contrib", "dep:tokio", "dep:unicode-general-category", "dep:wide", "serde_json/preserve_order"]
+# Fetching model files, split parts and pinned templates from Hugging Face (reqwest over
+# rustls; sha2 verifies each downloaded file).
+provider-local-download = ["provider-local", "dep:reqwest", "reqwest/rustls-no-provider", "dep:rustls", "dep:sha2"]
+# Safetensors checkpoint to GGUF (`ModelSource::Checkpoint`, `Dir`): fs4 answers the
+# free-space preflight, tokenizers supplies the Engram token-map normalizers, sha2 keys
+# a directory's cached conversion.
+provider-local-convert = ["provider-local", "dep:fs4", "dep:tokenizers", "dep:sha2"]
+# Speculative decoding: every drafter, the governor, `draft_vocab`.
+provider-local-drafters = ["provider-local"]
+# Layer stages (coordinator and worker) and K/V transfer; the stage transport is HTTP.
+provider-local-distributed = ["provider-local", "dep:reqwest", "reqwest/rustls-no-provider", "dep:rustls"]
+# The architecture `deepseek41` and its DSpark drafter.
+provider-local-deepseek41 = ["provider-local"]
+# The architecture `qwen4exp`.
+provider-local-qwen4 = ["provider-local"]
+# Every part of the local engine.
+provider-local-full = ["provider-local-download", "provider-local-convert", "provider-local-drafters", "provider-local-distributed", "provider-local-deepseek41", "provider-local-qwen4"]
 # provider-local GPU backends (burn 0.22 / CubeCL). provider-local-gpu is the shared
 # engine; it selects no backend by itself and is enabled by each backend feature.
 # The graphics backends are Rust (wgpu: SPIR-V for vulkan, MSL for metal) and add no
-# native build beyond provider-local's aws-lc-sys: burn and cubecl keep their default
+# native build: burn and cubecl keep their default
 # features off, so cubecl-runtime's `persistence` (the turso store, which compiles C
 # and runs rc.exe on Windows) stays out of the tree.
 # cuda/rocm link a prebuilt LLVM that tracel-llvm-bundler downloads on first build
@@ -204,7 +230,7 @@ sysmon = ["dep:sysinfo", "dep:nvml-wrapper", "dep:wmi", "dep:winreg", "dep:traci
 # getrandom makes request ids; config-kdl reads `--config`; hyper (already axum's)
 # names the upgrade of a layer-stage frame stream.
 server = [
-    "provider-local", "config-kdl", "sysmon", "dep:axum", "dep:clap", "dep:tracing", "dep:tracing-subscriber",
+    "provider-local-full", "config-kdl", "sysmon", "dep:axum", "dep:clap", "dep:tracing", "dep:tracing-subscriber",
     "dep:sysinfo", "dep:getrandom", "dep:tokio-stream", "dep:hyper",
     "tokio/net", "tokio/rt-multi-thread", "tokio/signal", "tokio/io-util",
 ]

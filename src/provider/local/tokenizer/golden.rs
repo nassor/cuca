@@ -47,7 +47,7 @@ use crate::provider::local::gguf;
 use serde::Deserialize;
 
 use super::Tokenizer;
-use crate::provider::local::download::resolve_cache_dir;
+use crate::provider::local::cache::resolve_cache_dir;
 
 /// The committed reference ids.
 const FIXTURE: &str = include_str!("../testdata/tokenizer_golden.json");

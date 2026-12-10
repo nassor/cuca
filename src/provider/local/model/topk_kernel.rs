@@ -5,7 +5,7 @@
 //! A query at position `p` sees the compressed rows `j < (p + 1) / ratio`.
 //! The score of row `j` is `sum_h relu(iq_h . key_j) * w_h`, accumulated over
 //! the heads in order, every dot product with the CPU's eight running partial
-//! sums ([`hc::dot`](super::hc::dot)); the key of row `j` is the columns
+//! sums ([`rowops::dot`](super::cpu::rowops::dot)); the key of row `j` is the columns
 //! `key_col..key_col + dim` of the compressed pool row the block table maps
 //! it to (`table[j / 16] * 16 + j % 16`). Three kernels do the work, each
 //! row independent (a row's result does not depend on which other rows share
@@ -84,19 +84,39 @@ use super::paged::BLOCK_SIZE;
 
 /// Most scores one tile of rows holds: 16 Mi floats, 64 MB (one storage
 /// buffer, far under wgpu's 1 GiB limit).
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) const MAX_TILE_SCORES: usize = 16 << 20;
 
 /// Most rows of one tile (one selection cube per row, 65535 at most).
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 const MAX_TILE_ROWS: usize = 32_768;
 
 /// Units of a scoring cube (slots of the score matrix per cube).
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 const SCORE_TILE: usize = 64;
 
 /// Most query floats (`heads * dim`) a scoring cube stages in shared memory
 /// (32 KiB, the workgroup storage the device guarantees here).
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 const MAX_STAGED_QUERY: usize = 8192;
 
 /// Most cubes along one grid dimension.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 const MAX_GRID: usize = 65_535;
 
 /// Units of a selection cube and the depth of its reduction tree.
@@ -108,6 +128,10 @@ const SELECT_UNROLL: usize = 8;
 
 /// What one indexer call needs to know beyond its tensors.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) struct IndexCall {
     /// Indexer heads.
     pub(crate) heads: usize,
@@ -136,12 +160,20 @@ pub(crate) struct IndexCall {
 
 impl IndexCall {
     /// Columns of the score matrix.
+    #[cfg_attr(
+        not(any(test, feature = "provider-local-deepseek41")),
+        expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+    )]
     fn width(&self) -> usize {
         self.max_visible.max(1)
     }
 }
 
 /// What an indexer call returns.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) struct IndexOut {
     /// `[rows, top_k]` visible compressed rows to attend, ascending, `-1`
     /// padded.
@@ -153,6 +185,10 @@ pub(crate) struct IndexOut {
 
 /// The scalars of one scoring launch and the shapes the fusion layer needs.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) struct ScoreCall {
     rows: usize,
     width: usize,
@@ -168,6 +204,10 @@ pub(crate) struct ScoreCall {
 
 /// The scalars of one block-score launch.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) struct BlockCall {
     rows: usize,
     width: usize,
@@ -695,6 +735,13 @@ mod kernels {
 // --------------------------------------------------------------- extension
 
 /// Backend operations of the indexer (see the module docs).
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(
+        dead_code,
+        reason = "the indexer kernels are used only with `provider-local-deepseek41`"
+    )
+)]
 #[backend_extension(Cube, Fusion: cfg(feature = "provider-local-gpu"))]
 pub trait TopkKernels: burn::backend::Backend {
     /// Scores `[rows, width]` of the visible compressed rows of every query
@@ -875,6 +922,10 @@ impl TopkKernels for CubeBackend {
 /// The score matrix `[rows, call.max_visible]` of `rows` query rows (no
 /// tiling: the caller keeps `rows * max_visible` under [`MAX_TILE_SCORES`]).
 /// `cand_in` is `[rows, cand_blocks]` for a `Consumer` call, else ignored.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) fn scores(
     call: &IndexCall,
     iq: Tensor<2>,
@@ -922,6 +973,10 @@ pub(crate) fn scores(
 }
 
 /// The block scores `[rows, blocks]` of the score matrix `scores`.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) fn block_scores(
     call: &IndexCall,
     scores: &Tensor<2>,
@@ -960,6 +1015,10 @@ pub(crate) fn select_topk(scores: Tensor<2>, k: usize) -> Tensor<2, Int> {
 /// every position up to its rank while it sees at most `k` groups of
 /// `ratio` positions, else its selected groups and the tail past its last
 /// whole group (`qsa::runs`, computed on the device).
+#[cfg_attr(
+    not(feature = "provider-local-qwen4"),
+    expect(dead_code, reason = "used only with `provider-local-qwen4`")
+)]
 pub(crate) fn group_mask(sel: Tensor<2, Int>, start: usize, len: usize, ratio: usize) -> Tensor<2> {
     let [rows, k] = sel.dims();
     Tensor::from_dispatch(<Dispatch as TopkKernels>::group_mask(
@@ -976,6 +1035,10 @@ pub(crate) fn group_mask(sel: Tensor<2, Int>, start: usize, len: usize, ratio: u
 
 /// The tile `r0..r0 + n` of `rows` rows of a tensor (the tensor itself when
 /// the tile is all of it).
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 fn tile<const D: usize, K: burn::tensor::kind::Basic>(
     t: &Tensor<D, K>,
     r0: usize,
@@ -1002,6 +1065,10 @@ fn tile<const D: usize, K: burn::tensor::kind::Basic>(
 /// none: a slot in such a block is not scored, where the CPU errors),
 /// `row_seq`/`row_pos` `[rows]`. A row's result never depends on the other
 /// rows: tiles of rows share nothing.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) fn index_topk(
     call: &IndexCall,
     iq: Tensor<2>,
@@ -1026,6 +1093,10 @@ pub(crate) fn index_topk(
 }
 
 /// [`index_topk`] with tiles of at most `max_tile_scores` scores.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 fn index_topk_tiled(
     call: &IndexCall,
     max_tile_scores: usize,
@@ -1079,8 +1150,8 @@ mod tests {
 
     use burn::tensor::{Device, TensorData};
 
+    use super::super::cpu::rowops::dot;
     use super::super::gpu::{kernel_test_device, read_f32};
-    use super::super::hc::dot;
     use super::*;
 
     /// A tiny xorshift generator: the tests must not depend on a crate.

@@ -92,14 +92,26 @@ const _: () = assert!(BLOCK_SIZE == 16);
 
 /// Keys per chunk of the attention kernel and lanes per cube (the kernels
 /// spell it as a literal).
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 const LANES: usize = 64;
 
 /// Query heads one attention cube serves.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 const GROUP: usize = 4;
 
 /// Bytes of partial results the split attention launch may allocate (one
 /// (row, head, chunk) partial is `head_dim + 2` floats): above it the fused
 /// launch runs. It stays well under wgpu's limit of 1 GiB per storage buffer.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 const SPLIT_SCRATCH_BYTES: usize = 512 << 20;
 
 /// Elements of a key the score loop loads together before using them.
@@ -796,6 +808,10 @@ fn csa_merge_kernel(
 
 /// The scalars of a [`rope_tail`] launch.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) struct RopeLaunch {
     /// Floats of a vector.
     width: usize,
@@ -806,6 +822,10 @@ pub(crate) struct RopeLaunch {
 
 /// The scalars of a [`pair_pool`] launch.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) struct PairLaunch {
     /// Pairs pooled.
     rows: usize,
@@ -815,6 +835,10 @@ pub(crate) struct PairLaunch {
 
 /// The scalars and shapes of an attention launch.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) struct CsaLaunch {
     scale: f32,
     n_head: usize,
@@ -830,6 +854,13 @@ pub(crate) struct CsaLaunch {
 
 /// Backend operations of the compressed-sparse-attention layers (see the
 /// module docs).
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(
+        dead_code,
+        reason = "the attention kernels are used only with `provider-local-deepseek41`"
+    )
+)]
 #[backend_extension(Cube, Fusion: cfg(feature = "provider-local-gpu"))]
 pub trait CsaKernels: burn::backend::Backend {
     /// `x [t, n_vec * width]` with the last `rot` values of every vector
@@ -1089,6 +1120,10 @@ use burn::tensor::{Int, Tensor as BTensor};
 /// position of every row (the compressed rows' `j * ratio`). The last `rot`
 /// values of every `width`-wide vector are rotated pairwise `(a, b) -> (a c -
 /// b s, a s + b c)`; `inverse` negates `s`.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) fn rope_tail(
     x: BTensor<2>,
     cos: &BTensor<2>,
@@ -1126,6 +1161,18 @@ pub(crate) fn rope_tail(
 /// into the pool `[n, w]` at the pool rows `dest` `[m]` (`-1` skips a row).
 /// In place when the caller holds no other handle to `pool` (else the pool is
 /// copied first); no two `dest` entries may name the same row.
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    )),
+    expect(
+        dead_code,
+        reason = "used only with `provider-local-drafters`, `provider-local-deepseek41` or `provider-local-qwen4`"
+    )
+)]
 pub(crate) fn scatter_rows(
     pool: BTensor<2>,
     rows: BTensor<2>,
@@ -1148,6 +1195,10 @@ pub(crate) fn scatter_rows(
 /// `left` and `right` `[m]` row indices; the result is `[m, hd]`, per channel
 /// `kv0 e0 / (e0 + e1) + kv1 e1 / (e0 + e1)` with `e_i = exp(s_i - max(s0,
 /// s1))` (`m >= 1`).
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) fn pair_pool(
     kv: BTensor<2>,
     score: BTensor<2>,
@@ -1170,6 +1221,10 @@ pub(crate) fn pair_pool(
 
 /// The scalars of one attention call.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) struct CsaCall {
     /// Query heads.
     pub(crate) heads: usize,
@@ -1183,6 +1238,10 @@ pub(crate) struct CsaCall {
 
 /// The compressed rows an attention call reads.
 #[derive(Clone)]
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) struct CmpRead {
     /// The compressed pool `[rows, row_width]`: the first `head_dim` floats of
     /// a row are the key and the value.
@@ -1196,6 +1255,10 @@ pub(crate) struct CmpRead {
 
 /// How an attention call is launched (see the module docs).
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) struct Plan {
     /// Split launch (a partial per chunk, then a merge kernel) or fused.
     pub(crate) split: bool,
@@ -1209,6 +1272,10 @@ impl Plan {
     /// launch (many cubes, a scratch of partial results) unless the scratch
     /// outgrows [`SPLIT_SCRATCH_BYTES`], then the fused one. Both give the
     /// same results bit for bit.
+    #[cfg_attr(
+        not(any(test, feature = "provider-local-deepseek41")),
+        expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+    )]
     pub(crate) fn auto(call: &CsaCall, rows: usize, n_picks: usize) -> Plan {
         let n_chunks = call.window.div_ceil(LANES) + n_picks.div_ceil(LANES);
         let scratch = rows * call.heads * n_chunks * (call.head_dim + 2) * size_of::<f32>();
@@ -1222,6 +1289,10 @@ impl Plan {
 /// `call` with its window cut to the positions the window block tables can
 /// name (`usize::MAX` stands for "every position of the tables"): a row never
 /// reads further back, and the key slots are sized by the window.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 fn bounded(call: &CsaCall, win_tables: &BTensor<2, Int>) -> CsaCall {
     CsaCall {
         window: call.window.min(win_tables.dims()[1] * BLOCK_SIZE),
@@ -1237,6 +1308,10 @@ fn bounded(call: &CsaCall, win_tables: &BTensor<2, Int>) -> CsaCall {
 /// `[heads]`. The result is `[t, heads * head_dim]`, neither rotated back nor
 /// quantized. The window may be `usize::MAX` (all the positions the tables
 /// hold).
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) fn csa_attention(
     q: BTensor<2>,
     win_pool: &BTensor<2>,
@@ -1256,6 +1331,10 @@ pub(crate) fn csa_attention(
 }
 
 /// [`csa_attention`] with an explicit launch plan.
+#[cfg_attr(
+    not(any(test, feature = "provider-local-deepseek41")),
+    expect(dead_code, reason = "used only with `provider-local-deepseek41`")
+)]
 pub(crate) fn csa_attention_with(
     q: BTensor<2>,
     win_pool: &BTensor<2>,

@@ -12,7 +12,7 @@ weight = 2
 <dt>In one line</dt>
 <dd>Put a preset name in <code>source</code> and the model downloads on first use. Any other GGUF file or safetensors checkpoint of a supported architecture loads too.</dd>
 <dt>You need</dt>
-<dd>The <code>provider-local</code> feature, disk for the download, and RAM (or VRAM on a GPU) for the model. The presets table below gives each file's size and its K/V cache on the CPU and on a GPU.</dd>
+<dd>The <code>provider-local</code> feature (plus <code>provider-local-download</code> to download a preset, <code>provider-local-qwen4</code> for the Qwen4 presets, <code>provider-local-deepseek41</code> for DeepSeek-V4.1), disk for the download, and RAM (or VRAM on a GPU) for the model. The presets table below gives each file's size and its K/V cache on the CPU and on a GPU.</dd>
 <dt>Read this if</dt>
 <dd>You are choosing a model, or loading a model that is not a preset.</dd>
 </dl>
@@ -26,7 +26,7 @@ source "qwen3-0.6b-q8_0"
 ```
 
 ```bash,name=Runs the same on all three platforms (from a checkout of this repository)
-cargo run --release --example local_model --features provider-local -- --config model.kdl --prompt "Say hi"
+cargo run --release --example local_model --features provider-local-download -- --config model.kdl --prompt "Say hi"
 ```
 
 The first run downloads 0.64 GB and prints the progress on stderr. Later runs skip the download.
@@ -108,6 +108,7 @@ Notes that change what you do:
 - `gemma4-26b-a4b-q4_0` runs on the CPU or on one GPU, not split across `shards`. Its experts can stay resident or be tiered. Its GPU K/V size is computed from its layout, not measured.
 - `mistral-small-4-119b-q4_0` is two files, 39.92 GB and 27.79 GB. They download together and open as one model, see [Model files and downloads](@/local/model-sources.md). Resident it needs 67.7 GB of RAM plus 0.76 GB of K/V cache. Tiered experts need less.
 - `qwen3.5-0.8b-q8_0` has a draft head inside its file, so `drafter "in-trunk"` works with it. See [Speculative decoding](@/local/drafting.md).
+- The `qwen4-35b-a3b-*` presets need the `provider-local-qwen4` feature; without it they fail before any download.
 - The `qwen4-35b-a3b-*` presets are two files each: the model, then an 11.52 GB n-gram embedding table that every quant shares. They also have a draft head, so `drafter "in-trunk"` works with them, on the CPU or on a GPU; `draft_vocab "qwen4"` makes its draft steps cheaper. The DFlash 2 drafter `RadixArk/Qwen4-35B-A3B-Dflash2` pairs with them too (see [Speculative decoding](@/local/drafting.md)). On a GPU they take no `gpu_layers` split, no layer stages and no K/V transfer.
 - `olmo2-1b-q4_0` and `olmoe-1b-7b-q4_0` were trained on 4,096 positions. They load at 4,096 by default, and a larger `context_length` fails with `context_length N exceeds the model maximum M`.
 - Reasoning models spend many tokens thinking, so give a request a generous `max_tokens`. This matters most for `r1-distill-*`, `ministral3-3b-reasoning-q4_0`, `muse-glimmer-30b-q4_0` and `smollm3-3b-q4_0`.
@@ -137,7 +138,7 @@ The architecture is the model's design, stored in the file as `general.architect
 | `qwen3moe` | Qwen 3 MoE (Qwen3-30B-A3B) | mixture of experts |
 | `qwen35` | Qwen 3.5 (0.8B) | has a draft head in `*-MTP` files |
 | `qwen35moe` | Qwen 3.6 MoE (Qwen3.6-35B-A3B) | mixture of experts |
-| `qwen4exp` | Qwen 4 MoE (Qwen4-35B-A3B) | mixture of experts with gated residual streams, sparse attention and an n-gram embedding; has a draft head; on a GPU: no `gpu_layers` split, no stages, no K/V transfer |
+| `qwen4exp` | Qwen 4 MoE (Qwen4-35B-A3B) | needs `provider-local-qwen4`; mixture of experts with gated residual streams, sparse attention and an n-gram embedding; has a draft head; on a GPU: no `gpu_layers` split, no stages, no K/V transfer |
 | `phi3` | Phi 4 mini | |
 | `smollm3` | SmolLM 3 | |
 | `granite` | Granite 3.3 (dense) | |
@@ -147,7 +148,7 @@ The architecture is the model's design, stored in the file as `general.architect
 | `muse-glimmer` | Muse Glimmer 30B | |
 | `mistral3` | Ministral 3 (3B, 8B, 14B), Devstral Small 2 | |
 | `mistral4` | Mistral Small 4 (119B) | mixture of experts, not split over several GPUs |
-| `deepseek41` | DeepSeek-V4.1 Flash | mixture of experts, no preset, not split over several GPUs; see [Run DeepSeek-V4.1](@/local/deepseek-v41.md) |
+| `deepseek41` | DeepSeek-V4.1 Flash | mixture of experts, no preset, needs `provider-local-deepseek41`, not split over several GPUs; see [Run DeepSeek-V4.1](@/local/deepseek-v41.md) |
 | `gemma4-assistant` | the Gemma 4 drafter | through `drafter` only |
 | `mistral4-eagle` | the Mistral Small 4 drafter | through `drafter` only |
 

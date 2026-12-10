@@ -68,10 +68,18 @@ pub(crate) enum GroupedMode {
     /// low-rank gate `silu(v * scale)` into the first output `[t, split]`,
     /// the rows after it the write-back weights `2 sigmoid(v * scale)` into
     /// the second `[t, groups - split]`.
+    #[cfg_attr(
+        not(any(test, feature = "provider-local-qwen4")),
+        expect(dead_code, reason = "used only with `provider-local-qwen4`")
+    )]
     SiteLo { split: usize, scale: f32 },
     /// A gated site's up projection (`g = S` streams): `scale * sum_s
     /// sigmoid(v_s) * aux[s * groups + i]` (`aux` is the site's normed stream
     /// `[t, S * groups]`), in stream order.
+    #[cfg_attr(
+        not(any(test, feature = "provider-local-qwen4")),
+        expect(dead_code, reason = "used only with `provider-local-qwen4`")
+    )]
     Mix { scale: f32 },
     /// A gate/up pair (`g = 2`): `act(min(v_0, clamp)) * clamp(v_1, -clamp,
     /// clamp)` (no clamp when `clamp` is 0); `act` 0 is SiLU, 1 the tanh GELU.

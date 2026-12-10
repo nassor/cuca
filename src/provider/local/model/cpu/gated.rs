@@ -1,65 +1,19 @@
 //! The gated residual sites of a Qwen4 MoE model on the CPU (see
-//! [`gated`](super::super::gated) for the arithmetic) and the merged or split
-//! projection pairs its layers read.
+//! [`gated`](super::super::gated) for the arithmetic).
 //!
 //! Every operation here is row-independent: the matmuls run on the
 //! row-batched kernel (or per row under [`RowExact`](super::RowExact)), the
 //! norms, gates and stream sums are element-wise or reduce within one row.
 
-use candle_core::{D, DType, Device, Tensor};
+use candle_core::{DType, Device, Tensor};
 use candle_nn::ops::sigmoid;
 
 use super::super::gated::GatedSpec;
 use super::super::layout::{LayerLayout, name};
 use super::super::params::Hparams;
+use super::merged::{Pair, load_pair};
 use super::{Loader, QMatMul, rms};
 use crate::error::CucaError;
-
-/// Two projections of one input: one merged `[a | b]` matrix (the first
-/// part's output rows) or the two matrices.
-pub(super) enum Pair {
-    Merged(QMatMul, usize),
-    Split(QMatMul, QMatMul),
-}
-
-impl Pair {
-    /// Both outputs over `x`, split along the last dimension.
-    pub(super) fn forward(&self, x: &Tensor) -> candle_core::Result<(Tensor, Tensor)> {
-        match self {
-            Pair::Merged(w, first) => {
-                let y = w.forward(x)?;
-                let n = y.dim(D::Minus1)?;
-                Ok((
-                    y.narrow(D::Minus1, 0, *first)?.contiguous()?,
-                    y.narrow(D::Minus1, *first, n - first)?.contiguous()?,
-                ))
-            }
-            Pair::Split(a, b) => Ok((a.forward(x)?, b.forward(x)?)),
-        }
-    }
-}
-
-/// The pair `names` (full tensor names: the merged one, then the halves)
-/// with `rows` output rows per part over `cols` inputs.
-pub(super) fn load_pair(
-    loader: &mut Loader<'_>,
-    merged: bool,
-    names: [&str; 3],
-    rows: [usize; 2],
-    cols: usize,
-) -> Result<Pair, CucaError> {
-    if merged {
-        Ok(Pair::Merged(
-            loader.matmul(names[0], &[rows[0] + rows[1], cols])?,
-            rows[0],
-        ))
-    } else {
-        Ok(Pair::Split(
-            loader.matmul(names[1], &[rows[0], cols])?,
-            loader.matmul(names[2], &[rows[1], cols])?,
-        ))
-    }
-}
 
 /// The down projection of a site: a block site's also predicts the
 /// write-back weights.

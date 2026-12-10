@@ -57,7 +57,7 @@ Every enum derives `Debug` and `Clone`. `CucaExportError` and `SchedulerError` a
 Nine variants, none behind a feature. `CucaError::provider(endpoint, msg)` builds a `Provider` error.
 
 - **`Transport { message }`**: `transport failure: {message}`.
-  - Happens: a connection, TLS or body-read failure; the `provider-local` model download, including a stall of 60 seconds.
+  - Happens: a connection, TLS or body-read failure; the `provider-local-download` model download, including a stall of 60 seconds.
   - Do: check the base URL, the network and that the server is running.
 - **`Http { status, body }`**: `HTTP error {status}: {body}`.
   - Happens: any adapter received a non-2xx response; the Anthropic OAuth token exchange; the model download (the body is cut to 512 characters).
@@ -130,6 +130,7 @@ The check runs when the request body is built, before any network call.
 
 - the cache directory cannot be found: set `LocalModelConfig::cache_dir`.
 - an unknown model, preset or device string; a GPU device whose Cargo feature is off (`device ... requires the ... cargo feature`) or that is not present.
+- a part of the engine whose Cargo feature is off: ``<what> requires the `<feature>` cargo feature``, for example a Hugging Face download (`provider-local-download`), a checkpoint source (`provider-local-convert`), `drafter` (`provider-local-drafters`), `kv_export` or a layer stage (`provider-local-distributed`), or architecture `deepseek41` or `qwen4exp` (`provider-local-deepseek41`, `provider-local-qwen4`), a preset of that family included, before any download.
 - `context_length` below 1 or above the model maximum; `sampling.temperature` or `sampling.top_p` out of range, in the configuration or in a request.
 - `shards` (tensor parallelism), `gpu_layers`, `batching`, `drafter`, `draft_tokens`, `experts` and `engram` values out of range or combined in a way that is not allowed.
 - a split GGUF whose parts are not named or ordered as listed; a chat template file that is not UTF-8.

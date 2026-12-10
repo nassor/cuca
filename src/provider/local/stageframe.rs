@@ -658,6 +658,7 @@ pub(crate) fn decode(frame: &[u8]) -> Result<Call, CucaError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "provider-local-drafters")]
     use super::super::model::cpu::LayerSet;
     use super::*;
 
@@ -933,6 +934,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn hidden_layers_is_refused() {
         let mut call = forward(None);
         call.seqs[1].hidden = Hidden::Layers(LayerSet::new([3, 4]).unwrap());

@@ -6,7 +6,7 @@ use crate::provider::local::gguf::Content;
 
 use super::super::paged::KvPools;
 use super::super::tiny::qwen4::*;
-use super::super::tiny::{TinyModel, TinyQwen4, load_sized, write_qwen4};
+use super::super::tiny::{Q4_EOS, TinyModel, TinyQwen4, load_sized, write_qwen4};
 use super::super::{SeqRows, StateSlot};
 use super::*;
 
@@ -717,6 +717,7 @@ fn qwen4_matches_the_scalar_reference() {
 /// the whole-row-normed trunk residual, the block's sites, sparse attention
 /// over the head's own slots, the experts, and the head site.
 #[test]
+#[cfg(feature = "provider-local-drafters")]
 fn qwen4_head_step_matches_the_scalar_reference() {
     let spec = TinyQwen4::default();
     let model = write_qwen4(&spec);

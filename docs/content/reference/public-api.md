@@ -34,7 +34,7 @@ weight = 4
 | `client` | nothing | the builder, the client and the plugin-instrumented stream |
 | `export` | `plugin-memory` or `service-prompt-cache` | the versioned `cuca-export` envelope |
 | `cost_otel` | `plugin-cost` and `plugin-telemetry` | the cost ledger to OpenTelemetry bridge |
-| `tls` | any HTTP provider, `provider-local` or `plugin-web-search` | `ensure_crypto_provider`, which installs `aws-lc-rs` as the process-default rustls provider unless one is set |
+| `tls` | any HTTP provider, `provider-local-download`, `provider-local-distributed` or `plugin-web-search` | `ensure_crypto_provider`, which installs `aws-lc-rs` as the process-default rustls provider unless one is set |
 | `sysmon` | `sysmon` (`server` turns it on) | `SystemSampler` and its snapshot types `SystemSnapshot`, `CpuStats`, `MemoryStats`, `DiskStats`, `DiskIo`, `GpuStats`, `ProcessStats` |
 | `server` | `server` | `cuca run` and `cuca tui`, and `CucaConfig`; see [Server](@/server/_index.md) |
 
@@ -168,7 +168,7 @@ A backend that cannot honor a field fails the request with `CucaError::Config`. 
 | `bearer_token` | `provider-anthropic` |
 | `oauth_config` | `provider-anthropic` |
 | `llamacpp_config` | `provider-llamacpp` |
-| `local_model` | `provider-local` |
+| `local_model` | `provider-local` (a preset not yet in the cache also needs `provider-local-download`) |
 | `orchestrator` | `service-speculative` |
 | `prompt_cache` | `service-prompt-cache` |
 | `prompt_cache_snapshot` | `service-prompt-cache` |

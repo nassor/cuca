@@ -74,7 +74,8 @@ pub(crate) mod provider;
     feature = "provider-llamacpp",
     feature = "provider-vllm",
     feature = "provider-lmstudio",
-    feature = "provider-local",
+    feature = "provider-local-download",
+    feature = "provider-local-distributed",
     feature = "plugin-web-search",
 ))]
 pub mod tls;
@@ -162,12 +163,15 @@ pub use crate::plugins::web_search::{
 pub use crate::provider::local::{
     BatchingConfig, CarryDtype, ConvertConfig, DownloadProgress, DownloadProgressCallback,
     DraftStats, DraftVocab, DrafterSource, EngramCache, EngramQuant, EngramStats, ExpertHeat,
-    ExpertPlacement, ExpertTierStats, ExpertTiers, GenerationReport, GpuAdapter, GpuInfo, KvExport,
-    KvExportConfig, KvImport, LocalCapabilities, LocalDevice, LocalGeneration, LocalModel,
-    LocalModelConfig, MAX_STAGE_FRAME_BYTES, MAX_STAGE_STREAMS, ModelPart, ModelPreset,
-    ModelSource, ModelTemplate, PresetPart, PresetTemplate, PromptTokens, RemoteStage,
-    STAGE_COMPUTE_HEADER, STAGE_STREAM_UPGRADE, SamplingConfig, ServingStats, StageRange,
-    StageReply, StageStats, StageStreamSlot, WeightQuant,
+    ExpertPlacement, ExpertTierStats, ExpertTiers, GenerationReport, GpuAdapter, GpuInfo,
+    KvExportConfig, LocalCapabilities, LocalDevice, LocalGeneration, LocalModel, LocalModelConfig,
+    ModelPart, ModelPreset, ModelSource, ModelTemplate, PresetPart, PresetTemplate, PromptTokens,
+    RemoteStage, SamplingConfig, ServingStats, StageRange, WeightQuant,
+};
+#[cfg(feature = "provider-local-distributed")]
+pub use crate::provider::local::{
+    KvExport, KvImport, MAX_STAGE_FRAME_BYTES, MAX_STAGE_STREAMS, STAGE_COMPUTE_HEADER,
+    STAGE_STREAM_UPGRADE, StageReply, StageStats, StageStreamSlot,
 };
 pub use crate::request::{
     AgentResponseStream, PromptCacheBreakpoint, PromptCacheDirective, PromptCacheUsage,

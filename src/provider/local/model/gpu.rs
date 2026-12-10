@@ -406,6 +406,7 @@ compile_error!(
     "provider-local-gpu copies GGUF little-endian f16 scales into burn's native-endian layout"
 );
 
+#[cfg(feature = "provider-local-drafters")]
 use super::mtp::DraftPick;
 use std::collections::HashMap;
 use std::f64::consts::FRAC_1_SQRT_2;
@@ -419,7 +420,15 @@ use burn::tensor::{
 use burn_cubecl::{ops::numeric::empty_device_contiguous_dtype, tensor::CubeTensor};
 use candle_core::quantized::GgmlDType;
 
-use super::arch::{Act, Arch};
+use super::arch::Act;
+#[cfg(any(
+    feature = "provider-local-drafters",
+    all(
+        feature = "provider-local-distributed",
+        feature = "provider-local-qwen4"
+    )
+))]
+use super::arch::Arch;
 use super::cpu::{CpuExpert, Forward, Hidden, HostExperts, open_expert_store};
 use super::csa::Gating;
 use super::delta_kernel;
@@ -442,24 +451,37 @@ use super::tier::{
     BuildFn, ExpertSlice, ExpertStore, LayerExperts, SlotTable, TierShared, add, sub, tier_slots,
 };
 use super::tp::{self, Collective, Cut, Tp};
+#[cfg(feature = "provider-local-distributed")]
 use super::transfer::{DeltaRows, MISMATCH, PoolRows, entries, group_rows};
 use super::{Batch, Want, attention_mask, build_rope_tables, check_context, err, read_hparams};
 use crate::error::CucaError;
+#[cfg(feature = "provider-local-drafters")]
+use crate::provider::local::DraftVocab;
 use crate::provider::local::{
-    DraftVocab, EngramCache, ExpertHeat, ExpertPlacement, ExpertTiers, GpuInfo, LocalDevice,
-    device_unavailable,
+    EngramCache, ExpertHeat, ExpertPlacement, ExpertTiers, GpuInfo, LocalDevice, device_unavailable,
 };
 
+#[cfg(feature = "provider-local-drafters")]
 mod dflash;
+#[cfg(feature = "provider-local-drafters")]
 mod draft_rows;
+#[cfg(feature = "provider-local-drafters")]
 mod eagle;
+#[cfg(feature = "provider-local-qwen4")]
 mod gated;
+#[cfg(feature = "provider-local-drafters")]
 mod head;
+#[cfg(feature = "provider-local-deepseek41")]
 mod hyper;
+mod merged;
 
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) use dflash::GpuDflash;
+#[cfg(feature = "provider-local-drafters")]
 use draft_rows::{DraftScorer, DraftState};
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) use eagle::GpuEagle;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) use head::GpuNextnHead;
 
 /// The burn device for `device`, opened now so that a missing adapter or
@@ -994,6 +1016,7 @@ impl WeightReader<'_> {
     /// which only proposes, holds its float LM head as, a quarter of the f32
     /// bytes, as the CPU drafter does. `cols` must be whole 32-element
     /// blocks for a float matrix.
+    #[cfg(feature = "provider-local-drafters")]
     fn matrix_q8_0(
         &mut self,
         tensor_name: &str,
@@ -1040,6 +1063,7 @@ impl WeightReader<'_> {
     /// that order, as one weight in the file's dtype (a draft head's rows of
     /// the LM head). Rows `0..n` are read alone; any other set reads the
     /// whole tensor once and copies the rows' bytes out.
+    #[cfg(feature = "provider-local-drafters")]
     fn row_weight(
         &mut self,
         tensor_name: &str,
@@ -1242,6 +1266,7 @@ impl WeightReader<'_> {
     /// is one launch of the dense kernel instead of burn's float matmul (a
     /// prefill expands it back to f32 for the matmul). Any other weight is
     /// [`WeightReader::matrix`].
+    #[cfg(feature = "provider-local-qwen4")]
     fn float_dense(
         &mut self,
         tensor_name: &str,
@@ -1648,6 +1673,7 @@ struct AttnWeights {
     wo: Proj,
     /// The indexer of a block-sparse attention layer
     /// ([`Behavior::sparse_attention`](super::arch::Behavior)).
+    #[cfg(feature = "provider-local-qwen4")]
     indexer: Option<Box<gated::GIndexer>>,
 }
 
@@ -1920,6 +1946,7 @@ enum Mixer {
     Delta(Box<DeltaWeights>),
     Mla(Box<MlaWeights>),
     /// Latent attention with compressed rows (hyper-connection models).
+    #[cfg(feature = "provider-local-deepseek41")]
     Csa(Box<hyper::GCsa>),
 }
 
@@ -2379,11 +2406,14 @@ struct LayerWeights {
     ple: Option<PleLayer>,
     out_scale: Option<f64>,
     /// The layer's hyper-connection sites.
+    #[cfg(feature = "provider-local-deepseek41")]
     hc: Option<Box<hyper::GHc>>,
     /// The layer's gated residual sites
     /// ([`Behavior::gated_residual`](super::arch::Behavior)).
+    #[cfg(feature = "provider-local-qwen4")]
     gated: Option<Box<gated::GLayer>>,
     /// The hashed n-gram term of the one layer that has it.
+    #[cfg(feature = "provider-local-qwen4")]
     ngram: Option<Box<gated::GNgram>>,
     /// The dense FFN and the norms around both branches of a dual-branch
     /// mixture-of-experts layer ([`Behavior::dual_branch_moe`](super::arch::Behavior),
@@ -2434,6 +2464,7 @@ struct KvPool {
     /// columns of its key row: the pool holds one row per position.
     v: Option<Tensor<4>>,
     /// The index rows of a block-sparse attention layer.
+    #[cfg(feature = "provider-local-qwen4")]
     index: Option<gated::IndexPool>,
 }
 
@@ -2706,6 +2737,7 @@ enum PassKv<'a> {
         tables: &'a [BlockTable],
     },
     /// A drafter's: the target's pools, read-only.
+    #[cfg(feature = "provider-local-drafters")]
     Drafter(&'a GpuExtKv),
 }
 
@@ -2728,11 +2760,13 @@ struct SeqPass {
     off: usize,
     t: usize,
     /// Position of the first row.
+    #[cfg(feature = "provider-local-qwen4")]
     start: usize,
     /// The RoPE positions of the cache positions `from..start + t`, when
     /// they are not the positions themselves ([`PassSeq::rope`]): `from`
     /// reaches back to the first member of a sparse-attention group the rows
     /// complete.
+    #[cfg(feature = "provider-local-qwen4")]
     rope: Option<(usize, Vec<u32>)>,
     /// The recurrent-state slot (hybrid models).
     slot: usize,
@@ -2740,12 +2774,14 @@ struct SeqPass {
     masks: Vec<MaskInput>,
     /// The sequence's block tables, one per group of the layout; empty
     /// unless a layer attends sparsely.
+    #[cfg(feature = "provider-local-qwen4")]
     tables: Vec<BlockTable>,
 }
 
 impl SeqPass {
     /// The RoPE position of cache position `p` (at least the `from` of
     /// [`SeqPass::rope`]).
+    #[cfg(feature = "provider-local-qwen4")]
     fn rope_pos(&self, p: usize) -> usize {
         match &self.rope {
             Some((from, at)) => at[p - from] as usize,
@@ -2812,9 +2848,11 @@ struct Pass {
     dests: Vec<(Option<usize>, Tensor<1, Int>)>,
     /// The n-gram table rows of every row, `[t, width]`, when the load holds
     /// the n-gram layer.
+    #[cfg(feature = "provider-local-qwen4")]
     ngram: Option<Tensor<2>>,
     /// The block layout the sequences' tables follow, when a layer attends
     /// sparsely.
+    #[cfg(feature = "provider-local-qwen4")]
     qsa_layout: Option<KvLayout>,
     /// Each sequence's first row and row count, `[2 * seqs]`, when the
     /// model has delta-net layers and the pass has several sequences of at
@@ -2838,6 +2876,7 @@ impl Pass {
 /// gated-residual model.
 enum GFinalNorm {
     Rms(Tensor<1>),
+    #[cfg(feature = "provider-local-qwen4")]
     Gated(gated::GSite),
 }
 
@@ -2846,6 +2885,7 @@ struct Head {
     norm: GFinalNorm,
     lm_head: Weight,
     /// Whether `lm_head` is the token embedding (no `output.weight`).
+    #[cfg(feature = "provider-local-drafters")]
     tied: bool,
     /// The ids `tokenizer.ggml.suppress_tokens` names, as the words of the
     /// device greedy pick's mask ([`greedy_kernel::mask_words`]); `None`
@@ -2876,6 +2916,7 @@ struct Weights {
     head: Option<Head>,
     ropes: Vec<RopeTable>,
     /// The hyper-connection path's model-level weights.
+    #[cfg(feature = "provider-local-deepseek41")]
     hyper: Option<hyper::HyperWeights>,
     /// The n-gram table, when this load holds the n-gram layer.
     table: Option<Arc<dyn RowSource>>,
@@ -2995,6 +3036,7 @@ pub(crate) struct GpuTransformer {
     /// The model has delta-net layers.
     hybrid: bool,
     /// The pools and compressor state of a hyper-connection model.
+    #[cfg(feature = "provider-local-deepseek41")]
     hyper: Option<hyper::HyperState>,
     /// The layers this load runs.
     range: LayerRange,
@@ -3059,6 +3101,7 @@ impl Weights {
     fn final_norm(&self, x: Tensor<2>) -> Result<Tensor<2>, CucaError> {
         Ok(match &self.head_parts()?.norm {
             GFinalNorm::Rms(w) => rms(x, Some(w), self.hp.eps),
+            #[cfg(feature = "provider-local-qwen4")]
             GFinalNorm::Gated(site) => {
                 let spec = self
                     .hp
@@ -3115,7 +3158,9 @@ impl Weights {
             };
             Some(Head {
                 lm_head: reader.matrix(head, vocab, n_embd)?,
+                #[cfg(feature = "provider-local-drafters")]
                 tied: head == name::TOKEN_EMBD,
+                #[cfg(feature = "provider-local-qwen4")]
                 norm: if hp.behavior.gated_residual {
                     GFinalNorm::Gated(gated::load_head_site(
                         reader,
@@ -3129,6 +3174,8 @@ impl Weights {
                 } else {
                     GFinalNorm::Rms(reader.vector(name::OUTPUT_NORM, n_embd)?)
                 },
+                #[cfg(not(feature = "provider-local-qwen4"))]
+                norm: GFinalNorm::Rms(reader.vector(name::OUTPUT_NORM, n_embd)?),
                 suppress: None,
                 none: Tensor::<1, Int>::zeros([1], &device),
             })
@@ -3172,6 +3219,7 @@ impl Weights {
             end: range.end,
             head,
             ropes,
+            #[cfg(feature = "provider-local-deepseek41")]
             hyper: hp
                 .hyper
                 .map(|spec| hyper::HyperWeights::new(hp, spec, engram.clone())),
@@ -3237,6 +3285,7 @@ fn alloc_pools(
             .map(|g| layout.blocks[g])
             .ok_or_else(|| err(format!("layer {il} owns K/V but belongs to no block group")))?;
         let shape = [blocks, spec.n_kv_head, BLOCK_SIZE, spec.head_dim];
+        #[cfg(feature = "provider-local-qwen4")]
         let index = match spec.qsa {
             Some(q) => {
                 let g = layout.csa_group[il].ok_or_else(|| {
@@ -3251,6 +3300,7 @@ fn alloc_pools(
         kv.push(Some(KvPool {
             k: Tensor::zeros(shape, device),
             v: spec.mla.is_none().then(|| Tensor::zeros(shape, device)),
+            #[cfg(feature = "provider-local-qwen4")]
             index,
         }));
     }
@@ -3688,6 +3738,7 @@ impl GpuTransformer {
             .collect::<Result<Vec<_>, _>>()?;
         #[cfg(test)]
         let solo = Solo::new(&layout);
+        #[cfg(feature = "provider-local-deepseek41")]
         let hyper = match &weights[0].hyper {
             Some(_) => Some(hyper::HyperState::new(
                 &weights[0].hp,
@@ -3712,6 +3763,7 @@ impl GpuTransformer {
             })
             .collect();
         // The zero n-gram history, when the range holds the n-gram layer.
+        #[cfg(feature = "provider-local-qwen4")]
         let zero_ngram = match (&weights[0].hp.ngram, weights[0].hp.gated) {
             (Some(ng), Some(g)) if range.contains(ng.layer) => Some(Tensor::<2>::zeros(
                 [ng.history(), g.streams * weights[0].hp.n_embd],
@@ -3719,6 +3771,8 @@ impl GpuTransformer {
             )),
             _ => None,
         };
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let zero_ngram = None;
         let slots = if hybrid {
             (0..sizing.max_sequences)
                 .map(|_| DeltaSlot {
@@ -3749,6 +3803,7 @@ impl GpuTransformer {
             zero,
             zero_ngram,
             hybrid,
+            #[cfg(feature = "provider-local-deepseek41")]
             hyper,
             range,
             export: part.map_or_else(Vec::new, |p| p.export.clone()),
@@ -3761,6 +3816,7 @@ impl GpuTransformer {
     }
 
     /// The devices the model is split across (1 when it is not).
+    #[cfg(any(feature = "provider-local-drafters", test))]
     pub(crate) fn world(&self) -> usize {
         self.weights.len()
     }
@@ -3869,10 +3925,13 @@ impl GpuTransformer {
             (_, Some(carry)) => {
                 // A hyper-connection model hands over its residual streams.
                 let n_embd = self.weights[0].hp.n_embd;
+                #[cfg(feature = "provider-local-deepseek41")]
                 let width = self.weights[0]
                     .hyper
                     .as_ref()
                     .map_or(n_embd, |h| h.spec.streams * n_embd);
+                #[cfg(not(feature = "provider-local-deepseek41"))]
+                let width = n_embd;
                 if carry.hidden.len() != tokens.len() * width {
                     return Err(err(format!(
                         "the hidden state holds {} values for {} rows of {width}",
@@ -4000,6 +4059,8 @@ impl GpuTransformer {
             pre,
             kv: rows,
         } = carry;
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let _ = pre;
         let n_layer = self.weights[0].hp.n_layer;
         let ahead = passes(&self.weights[0].hp, self.range);
         // Every layer this stage reads or forwards needs its rows: a pool
@@ -4031,42 +4092,57 @@ impl GpuTransformer {
         } else {
             None
         };
+        #[cfg(feature = "provider-local-deepseek41")]
         let mut ran = if let (Some(state), [weights]) = (&mut self.hyper, self.weights.as_slice()) {
             let pre = pre.ok_or_else(|| err("a hyper-connection stage needs the pre weights"))?;
             weights.run_hyper_offloaded(state, &self.layout, hidden, pre, segs)?
         } else {
-            let ([weights], [kv]) = (self.weights.as_slice(), self.kv.as_mut_slice()) else {
-                return Err(err(
-                    "layer offload cannot be combined with tensor parallelism",
-                ));
-            };
-            let hp = &weights.hp;
-            let t = hidden.len() / hp.n_embd;
-            let x =
-                Tensor::<2>::from_data(TensorData::new(hidden, [t, hp.n_embd]), &weights.device);
-            let ple = match (per_layer, hp.ple_dim) {
-                (Some(rows), Some(dim)) => Some(Tensor::<3>::from_data(
-                    TensorData::new(rows, [t, hp.n_layer, dim]),
-                    &weights.device,
-                )),
-                _ => None,
-            };
-            weights.run_layers(
-                x,
-                ple,
-                &write,
-                &self.export,
-                kv,
-                &self.layout,
-                &mut self.slots,
-                segs,
-            )?
+            self.carried_rows(hidden, per_layer, &write, segs)?
         };
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let mut ran = self.carried_rows(hidden, per_layer, &write, segs)?;
         if let Ran::Rows { per_layer, kv, .. } = &mut ran {
             kv.extend(forward);
             *per_layer = keep;
         }
         Ok(ran)
+    }
+
+    /// The layers of [`GpuTransformer::carried_layers`] over the residual
+    /// stream `hidden` and Gemma 4's per-layer inputs, with the mirrored rows
+    /// `write` written into their pools first.
+    fn carried_rows(
+        &mut self,
+        hidden: Vec<f32>,
+        per_layer: Option<Vec<f32>>,
+        write: &[MirrorRows],
+        segs: &[Seg<'_>],
+    ) -> Result<Ran, CucaError> {
+        let ([weights], [kv]) = (self.weights.as_slice(), self.kv.as_mut_slice()) else {
+            return Err(err(
+                "layer offload cannot be combined with tensor parallelism",
+            ));
+        };
+        let hp = &weights.hp;
+        let t = hidden.len() / hp.n_embd;
+        let x = Tensor::<2>::from_data(TensorData::new(hidden, [t, hp.n_embd]), &weights.device);
+        let ple = match (per_layer, hp.ple_dim) {
+            (Some(rows), Some(dim)) => Some(Tensor::<3>::from_data(
+                TensorData::new(rows, [t, hp.n_layer, dim]),
+                &weights.device,
+            )),
+            _ => None,
+        };
+        weights.run_layers(
+            x,
+            ple,
+            write,
+            &self.export,
+            kv,
+            &self.layout,
+            &mut self.slots,
+            segs,
+        )
     }
 
     /// The layers over the concatenated rows `embeddings` of the sequences
@@ -4089,6 +4165,7 @@ impl GpuTransformer {
         per_layer: Option<Vec<f32>>,
         segs: &[Seg<'_>],
     ) -> Result<Ran, CucaError> {
+        #[cfg(feature = "provider-local-deepseek41")]
         if let (Some(state), [weights]) = (&mut self.hyper, self.weights.as_slice()) {
             return weights.run_hyper(state, &self.layout, embeddings, segs);
         }
@@ -4191,21 +4268,31 @@ impl GpuTransformer {
     }
 
     /// Vocabulary size.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn vocab(&self) -> usize {
         self.vocab
     }
 
     /// Width of the hidden state (and of an embedding row).
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn n_embd(&self) -> usize {
         self.weights[0].hp.n_embd
     }
 
     /// The architecture.
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        all(
+            feature = "provider-local-distributed",
+            feature = "provider-local-qwen4"
+        )
+    ))]
     pub(crate) fn arch(&self) -> Arch {
         self.weights[0].hp.arch
     }
 
     /// Positions the model runs over.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn context_length(&self) -> usize {
         self.context_length
     }
@@ -4216,6 +4303,7 @@ impl GpuTransformer {
     /// # Errors
     ///
     /// [`CucaError::Io`] when a row cannot be read from the file.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn embedding_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, CucaError> {
         self.embed
             .lock()
@@ -4231,6 +4319,7 @@ impl GpuTransformer {
     /// # Errors
     ///
     /// As [`GpuTransformer::embedding_rows`], and a token outside the head.
+    #[cfg(feature = "provider-local-drafters")]
     fn embedding_tensor(&self, token: u32) -> Result<Tensor<2>, CucaError> {
         let w0 = &self.weights[0];
         match &w0.head {
@@ -4260,6 +4349,7 @@ impl GpuTransformer {
     /// [`CucaError::Provider`] when the model has no sliding or no
     /// full-attention K/V-owning layer to share, or `tables` has no table
     /// for its group.
+    #[cfg(feature = "provider-local-drafters")]
     fn ext_kv(&self, tables: &[BlockTable], len: usize) -> Result<GpuExtKv, CucaError> {
         let source = |sliding: bool| -> Result<ExtGroup, CucaError> {
             let layer = self.weights[0]
@@ -4303,13 +4393,17 @@ impl GpuTransformer {
         let Some(w) = self.weights.first() else {
             return;
         };
-        if let (Some(ng), Some(table)) = (w.hp.ngram.as_ref(), w.table.as_deref()) {
-            let mut ids = vec![0u64; tokens.len() * ng.cols()];
-            super::ngram::sequence_row_ids(ng, tokens, history, &mut ids);
-            table.prefetch(&ids);
-            return;
+        match (w.hp.ngram.as_ref(), w.table.as_deref()) {
+            (Some(ng), Some(table)) => {
+                let mut ids = vec![0u64; tokens.len() * ng.cols()];
+                super::ngram::sequence_row_ids(ng, tokens, history, &mut ids);
+                table.prefetch(&ids);
+            }
+            #[cfg(feature = "provider-local-deepseek41")]
+            _ => w.engram_prefetch(history, tokens),
+            #[cfg(not(feature = "provider-local-deepseek41"))]
+            _ => {}
         }
-        w.engram_prefetch(history, tokens);
     }
 
     /// The counters of the engram (or n-gram) table this device reads, when
@@ -4320,7 +4414,10 @@ impl GpuTransformer {
         let w = self.weights.first()?;
         match w.table.as_deref() {
             Some(table) => table.counters(),
+            #[cfg(feature = "provider-local-deepseek41")]
             None => w.engram_counters(),
+            #[cfg(not(feature = "provider-local-deepseek41"))]
+            None => None,
         }
     }
 
@@ -4366,6 +4463,7 @@ impl GpuTransformer {
     /// Any other length resets the slot and returns `0`, so the caller
     /// recomputes from the start or [`GpuTransformer::restore`]s a snapshot.
     pub(crate) fn rewind(&mut self, slot: usize, len: usize) -> usize {
+        #[cfg(feature = "provider-local-deepseek41")]
         if let Some(state) = &mut self.hyper {
             return state.rewind(slot, len);
         }
@@ -4446,6 +4544,7 @@ impl GpuTransformer {
     /// failed pass). A no-op for an attention-only model and a slot out of
     /// range. Free: the zero tensors are shared handles.
     pub(crate) fn reset_slot(&mut self, slot: usize) {
+        #[cfg(feature = "provider-local-deepseek41")]
         if let Some(state) = &mut self.hyper {
             state.reset(slot);
         }
@@ -4504,12 +4603,32 @@ impl GpuTransformer {
     /// be returned to: unbounded for an attention-only model,
     /// [`MAX_VERIFY_ROWS`](super::cpu::MAX_VERIFY_ROWS) for a hybrid one (its
     /// verify record, see [`GpuTransformer::rewind`]).
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-distributed",
+        all(test, feature = "provider-local-qwen4")
+    ))]
     pub(crate) fn rollback_rows(&self) -> usize {
-        if self.hyper.is_some() || self.hybrid {
+        #[cfg(feature = "provider-local-deepseek41")]
+        let recurrent = self.hyper.is_some() || self.hybrid;
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let recurrent = self.hybrid;
+        if recurrent {
             super::cpu::MAX_VERIFY_ROWS
         } else {
             usize::MAX
         }
+    }
+
+    /// Whether `snapshot` has this model's recurrent layers.
+    fn snapshot_fits(&self, snapshot: &GpuSnapshot) -> bool {
+        snapshot.layers.len() == self.zero.len()
+            && snapshot
+                .layers
+                .iter()
+                .zip(&self.zero)
+                .all(|(a, b)| a.is_some() == b.is_some())
+            && snapshot.ngram.is_some() == self.zero_ngram.is_some()
     }
 }
 
@@ -4517,6 +4636,7 @@ impl GpuTransformer {
 
 /// One entry of a K/V transfer ([`transfer`](super::transfer)) as this
 /// device holds it.
+#[cfg(feature = "provider-local-distributed")]
 struct TransferEntry {
     /// Position among the layout's entries, and so in the rows of a
     /// transfer.
@@ -4534,6 +4654,7 @@ struct TransferEntry {
     runs: Vec<BlockWrite>,
 }
 
+#[cfg(feature = "provider-local-distributed")]
 impl TransferEntry {
     /// Floats of the entry's `k` (and of its `v`, with `values`).
     fn floats(&self) -> usize {
@@ -4548,6 +4669,7 @@ impl TransferEntry {
 ///
 /// [`CucaError::Provider`] for rows off the block boundaries or a table
 /// without a block (a released or out-of-pool id) for one of them.
+#[cfg(feature = "provider-local-distributed")]
 fn block_runs(
     table: &[u32],
     rows: &Range<usize>,
@@ -4596,6 +4718,7 @@ const SNAPSHOT_MISMATCH: &str = "the snapshot does not fit this model's recurren
 /// compressed rows `[latent | index key]`). No device pool holds a separate
 /// value for a `kv_is_value` layer: only the hyper-connection layers set it,
 /// and their window pool is one tensor whose row is the key and the value.
+#[cfg(feature = "provider-local-distributed")]
 impl GpuTransformer {
     /// The weights of the one device the model runs on.
     ///
@@ -4628,11 +4751,13 @@ impl GpuTransformer {
                 continue;
             }
             let g = &layout.groups[gi];
-            let (n_kv, width, values) = match &self.hyper {
-                Some(hy) => match hy.row_width(il, g.compressed) {
-                    Some(width) => (1, width, false),
-                    None => continue,
-                },
+            #[cfg(feature = "provider-local-deepseek41")]
+            let hyper_width = self.hyper.as_ref().map(|hy| hy.row_width(il, g.compressed));
+            #[cfg(not(feature = "provider-local-deepseek41"))]
+            let hyper_width: Option<Option<usize>> = None;
+            let (n_kv, width, values) = match hyper_width {
+                Some(Some(width)) => (1, width, false),
+                Some(None) => continue,
                 None => {
                     let Some(pool) = self
                         .kv
@@ -4684,10 +4809,12 @@ impl GpuTransformer {
         to: usize,
         end: usize,
     ) -> Result<Vec<PoolRows>, CucaError> {
+        #[cfg(feature = "provider-local-qwen4")]
         self.refuse_transfer()?;
         let w = self.transfer_weights()?;
         let mut out = Vec::new();
         for e in self.transfer_entries(tables, (from, to, end), w.first)? {
+            #[cfg(feature = "provider-local-deepseek41")]
             let (k, v) = match &self.hyper {
                 Some(hy) => (
                     hy.read_rows(e.layer, e.compressed, &e.runs, &w.device)?,
@@ -4695,6 +4822,8 @@ impl GpuTransformer {
                 ),
                 None => self.read_blocks(&e, &w.device)?,
             };
+            #[cfg(not(feature = "provider-local-deepseek41"))]
+            let (k, v) = self.read_blocks(&e, &w.device)?;
             out.push(PoolRows {
                 layer: e.layer,
                 compressed: e.compressed,
@@ -4763,6 +4892,7 @@ impl GpuTransformer {
         end: usize,
         rows: &[PoolRows],
     ) -> Result<Vec<usize>, CucaError> {
+        #[cfg(feature = "provider-local-qwen4")]
         self.refuse_transfer()?;
         let device = self.transfer_weights()?.device.clone();
         let plan = self.transfer_entries(tables, (from, to, end), 0)?;
@@ -4790,6 +4920,7 @@ impl GpuTransformer {
         row: &PoolRows,
         device: &Device,
     ) -> Result<(), CucaError> {
+        #[cfg(feature = "provider-local-deepseek41")]
         if let Some(hy) = &mut self.hyper {
             return hy.write_rows(e.layer, e.compressed, &e.runs, &row.k, device);
         }
@@ -4815,6 +4946,7 @@ impl GpuTransformer {
     /// # Errors
     ///
     /// [`CucaError::Config`] for such a model.
+    #[cfg(feature = "provider-local-qwen4")]
     fn refuse_transfer(&self) -> Result<(), CucaError> {
         let indexed = self
             .kv
@@ -4829,17 +4961,6 @@ impl GpuTransformer {
             )));
         }
         Ok(())
-    }
-
-    /// Whether `snapshot` has this model's recurrent layers.
-    fn snapshot_fits(&self, snapshot: &GpuSnapshot) -> bool {
-        snapshot.layers.len() == self.zero.len()
-            && snapshot
-                .layers
-                .iter()
-                .zip(&self.zero)
-                .all(|(a, b)| a.is_some() == b.is_some())
-            && snapshot.ngram.is_some() == self.zero_ngram.is_some()
     }
 
     /// The layer of the n-gram history, when the model keeps one.
@@ -5034,15 +5155,23 @@ impl GpuTransformer {
 struct ExtGroup {
     k: Tensor<4>,
     v: Tensor<4>,
+    #[cfg_attr(
+        not(feature = "provider-local-drafters"),
+        expect(dead_code, reason = "only a drafter's pass reads it")
+    )]
     table: BlockTable,
 }
 
 /// The target's paged K/V a drafter attends to; see
-/// [`GpuTransformer::ext_kv`].
+/// `GpuTransformer::ext_kv`.
 struct GpuExtKv {
     sliding: ExtGroup,
     full: ExtGroup,
     /// Positions of the target's cache the drafter reads.
+    #[cfg_attr(
+        not(feature = "provider-local-drafters"),
+        expect(dead_code, reason = "only a drafter's pass reads it")
+    )]
     len: usize,
 }
 
@@ -5073,6 +5202,7 @@ impl Weight {
     /// # Errors
     ///
     /// [`CucaError::Provider`] for a row past the weight's.
+    #[cfg(feature = "provider-local-drafters")]
     fn row(&self, r: usize) -> Result<Tensor<2>, CucaError> {
         let mut at = r;
         for part in &self.parts {
@@ -5113,6 +5243,7 @@ impl Weight {
 /// drafter): the drafter only proposes, so it is held as Q8_0, 71 MB, as on
 /// the CPU. A step ranks the whole head, or a list's rows when
 /// `draft_vocab` names one ([`draft_rows`]).
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) struct GpuDrafter {
     net: Weights,
     /// `nextn.pre_projection`: `2 * n_embd_out` to the drafter width.
@@ -5127,6 +5258,7 @@ pub(crate) struct GpuDrafter {
     context_length: usize,
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl Drop for GpuDrafter {
     fn drop(&mut self) {
         self.pre.parts.clear();
@@ -5136,6 +5268,7 @@ impl Drop for GpuDrafter {
     }
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl GpuDrafter {
     /// Load the drafter at `path` (index `content`) onto the device of
     /// `target`, with RoPE tables for `context_length` positions, its steps
@@ -5526,6 +5659,7 @@ fn load_attention(
             [n_embd, q_width],
             layout.biases.o,
         )?,
+        #[cfg(feature = "provider-local-qwen4")]
         indexer: match spec.qsa {
             Some(q) => Some(Box::new(gated::load_indexer(reader, hp, il, q)?)),
             None => None,
@@ -5638,7 +5772,7 @@ fn load_delta(
         None => {
             // `[q | k | v | z]` in the file's dtypes, then `[beta | alpha]`
             // packed in its own (or as f32 words): the parts of one weight.
-            let mut parts = match gated::load_pair(
+            let mut parts = match merged::load_pair(
                 reader,
                 layout.qkv_gate_merged,
                 [
@@ -5649,8 +5783,8 @@ fn load_delta(
                 [cd, spec.value_dim()],
                 n_embd,
             )? {
-                gated::GPair::Merged(w, _) => w.parts,
-                gated::GPair::Split(a, b) => a.parts.into_iter().chain(b.parts).collect(),
+                merged::GPair::Merged(w, _) => w.parts,
+                merged::GPair::Split(a, b) => a.parts.into_iter().chain(b.parts).collect(),
             };
             let ba_name = blk(if layout.beta_alpha_merged {
                 name::SSM_BETA_ALPHA
@@ -5731,6 +5865,7 @@ fn load_layer(
     let mixer = match (spec.delta(), spec.mla) {
         (Some(delta), _) => Mixer::Delta(Box::new(load_delta(reader, hp, il, delta, layout)?)),
         (None, Some(mla)) => Mixer::Mla(Box::new(load_mla(reader, hp, il, spec, &mla)?)),
+        #[cfg(feature = "provider-local-deepseek41")]
         (None, None) if hp.behavior.compressed_attention => {
             Mixer::Csa(Box::new(hyper::load_csa(reader, hp, il, spec)?))
         }
@@ -5923,16 +6058,19 @@ fn load_layer(
         )?,
         ple,
         out_scale,
+        #[cfg(feature = "provider-local-deepseek41")]
         hc: if hp.behavior.hyper_connections {
             Some(Box::new(hyper::load_hc(reader, hp, il)?))
         } else {
             None
         },
+        #[cfg(feature = "provider-local-qwen4")]
         gated: if hp.behavior.gated_residual {
             Some(Box::new(gated::load_layer_sites(reader, hp, il, layout)?))
         } else {
             None
         },
+        #[cfg(feature = "provider-local-qwen4")]
         ngram: match &hp.ngram {
             Some(ng) if ng.layer == il => Some(Box::new(gated::load_ngram(reader, hp, il)?)),
             _ => None,
@@ -5958,8 +6096,22 @@ struct Seg<'a> {
     /// ([`SeqRows::greedy`](super::SeqRows::greedy)).
     greedy: bool,
     /// The tokens of the rows.
+    #[cfg_attr(
+        not(any(
+            feature = "provider-local-deepseek41",
+            feature = "provider-local-qwen4"
+        )),
+        expect(dead_code, reason = "read only by the Engram and n-gram lookups")
+    )]
     tokens: &'a [u32],
     /// The sequence's tokens before `start`.
+    #[cfg_attr(
+        not(any(
+            feature = "provider-local-deepseek41",
+            feature = "provider-local-qwen4"
+        )),
+        expect(dead_code, reason = "read only by the Engram and n-gram lookups")
+    )]
     history: &'a [u32],
 }
 
@@ -6203,8 +6355,14 @@ impl Weights {
             _ => None,
         };
         let seqs = trunk_seqs(layout, segs);
+        #[cfg(feature = "provider-local-qwen4")]
         let mut pass = self.pass(ple, &seqs)?;
-        pass.ngram = self.ngram_rows(segs)?;
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let pass = self.pass(ple, &seqs)?;
+        #[cfg(feature = "provider-local-qwen4")]
+        {
+            pass.ngram = self.ngram_rows(segs)?;
+        }
         // A verification call records what a rollback into it replays; any
         // other call drops the slot's last record.
         for seg in segs {
@@ -6226,30 +6384,32 @@ impl Weights {
         let mut taps: Vec<(usize, Tensor<2>)> = Vec::new();
         // A gated block leaves its write-back to the next block's site norm,
         // a plain block its next block's normed input to its last launch.
+        #[cfg(feature = "provider-local-qwen4")]
         let mut pending = None;
         let mut normed = None;
         for il in self.first..self.end {
-            let lw = &self.layers[il - self.first];
-            x = match &lw.gated {
-                Some(g) => {
-                    let tap = il > 0 && wants(il - 1);
-                    let (next, p, mixed) =
-                        self.gated_layer(il, lw, g, x, pending.take(), &pass, kv, slots, tap)?;
-                    taps.extend(mixed.map(|m| (il - 1, m)));
-                    pending = Some(p);
-                    next
-                }
-                None => {
-                    let (y, next) = self.layer(il, x, normed.take(), &pass, kv, slots, None)?;
-                    normed = next;
-                    if !gated && wants(il) {
-                        taps.push((il, y.clone()));
-                    }
-                    y
-                }
-            };
+            #[cfg(feature = "provider-local-qwen4")]
+            if let Some(g) = &self.layers[il - self.first].gated {
+                let lw = &self.layers[il - self.first];
+                let tap = il > 0 && wants(il - 1);
+                let (next, p, mixed) =
+                    self.gated_layer(il, lw, g, x, pending.take(), &pass, kv, slots, tap)?;
+                taps.extend(mixed.map(|m| (il - 1, m)));
+                pending = Some(p);
+                x = next;
+                continue;
+            }
+            let (y, next) = self.layer(il, x, normed.take(), &pass, kv, slots, None)?;
+            normed = next;
+            if !gated && wants(il) {
+                taps.push((il, y.clone()));
+            }
+            x = y;
         }
-        x = self.settle_gated(x, pending)?;
+        #[cfg(feature = "provider-local-qwen4")]
+        {
+            x = self.settle_gated(x, pending)?;
+        }
         if !more {
             let mut outs = self.finish(x, segs)?;
             give_layers(&mut outs, segs, &taps)?;
@@ -6480,11 +6640,14 @@ impl Weights {
                 .all(|s| s.t == 1 && matches!(s.kv, PassKv::Trunk { .. }));
         // A sparse-attention layer finds its index rows and its selected
         // blocks through the sequences' tables.
+        #[cfg(feature = "provider-local-qwen4")]
         let sparse = self.hp.layers.iter().any(|l| l.qsa.is_some());
+        #[cfg(feature = "provider-local-qwen4")]
         let mut qsa_layout = None;
         let mut passes = Vec::with_capacity(seqs.len());
         let mut off = 0;
         for seq in seqs {
+            #[cfg(feature = "provider-local-qwen4")]
             let tables = match &seq.kv {
                 PassKv::Trunk { layout, tables } if sparse => {
                     qsa_layout.get_or_insert_with(|| (*layout).clone());
@@ -6494,6 +6657,7 @@ impl Weights {
             };
             // A sparse layer rotates a pooled key at its group's first
             // member, which may lie before the rows.
+            #[cfg(feature = "provider-local-qwen4")]
             let reach = self
                 .hp
                 .layers
@@ -6501,6 +6665,7 @@ impl Weights {
                 .filter_map(|l| l.qsa.map(|q| q.ratio))
                 .max()
                 .unwrap_or(1);
+            #[cfg(feature = "provider-local-qwen4")]
             let rope = seq.rope.map(|at| {
                 let from = (seq.start + 1).saturating_sub(reach);
                 (from, at[from..seq.start + seq.t].to_vec())
@@ -6508,10 +6673,13 @@ impl Weights {
             passes.push(SeqPass {
                 off,
                 t: seq.t,
+                #[cfg(feature = "provider-local-qwen4")]
                 start: seq.start,
+                #[cfg(feature = "provider-local-qwen4")]
                 rope,
                 slot: seq.slot,
                 masks: self.masks(seq, stack)?,
+                #[cfg(feature = "provider-local-qwen4")]
                 tables,
             });
             off += seq.t;
@@ -6559,7 +6727,9 @@ impl Weights {
             seqs: passes,
             stacked,
             dests,
+            #[cfg(feature = "provider-local-qwen4")]
             ngram: None,
+            #[cfg(feature = "provider-local-qwen4")]
             qsa_layout,
             delta_rows,
         })
@@ -6582,6 +6752,7 @@ impl Weights {
                     spec.window.map_or(0, |w| start.saturating_sub(w - 1)),
                     start + t,
                 ),
+                #[cfg(feature = "provider-local-drafters")]
                 PassKv::Drafter(ext) => (
                     spec.window.map_or(0, |w| {
                         start.saturating_sub(w - 1).min(ext.len.saturating_sub(1))
@@ -6622,6 +6793,7 @@ impl Weights {
                         None => None,
                     }
                 }
+                #[cfg(feature = "provider-local-drafters")]
                 PassKv::Drafter(ext) => {
                     let group = if spec.window.is_some() {
                         &ext.sliding
@@ -6718,6 +6890,7 @@ impl Weights {
         ext: Option<&GpuExtKv>,
     ) -> Result<(Tensor<2>, Option<Tensor<2>>), CucaError> {
         let lw = &self.layers[il - self.first];
+        #[cfg(feature = "provider-local-qwen4")]
         if let Some(g) = &lw.gated {
             let (x, pending, _) = self.gated_layer(il, lw, g, x, None, pass, kv, slots, false)?;
             return Ok((self.settle_gated(x, Some(pending))?, None));
@@ -6761,6 +6934,7 @@ impl Weights {
             Mixer::Mla(mw) => self.mla(il, h, mw, pass, kv),
             Mixer::Delta(dw) => self.delta(il, h, dw, pass, slots),
             Mixer::Attention(aw) => self.attention(il, h, aw, pass, kv, ext),
+            #[cfg(feature = "provider-local-deepseek41")]
             Mixer::Csa(_) => Err(err(
                 "a hyper-connection layer runs through the hyper-connection pass",
             )),
@@ -6913,7 +7087,10 @@ impl Weights {
             (None, None) => (None, None),
         };
         // A sparse-attention layer's indexer reads the same input.
+        #[cfg(feature = "provider-local-qwen4")]
         let index_h = aw.indexer.as_ref().map(|_| h.clone());
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let index_h = None;
         let full_qk = hp.behavior.qk_norm_full;
         // Every sequence must have its window's blocks, also on the layers
         // that only read.
@@ -6976,6 +7153,7 @@ impl Weights {
                 }
                 (q, gate)
             };
+        #[cfg(feature = "provider-local-qwen4")]
         if let (Some(ix), Some(h)) = (aw.indexer.as_deref(), &index_h) {
             self.index_rows(il, ix, h.clone(), pass, kv)?;
         }
@@ -7157,9 +7335,17 @@ impl Weights {
             scale: spec.scale,
             v_width: None,
         };
+        #[cfg(feature = "provider-local-qwen4")]
         let sparse = match (aw.indexer.as_deref(), index_h) {
             (Some(ix), Some(h)) => self.sparse_attend(il, ix, h, &q, pool_k, pool_v, pass, kv)?,
             _ => None,
+        };
+        // No layer attends sparsely without `provider-local-qwen4`: `index_h`
+        // is always `None` there.
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let sparse = {
+            let _ = index_h;
+            None
         };
         let attn = match sparse {
             Some(attn) => attn,
@@ -7462,7 +7648,15 @@ impl Weights {
     /// layer `il` computes its input.
     fn next_norm(&self, il: usize) -> Option<(Tensor<1>, f32)> {
         let next = self.layers.get(il + 1 - self.first)?;
-        if next.gated.is_some() || next.hc.is_some() {
+        #[cfg(feature = "provider-local-deepseek41")]
+        let hc = next.hc.is_some();
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let hc = false;
+        #[cfg(feature = "provider-local-qwen4")]
+        let gated = next.gated.is_some();
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let gated = false;
+        if gated || hc {
             return None;
         }
         next.attn_norm
@@ -8218,17 +8412,27 @@ pub(super) fn kernel_test_device() -> Option<Device> {
 #[cfg(test)]
 mod tests {
 
+    #[cfg(feature = "provider-local-distributed")]
+    use super::super::Model;
     use super::super::cpu::Transformer;
     use super::super::paged::{KvPools, SeqBlocks};
     use super::super::split::SplitModel;
-    use super::super::tiny::qwen4::{Q4_CONTEXT, Q4_EOS};
+    #[cfg(any(feature = "provider-local-qwen4", feature = "provider-local-drafters"))]
+    use super::super::tiny::Q4_EOS;
+    #[cfg(feature = "provider-local-qwen4")]
+    use super::super::tiny::qwen4::Q4_CONTEXT;
     use super::super::tiny::{
-        Lcg, PROMPT, TinyDeepseek41, TinyGemma4Moe, TinyMistral4, TinyModel, TinyMoe, TinyOptions,
-        TinyQwen4, TinyQwen35, TinySpec, VOCAB, write_deepseek41, write_gemma4_moe, write_mistral4,
-        write_qwen4, write_qwen35, write_spec, write_tiny_model_with,
+        Lcg, PROMPT, TinyGemma4Moe, TinyMistral4, TinyModel, TinyMoe, TinyOptions, TinyQwen35,
+        TinySpec, VOCAB, write_gemma4_moe, write_mistral4, write_qwen35, write_spec,
+        write_tiny_model_with,
     };
-    use super::super::{Model, SeqRows, StateSlot};
+    #[cfg(feature = "provider-local-deepseek41")]
+    use super::super::tiny::{TinyDeepseek41, write_deepseek41};
+    #[cfg(feature = "provider-local-qwen4")]
+    use super::super::tiny::{TinyQwen4, write_qwen4};
+    use super::super::{SeqRows, StateSlot};
     use super::*;
+    #[cfg(feature = "provider-local-drafters")]
     use crate::provider::local::DraftVocab;
 
     fn f16_bytes(v: f32) -> [u8; 2] {
@@ -8446,16 +8650,28 @@ mod tests {
         for (label, spec) in [("qwen35", tiny_qwen35()), ("qwen35moe", tiny_qwen35moe())] {
             check_hybrid_model(&write_qwen35(&spec), device, label);
         }
+        #[cfg(feature = "provider-local-qwen4")]
         for (label, spec) in qwen4_variants() {
             check_hybrid_model(&write_qwen4(&spec), device, label);
         }
+        #[cfg(feature = "provider-local-deepseek41")]
         for (label, spec) in hyper_variants() {
             check_hyper_model(&write_deepseek41(&spec), device, label);
         }
     }
 
+    /// `f` with the simulated quantization of hyper-connection models off on
+    /// this thread (no other model simulates it, so without
+    /// `provider-local-deepseek41` this is `f()`).
+    fn without_qdq<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(feature = "provider-local-deepseek41")]
+        let f = || hyper::without_qdq(f);
+        f()
+    }
+
     /// The tiny DeepSeek-V4.1 models of the GPU tests: Q8_0 experts, MXFP4
     /// experts and an indexer without candidate blocks.
+    #[cfg(feature = "provider-local-deepseek41")]
     fn hyper_variants() -> Vec<(&'static str, TinyDeepseek41)> {
         vec![
             ("deepseek41", TinyDeepseek41::default()),
@@ -8477,6 +8693,7 @@ mod tests {
     }
 
     /// The tokens of the hyper-connection tests.
+    #[cfg(feature = "provider-local-deepseek41")]
     fn hyper_prompt(n: usize) -> Vec<u32> {
         (0..n as u32)
             .map(|i| (i * 5 + 3 + i / 7) % VOCAB as u32)
@@ -8484,11 +8701,13 @@ mod tests {
     }
 
     /// Context of the tiny DeepSeek-V4.1 models.
+    #[cfg(feature = "provider-local-deepseek41")]
     const HYPER_CTX: usize = 96;
 
     /// Both engines over one tiny hyper-connection model, the simulated
     /// quantization off on both (its rounding decisions are chaotic: a one
     /// ulp difference flips them).
+    #[cfg(feature = "provider-local-deepseek41")]
     fn load_hyper(content: &gguf::Content, device: LocalDevice) -> (Transformer, GpuTransformer) {
         (
             super::super::cpu::without_qdq(|| {
@@ -8502,6 +8721,7 @@ mod tests {
     /// model: whole prefill, chunked prefill across the window, the
     /// compressor's pairs and the candidate blocks, decode, every-position
     /// logits and truncate-and-replay.
+    #[cfg(feature = "provider-local-deepseek41")]
     fn check_hyper_model(model: &TinyModel, device: LocalDevice, label: &str) {
         let content = content_of(model);
         let p = hyper_prompt(60);
@@ -8570,6 +8790,10 @@ mod tests {
     /// streaming oracle of the CPU test (`cpu::real_tests`, same gates:
     /// `oracle { ds41 { real_dir } }`, `cache_dir`, `oracle { ds41 { real_ram_gib } }`
     /// GiB of expert RAM, default 85). Without them it prints `SKIP:`.
+    #[cfg(all(
+        feature = "provider-local-convert",
+        feature = "provider-local-deepseek41"
+    ))]
     fn real_model_on_the_gpu(mode: &str, qdq: bool) -> Option<f64> {
         use super::super::cpu::real_tests::{prompt_ids, score, setup};
         let device = test_device()?;
@@ -8688,6 +8912,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        feature = "provider-local-convert",
+        feature = "provider-local-deepseek41"
+    ))]
     fn real_model_on_the_gpu_matches_the_streaming_oracle_with_quantization_off() {
         if let Some(kl) = real_model_on_the_gpu("off", false) {
             assert!(kl < 5e-3, "KL {kl:.3e}");
@@ -8695,6 +8923,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        feature = "provider-local-convert",
+        feature = "provider-local-deepseek41"
+    ))]
     fn real_model_on_the_gpu_matches_the_streaming_oracle_with_quantization_on() {
         if let Some(kl) = real_model_on_the_gpu("on", true) {
             assert!(kl < 5e-2, "KL {kl:.3e}");
@@ -8712,6 +8944,10 @@ mod tests {
     /// (default 64), `real_seqs` (1) and `real_rows` (the context's call rows) size
     /// the pools like the engine's.
     #[test]
+    #[cfg(all(
+        feature = "provider-local-convert",
+        feature = "provider-local-deepseek41"
+    ))]
     fn real_model_on_the_gpu_production_paths_match_the_oracle() {
         use super::super::cpu::real_tests::{prompt_ids, score, setup};
         let real = &crate::test_config::get().oracle.ds41;
@@ -8858,6 +9094,10 @@ mod tests {
     /// repeated at the same position, which finds its experts in RAM. It
     /// prints `REAL|speed|...` and asserts nothing about the numbers.
     #[test]
+    #[cfg(all(
+        feature = "provider-local-convert",
+        feature = "provider-local-deepseek41"
+    ))]
     fn real_model_on_the_gpu_speed() {
         use super::super::cpu::real_tests::{prompt_ids, setup};
         if !crate::test_config::get().oracle.ds41.real_speed {
@@ -8912,6 +9152,7 @@ mod tests {
     /// The engine on every tiny DeepSeek-V4.1 variant (Q8_0 experts, MXFP4
     /// experts, an indexer without candidate blocks) against the CPU engine.
     #[test]
+    #[cfg(feature = "provider-local-deepseek41")]
     fn gpu_matches_cpu_on_every_deepseek41_variant() {
         let Some(device) = test_device() else {
             return;
@@ -8928,6 +9169,7 @@ mod tests {
     /// that finds a 64-token prefix in the block store (a whole compressed
     /// block) equals a cold prefill of the same prompt.
     #[test]
+    #[cfg(feature = "provider-local-deepseek41")]
     fn gpu_hyper_batched_and_prefix_reuse_match_solo() {
         let Some(device) = test_device() else {
             return;
@@ -9126,6 +9368,7 @@ mod tests {
     /// no row is read twice (a pass asks for rows the prefetch already
     /// holds or is reading) and no output bit changes.
     #[test]
+    #[cfg(feature = "provider-local-deepseek41")]
     fn gpu_engram_prefetch_reads_each_row_once_and_changes_no_bit() {
         let Some(device) = test_device() else {
             return;
@@ -9165,6 +9408,7 @@ mod tests {
     /// the last call; every other cut is rejected naming the legal ones. One
     /// engram table serves both halves.
     #[test]
+    #[cfg(feature = "provider-local-deepseek41")]
     fn gpu_offload_of_a_hyper_model_matches_single_device_at_every_legal_cut() {
         let Some(device) = test_device() else {
             return;
@@ -9294,6 +9538,7 @@ mod tests {
 
     /// The tiny Qwen4 MoE models of the GPU tests: merged pairs and split
     /// ones.
+    #[cfg(feature = "provider-local-qwen4")]
     fn qwen4_variants() -> Vec<(&'static str, TinyQwen4)> {
         vec![
             ("qwen4exp", TinyQwen4::default()),
@@ -9309,6 +9554,7 @@ mod tests {
 
     /// A prompt over the tiny vocabulary that holds the EOS id twice (the
     /// n-gram windows cut there).
+    #[cfg(any(feature = "provider-local-qwen4", feature = "provider-local-drafters"))]
     fn qwen4_prompt(n: usize) -> Vec<u32> {
         let mut p: Vec<u32> = (0..n as u32)
             .map(|i| {
@@ -9329,6 +9575,7 @@ mod tests {
     /// a 40-token prompt equal the CPU's in one call, in chunks of 16 (the
     /// groups and the n-gram history straddle the chunks) and token by token.
     #[test]
+    #[cfg(feature = "provider-local-qwen4")]
     fn gpu_qwen4_sparse_attention_matches_cpu() {
         let Some(device) = test_device() else {
             return;
@@ -9376,6 +9623,7 @@ mod tests {
     /// device) gives the CPU's every-position logits: a 90-token prompt
     /// whose rows past 35 select 8 of their groups.
     #[test]
+    #[cfg(feature = "provider-local-qwen4")]
     fn gpu_qwen4_long_prefill_matches_cpu() {
         let Some(device) = test_device() else {
             return;
@@ -9416,6 +9664,7 @@ mod tests {
     /// row the same candidates with the same logits, the same selector rows,
     /// and the same greedy path through them.
     #[test]
+    #[cfg(all(feature = "provider-local-drafters", feature = "provider-local-qwen4"))]
     fn gpu_dflash2_matches_the_cpu_drafter() {
         use super::super::cpu::dflash::DflashNet;
         use super::super::tiny::{TinyDflash, TinyDflash2, write_tiny_dflash};
@@ -9513,6 +9762,7 @@ mod tests {
     /// greedy drafts are the same. The GPU trunk hands it the CPU's feature
     /// rows too.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn gpu_dflash_matches_the_cpu_drafter() {
         use super::super::cpu::dflash::DflashNet;
         use super::super::tiny::{TinyDflash, write_tiny_dflash};
@@ -9626,6 +9876,10 @@ mod tests {
     /// other continues as that engine's own state does: GPU to CPU and CPU
     /// to GPU. A state in another order is rejected.
     #[test]
+    #[cfg(all(
+        feature = "provider-local-distributed",
+        feature = "provider-local-qwen4"
+    ))]
     fn gpu_qwen4_snapshot_moves_to_the_cpu_and_back() {
         let Some(device) = test_device() else {
             return;
@@ -9684,6 +9938,7 @@ mod tests {
     /// last row only, keeps no record: inside it the slot falls back to the
     /// zero state.
     #[test]
+    #[cfg(feature = "provider-local-qwen4")]
     fn gpu_qwen4_rolls_back_inside_a_verification_call() {
         let Some(device) = test_device() else {
             return;
@@ -9741,10 +9996,12 @@ mod tests {
     }
 
     /// A draft step's choice: the logits in, the token out.
+    #[cfg(feature = "provider-local-drafters")]
     type Pick<'a> = dyn DraftPick + 'a;
 
     /// The logits of every step of the draft chain `draft` runs, whose steps
     /// pick `tokens` in turn.
+    #[cfg(feature = "provider-local-drafters")]
     fn forced_chain(tokens: &[u32], draft: impl FnOnce(&mut Pick<'_>)) -> Vec<Vec<f32>> {
         let mut seen = Vec::new();
         let mut next = tokens.iter().copied();
@@ -9764,6 +10021,7 @@ mod tests {
     /// same ids (`-inf` elsewhere) on both. The GPU residual rows equal the
     /// CPU's too.
     #[test]
+    #[cfg(all(feature = "provider-local-drafters", feature = "provider-local-qwen4"))]
     fn gpu_qwen4_head_matches_the_cpu_head() {
         let Some(device) = test_device() else {
             return;
@@ -9777,6 +10035,7 @@ mod tests {
     /// GPU as on the CPU, as [`gpu_qwen4_head_matches_the_cpu_head`] checks:
     /// the chain hands each step's normed output to the next.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn gpu_qwen35_head_matches_the_cpu_head() {
         let Some(device) = test_device() else {
             return;
@@ -9788,6 +10047,7 @@ mod tests {
     /// The checks of [`gpu_qwen4_head_matches_the_cpu_head`] on `model` with
     /// a context of `ctx`, `n` committed positions and the trunk rows
     /// `hidden` the head reads.
+    #[cfg(feature = "provider-local-drafters")]
     fn head_matches_the_cpu_head(
         model: &TinyModel,
         device: LocalDevice,
@@ -9866,6 +10126,7 @@ mod tests {
     /// draft chain's logits match the dequantized CPU reference step by
     /// step, and a truncated drafter forgets the pairs past the prefix.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn gpu_eagle_matches_the_cpu_drafter() {
         use super::super::tiny::{TinyEagle, write_tiny_eagle};
         let Some(device) = test_device() else {
@@ -10316,6 +10577,7 @@ mod tests {
         for (label, spec) in [("qwen35", tiny_qwen35()), ("qwen35moe", tiny_qwen35moe())] {
             check_batched(&write_qwen35(&spec), device, label);
         }
+        #[cfg(feature = "provider-local-qwen4")]
         for (label, spec) in qwen4_variants() {
             check_batched(&write_qwen4(&spec), device, label);
         }
@@ -10325,6 +10587,7 @@ mod tests {
     }
 
     /// The prefix of a prompt as one engine ships it ([`prefill_and_export`]).
+    #[cfg(feature = "provider-local-distributed")]
     struct Shipped {
         /// `(from, to, entries)` of every chunk of the prefix.
         chunks: Vec<(usize, usize, Vec<PoolRows>)>,
@@ -10338,6 +10601,7 @@ mod tests {
     /// Run `ids[from..to]` as the rows of the one sequence `seq` of `m`
     /// (state slot 0), releasing the blocks that left the windows: the last
     /// row's logits with `want`.
+    #[cfg(feature = "provider-local-distributed")]
     fn run_rows(
         m: &mut Model,
         pools: &mut KvPools,
@@ -10371,6 +10635,7 @@ mod tests {
     /// rows of every chunk out of its pools (and, of a hybrid model, the
     /// recurrent state), then run the rest of the prompt for the logits of
     /// the row after the prefix.
+    #[cfg(feature = "provider-local-distributed")]
     fn prefill_and_export(m: &mut Model, ids: &[u32], end: usize, unit: usize) -> Shipped {
         let mut pools = KvPools::new(m.kv_layout());
         let mut seq = pools.seq();
@@ -10417,6 +10682,7 @@ mod tests {
     /// does (blocks for `ids[..end]` from the store, the rows of every chunk
     /// written, the recurrent state restored), then run the rest of the
     /// prompt: the logits of the row after the prefix.
+    #[cfg(feature = "provider-local-distributed")]
     fn import_and_run(
         m: &mut Model,
         ids: &[u32],
@@ -10467,6 +10733,7 @@ mod tests {
     /// into another's pools, give the logits of a local prefill: CPU rows
     /// into the GPU engine, GPU rows into the CPU engine, and both ways with
     /// the model split over the CPU and the GPU at its legal cuts.
+    #[cfg(feature = "provider-local-distributed")]
     fn check_transfer(
         model: &TinyModel,
         device: LocalDevice,
@@ -10481,11 +10748,10 @@ mod tests {
                 Transformer::load_dequantized(&content, ctx).unwrap()
             }))
         };
-        let gpu =
-            || hyper::without_qdq(|| GpuTransformer::load(&content, ctx, device)).map(Model::Gpu);
+        let gpu = || without_qdq(|| GpuTransformer::load(&content, ctx, device)).map(Model::Gpu);
         let split = |first: usize| {
             Model::Split(super::super::cpu::without_qdq(|| {
-                hyper::without_qdq(|| {
+                without_qdq(|| {
                     SplitModel::load_with(
                         &content,
                         ctx,
@@ -10572,6 +10838,7 @@ mod tests {
     /// latent pools), CPU to GPU and back, each against its engine's own
     /// prefill of the same prompt.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn gpu_exported_rows_import_on_the_cpu_and_back() {
         let Some(device) = test_device() else {
             return;
@@ -10606,6 +10873,7 @@ mod tests {
             ..TinyMistral4::default()
         };
         check_transfer(&write_mistral4(&latent), device, "mistral4", 160, &long);
+        #[cfg(feature = "provider-local-deepseek41")]
         for (label, spec) in hyper_variants() {
             check_transfer(
                 &write_deepseek41(&spec),
@@ -10735,6 +11003,12 @@ mod tests {
             return;
         };
         let qwen35moe = write_qwen35(&tiny_qwen35moe());
+        #[cfg(feature = "provider-local-deepseek41")]
+        let hyper = hyper_variants()
+            .into_iter()
+            .map(|(label, spec)| (label, write_deepseek41(&spec)));
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let hyper = std::iter::empty();
         let models: Vec<(&str, TinyModel)> = [TinySpec::qwen3moe(), TinySpec::olmoe()]
             .into_iter()
             .map(|spec| {
@@ -10746,11 +11020,7 @@ mod tests {
                 });
                 (arch, model)
             })
-            .chain(
-                hyper_variants()
-                    .into_iter()
-                    .map(|(label, spec)| (label, write_deepseek41(&spec))),
-            )
+            .chain(hyper)
             .chain([
                 ("qwen35moe", qwen35moe),
                 (
@@ -10783,7 +11053,7 @@ mod tests {
                 .n_used;
             let min = n_used as u64 * expert_device_bytes(model) as u64;
             let load = |placement: &ExpertPlacement| {
-                hyper::without_qdq(|| load_placed_gpu(model, device, placement))
+                without_qdq(|| load_placed_gpu(model, device, placement))
             };
             let want = greedy_run(&mut load(&ExpertPlacement::Resident).unwrap());
             let tiers = |ram_bytes, warm_from| {
@@ -10900,18 +11170,19 @@ mod tests {
         // `load_hyper`): the host path computes the dequantized f32 matrices
         // on the CPU where the resident kernel accumulates the blocks, and
         // that rounding difference flips a quantizer decision downstream.
+        #[cfg(feature = "provider-local-deepseek41")]
         for (label, spec) in hyper_variants() {
             models.push((label.to_string(), write_deepseek41(&spec)));
         }
         // The CPU half holds the hosted experts as f32 (see
         // [`GpuTransformer::load_host_exact`]).
         for (label, model) in &models {
-            let want = greedy_run(&mut hyper::without_qdq(|| {
+            let want = greedy_run(&mut without_qdq(|| {
                 load_placed_gpu(model, device, &ExpertPlacement::Resident).unwrap()
             }));
             let content = content_of(model);
             for layers in [None, Some(1)] {
-                let mut host = hyper::without_qdq(|| {
+                let mut host = without_qdq(|| {
                     GpuTransformer::load_host_exact(
                         &content,
                         32,
@@ -10946,6 +11217,7 @@ mod tests {
     /// GPU half and the CPU arithmetic are the same, only where the experts
     /// come from differs. The combination with `gpu_layers` is rejected.
     #[test]
+    #[cfg(feature = "provider-local-deepseek41")]
     fn gpu_host_tiered_experts_match_gpu_host_experts() {
         let Some(device) = test_device() else {
             return;
@@ -12028,6 +12300,7 @@ mod tests {
     /// The hidden rows `forward_ext` returns (the final-norm output the head
     /// reads) match the CPU's, for the last row and for every row.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn forward_ext_hidden_rows_match_cpu() {
         let Some(device) = test_device() else {
             return;
@@ -12079,6 +12352,7 @@ mod tests {
     /// activations, so the comparison is within a few percent of the largest
     /// logit; a drafter at the wrong position is measurably further away.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn gpu_drafter_matches_cpu_drafter() {
         use super::super::mtp::Drafter;
         use super::super::tiny::write_tiny_drafter;
@@ -12182,6 +12456,7 @@ mod tests {
     /// refuses a model that is not a drafter, a drafter used as a model and
     /// a position the target has not cached.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn gpu_drafter_validates_its_inputs() {
         use super::super::tiny::write_tiny_drafter;
 
@@ -12952,6 +13227,7 @@ mod tests {
 
     /// The steps of the hyper-connection stage test: a prefill, decode steps
     /// and a second sequence prefilling next to decoding ones.
+    #[cfg(feature = "provider-local-deepseek41")]
     fn hyper_steps() -> Vec<Vec<Step>> {
         let (last, all) = (Want::Last, Want::All);
         let (plain, post, post_all) = (Hidden::None, Hidden::PostNorm, Hidden::PostNormAll);
@@ -13000,7 +13276,7 @@ mod tests {
             }))
         };
         let gpu = |range: LayerRange| {
-            Engine::Gpu(hyper::without_qdq(|| {
+            Engine::Gpu(without_qdq(|| {
                 GpuTransformer::load_range(
                     &content,
                     ctx,
@@ -13092,16 +13368,20 @@ mod tests {
         for (label, spec) in mistral4_variants() {
             check_stages(&write_mistral4(&spec), device, label, (32, 1e-4), input);
         }
-        let hyper_tokens: Vec<Vec<u32>> = vec![hyper_prompt(40), hyper_prompt(50)[10..].to_vec()];
-        let hyper_steps = hyper_steps();
-        for (label, spec) in hyper_variants().into_iter().take(1) {
-            check_stages(
-                &write_deepseek41(&spec),
-                device,
-                label,
-                (HYPER_CTX, 1e-3),
-                (hyper_steps.as_slice(), hyper_tokens.as_slice()),
-            );
+        #[cfg(feature = "provider-local-deepseek41")]
+        {
+            let hyper_tokens: Vec<Vec<u32>> =
+                vec![hyper_prompt(40), hyper_prompt(50)[10..].to_vec()];
+            let hyper_steps = hyper_steps();
+            for (label, spec) in hyper_variants().into_iter().take(1) {
+                check_stages(
+                    &write_deepseek41(&spec),
+                    device,
+                    label,
+                    (HYPER_CTX, 1e-3),
+                    (hyper_steps.as_slice(), hyper_tokens.as_slice()),
+                );
+            }
         }
     }
 
@@ -13317,6 +13597,7 @@ mod tests {
             "multi-head latent attention",
         );
         // Hyper-connections, compressed sparse attention and engram.
+        #[cfg(feature = "provider-local-deepseek41")]
         assert_split_rejected(
             &write_deepseek41(&TinyDeepseek41::default()),
             1,

@@ -33,12 +33,12 @@
 //!
 //! ```sh
 //! # cuca-test.kdl: local { download_default #true; model { drafter "gemma4-e2b-mtp-f16"; }; }
-//! RUSTFLAGS="-C target-cpu=native" cargo test --release --features provider-local --test provider_local_mtp -- --nocapture
+//! RUSTFLAGS="-C target-cpu=native" cargo test --release --features provider-local-full --test provider_local_mtp -- --nocapture
 //! # cuca-test.kdl: local { draft_tokens 1 2 3 4; model { source file="Qwen3.5-0.8B-Q8_0.gguf"; drafter "in-trunk"; }; }
-//! RUSTFLAGS="-C target-cpu=native" cargo test --release --features provider-local --test provider_local_mtp -- --nocapture
+//! RUSTFLAGS="-C target-cpu=native" cargo test --release --features provider-local-full --test provider_local_mtp -- --nocapture
 //! ```
 
-#![cfg(feature = "provider-local")]
+#![cfg(feature = "provider-local-full")]
 
 mod local_env;
 

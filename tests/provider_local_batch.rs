@@ -11,7 +11,7 @@
 //!
 //! ```sh
 //! # cuca-test.kdl: require_live #true; local { model { source "qwen3-0.6b-q8_0"; }; }
-//! RUSTFLAGS="-C target-cpu=native" cargo test --release --features provider-local --test provider_local_batch -- --test-threads=1 --nocapture
+//! RUSTFLAGS="-C target-cpu=native" cargo test --release --features provider-local-full --test provider_local_batch -- --test-threads=1 --nocapture
 //! ```
 //!
 //! Every request is greedy. The scenarios:
@@ -30,7 +30,7 @@
 //! 3. `aggregate_throughput`: four distinct prompts one after the other and
 //!    then concurrently, printed as `BATCH|<scenario>|<tokens per second>`.
 
-#![cfg(feature = "provider-local")]
+#![cfg(feature = "provider-local-full")]
 
 mod local_env;
 

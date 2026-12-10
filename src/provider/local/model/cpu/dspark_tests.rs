@@ -10,8 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::provider::local::convert::Role;
 use crate::provider::local::convert::convert_set;
-use crate::provider::local::convert::deepseek41::plan::Role;
 use crate::provider::local::convert::hf::CheckpointDir;
 use crate::provider::local::gguf::Content;
 use crate::provider::local::{ConvertConfig, EngramQuant, WeightQuant};

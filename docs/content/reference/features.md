@@ -9,7 +9,7 @@ weight = 1
 
 <dl class="page-facts">
 <dt>In one line</dt>
-<dd>Thirty-six opt-in features: eight providers, five local GPU features, twelve plugins, seven services, the <code>config-kdl</code> reader, the <code>sysmon</code> sampler and two server features</dd>
+<dd>Forty-three opt-in features: eight providers, seven local part features, five local GPU features, twelve plugins, seven services, the <code>config-kdl</code> reader, the <code>sysmon</code> sampler and two server features</dd>
 <dt>You need</dt>
 <dd>At least one <code>provider-*</code> feature; the build stops without one</dd>
 <dt>Read this if</dt>
@@ -27,7 +27,8 @@ Pick the row that matches what you want to do. Add plugin and service features t
 | Stream from a `llama-server` (the quick start) | `provider-llamacpp` |
 | Call OpenAI, Anthropic, Gemini or DeepSeek | `provider-openai`, `provider-anthropic`, `provider-gemini` or `provider-deepseek` |
 | Call vLLM or LM Studio | `provider-vllm` or `provider-lmstudio` |
-| Run a language model inside my program, on the CPU | `provider-local` |
+| Run a GGUF file inside my program, on the CPU | `provider-local` |
+| Also download presets, convert checkpoints, draft, or run DeepSeek-V4.1 or Qwen4 | the matching part feature below, or `provider-local-full` for all of them |
 | Run it on a GPU | `provider-local-vulkan` (Windows, Linux), `provider-local-metal` (macOS), `provider-local-cuda` or `provider-local-rocm` |
 | Serve the local model over an OpenAI-compatible HTTP API | `server` plus a GPU feature if you want one, for example `server,provider-local-vulkan` |
 | Add a terminal dashboard for the server | `server-tui` |
@@ -44,7 +45,7 @@ cuca = { version = "0.10", default-features = false, features = ["provider-opena
 In a cargo command, name the features every time:
 
 ```bash,name=Runs the same on all three platforms
-cargo run --release --example local_model --features provider-local-vulkan
+cargo run --release --example local_model --features provider-local-vulkan,provider-local-download
 ```
 
 ## The provider gate
@@ -55,7 +56,7 @@ With no provider feature on, the build stops with this message:
 CUCA requires one provider-* feature; enable the adapter for the backend you use.
 ```
 
-Eight features satisfy the gate: `provider-openai`, `provider-anthropic`, `provider-deepseek`, `provider-gemini`, `provider-llamacpp`, `provider-vllm`, `provider-lmstudio` and `provider-local`. The five GPU features enable `provider-local`, so they satisfy it too. `server` and `server-tui` also enable `provider-local`.
+Eight features satisfy the gate: `provider-openai`, `provider-anthropic`, `provider-deepseek`, `provider-gemini`, `provider-llamacpp`, `provider-vllm`, `provider-lmstudio` and `provider-local`. The local part and GPU features enable `provider-local`, so they satisfy it too. `server` and `server-tui` enable `provider-local-full`.
 
 ## How the features relate
 
@@ -125,9 +126,23 @@ Eight features: seven HTTP adapters and one in-process engine. [Providers](@/pro
 | `provider-llamacpp` | `llama-server` | `reqwest`, `tokio-stream` |
 | `provider-vllm` | vLLM | `reqwest`, `tokio-stream` |
 | `provider-lmstudio` | LM Studio | `reqwest`, `tokio-stream` |
-| `provider-local` | Inference inside your process on the CPU, from a GGUF file or a Hugging Face safetensors checkpoint, no HTTP and no llama.cpp | `config-kdl`, `candle-core`, `candle-nn`, `half`, `minijinja`, `minijinja-contrib`, `reqwest`, `rustls`, `sha2`, `fs4`, `tokio`, `tokenizers`, `unicode-general-category`, `wide` |
+| `provider-local` | The core of the in-process engine: a GGUF file (a path, or a Hugging Face file already in the cache) on the CPU, plain decoding, batching, prefix cache and tiered experts, for 17 of the 21 architectures as main models (DeepSeek-V4.1 and Qwen4 need their features, the drafter architectures `gemma4-assistant` and `mistral4-eagle` need `provider-local-drafters`); no HTTP, no llama.cpp, no C build | `config-kdl`, `candle-core`, `candle-nn`, `half`, `minijinja`, `minijinja-contrib`, `tokio`, `unicode-general-category`, `wide` |
 
-Every `reqwest` entry turns on its `rustls` TLS backend with `aws-lc-rs` as the crypto provider, so no feature needs OpenSSL, and on 64-bit Linux, macOS and Windows none needs CMake or NASM. `cuca::tls::ensure_crypto_provider` installs `aws-lc-rs` as the process default before cuca builds a client; an application that builds its own `reqwest` client first, without a TLS feature of its own, calls it at startup. `provider-local` uses `reqwest` only to download model files, `sha2` to check them, and `fs4` to check free disk space when it converts a checkpoint.
+Every `reqwest` entry turns on its `rustls` TLS backend with `aws-lc-rs` as the crypto provider, so no feature needs OpenSSL, and on 64-bit Linux, macOS and Windows none needs CMake or NASM. `cuca::tls::ensure_crypto_provider` installs `aws-lc-rs` as the process default before cuca builds a client; an application that builds its own `reqwest` client first, without a TLS feature of its own, calls it at startup. `provider-local` itself pulls in none of `reqwest`, `rustls`, `sha2` or `fs4`; the part features below do. `tokenizers` is in every `provider-local` tree through `candle-core` (pure Rust); `provider-local-convert` adds cuca's own direct use of it.
+
+## Local part features
+
+Seven features add parts to the `provider-local` core. Every configuration key exists in every build: a part whose feature is off makes `LocalModel::load` fail with `CucaError::Config`, for example ``a Hugging Face download requires the `provider-local-download` cargo feature``. They combine freely with each other and with the GPU features.
+
+| Feature | What it adds | Pulls in |
+|---|---|---|
+| `provider-local-download` | Fetching model files, split parts and pinned chat templates from Hugging Face (a preset not yet in the cache) | `provider-local`, `reqwest`, `rustls`, `sha2` |
+| `provider-local-convert` | Converting a safetensors checkpoint to GGUF (`ModelSource::Checkpoint`, `Dir`); a checkpoint not yet fetched also needs `provider-local-download` | `provider-local`, `fs4`, `tokenizers` (direct use; also in the core through `candle-core`), `sha2` |
+| `provider-local-drafters` | Speculative decoding: every drafter, the governor, `draft_vocab` (`draft_vocab "qwen4"` also needs `provider-local-qwen4`) | `provider-local` |
+| `provider-local-distributed` | Layer stages (`stage`, `remote_stage`) and K/V transfer (`kv_export`), with the `LocalModel` methods that drive them (`kv_export`, `kv_hit`, `stage_call`, `stage_stats`, `is_stage`) | `provider-local`, `reqwest`, `rustls` |
+| `provider-local-deepseek41` | Architecture `deepseek41`, the DSpark drafter, converting a DeepSeek-V4.1 checkpoint | `provider-local` |
+| `provider-local-qwen4` | Architecture `qwen4exp`, the three `qwen4-35b-a3b-*` presets, converting a Qwen4 checkpoint | `provider-local` |
+| `provider-local-full` | All six above; `server` turns it on | the six features |
 
 ## Local GPU features
 
@@ -183,17 +198,17 @@ Seven features. A service is a type you call yourself; it never implements `Cuca
 |---|---|---|
 | `config-kdl` | read a settings file in KDL: `from_kdl_str`, `from_kdl_str_with_vars`, `load_kdl_str`, `load_kdl_file` | `kdl` |
 | `sysmon` | `cuca::sysmon::SystemSampler`, a background thread that samples CPU, RAM, swap, disks, GPUs and this process; no HTTP and no model engine | `sysinfo`, `tracing`; on Linux also `nvml-wrapper`; on Windows also `wmi` and `winreg` |
-| `server` | the `cuca` binary: `cuca run`, which starts the model server, the balancer or both from one file; an OpenAI-compatible HTTP API, stats and metrics | `provider-local`, `config-kdl`, `sysmon`, `axum`, `clap`, `tracing`, `tracing-subscriber`, `sysinfo`, `getrandom`, `tokio-stream` |
+| `server` | the `cuca` binary: `cuca run`, which starts the model server, the balancer or both from one file; an OpenAI-compatible HTTP API, stats and metrics | `provider-local-full`, `config-kdl`, `sysmon`, `axum`, `clap`, `tracing`, `tracing-subscriber`, `sysinfo`, `getrandom`, `tokio-stream` |
 | `server-tui` | `cuca tui`, a live terminal dashboard | `server`, `ratatui`, `crossterm` |
 
 The `cuca::config` helpers `one_or_many`, `from_str`, `size`, `duration` and `ConfigValue` compile in every build. [Configuration files](@/reference/environment.md) describes the KDL reader. [Server](@/server/_index.md) describes the binary.
 
 ## Build notes
 
-- `provider-local` and every HTTP feature compile `aws-lc-sys`, the C library behind `aws-lc-rs`, so they need a C compiler (on ARM64 Windows, clang-cl). `provider-local-vulkan` and `provider-local-metal` compile nothing more.
+- `provider-local` alone compiles no C. Every HTTP feature, `provider-local-download` and `provider-local-distributed` compile `aws-lc-sys`, the C library behind `aws-lc-rs`, so they need a C compiler (on ARM64 Windows, clang-cl). `provider-local-vulkan` and `provider-local-metal` compile nothing more.
 - `provider-local-cuda` and `provider-local-rocm` also compile C++, so they need a C++ compiler.
 - `provider-local-cuda` and `provider-local-rocm` download a prebuilt LLVM on the first build, so they need network access once. The download is cached. `provider-local-vulkan` and `provider-local-metal` need no download.
-- docs.rs builds have no network, so the docs.rs feature list names every feature except those two: thirty-four of the thirty-six.
+- docs.rs builds have no network, so the docs.rs feature list names every feature except those two: forty-one of the forty-three.
 - Publishing and CI use the same list, `ALL_NO_LLVM`. Do not build with `--all-features`; on Windows it fails to link.
 - `provider-local` turns on `serde_json/preserve_order`, so JSON maps keep the order the caller wrote them. Chat templates see that order.
 
@@ -205,7 +220,7 @@ The `cuca::config` helpers `one_or_many`, `from_str`, `size`, `duration` and `Co
 | `cost_otel` | `plugin-cost` and `plugin-telemetry` |
 | `sysmon` | `sysmon` (also turned on by `server`) |
 | `server` | `server` |
-| `tls` | any HTTP provider, `provider-local` or `plugin-web-search`, so every build that compiles |
+| `tls` | any HTTP provider, `provider-local-download`, `provider-local-distributed` or `plugin-web-search` |
 
 Every other public module compiles in every build. `plugins` and `services` always exist, and each of their submodules is empty unless its feature is on. See [The public API surface](@/reference/public-api.md).
 
@@ -228,7 +243,7 @@ There are 24 examples in `examples/`. Run one with `cargo run --example <name> -
 | Example | Features |
 |---|---|
 | `llamacpp_gemma`, `stream_all_blocks`, `custom_plugin` | `provider-llamacpp` |
-| `local_model` | `provider-local` |
+| `local_model` | `provider-local` (a preset not yet in the cache also needs `provider-local-download`) |
 | `cost`, `cost_otel` | `provider-llamacpp`, `plugin-cost`; `cost_otel` also `plugin-telemetry` |
 | `guardrails`, `hitl`, `mcp`, `memory`, `redaction`, `sandbox`, `session_log`, `skills`, `subagent`, `telemetry`, `web_search` | `provider-llamacpp` plus the plugin feature with the same name, such as `plugin-hitl` for `hitl` (`session_log` uses `plugin-session-log`, `web_search` uses `plugin-web-search`) |
 | `entity_extraction`, `prompt_cache`, `rate_limit`, `replay`, `scheduler`, `speculative`, `vector_store` | `provider-llamacpp` plus the service feature with the same name, such as `service-rate-limit` for `rate_limit` |

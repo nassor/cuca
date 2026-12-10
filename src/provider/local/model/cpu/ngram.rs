@@ -11,12 +11,11 @@ use std::sync::{Mutex, PoisonError};
 
 use candle_core::Tensor;
 
-use super::super::hc::dot;
 use super::super::layout::name;
 use super::super::ngram::{self, NgramCell, NgramSpec};
 use super::super::params::Hparams;
 use super::super::pool::par_chunks;
-use super::hyper::{mm, rms_row};
+use super::rowops::{dot, mm, rms_row};
 use super::{Loader, QMatMul, Seg, Transformer};
 use crate::error::CucaError;
 

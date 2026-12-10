@@ -11,7 +11,7 @@ concurrency:
 # list is the docs.rs feature set in Cargo.toml. Matrix values reference it as
 # $ALL_NO_LLVM, which the run step's shell expands.
 env:
-  ALL_NO_LLVM: "provider-openai,provider-anthropic,provider-gemini,provider-deepseek,provider-llamacpp,provider-vllm,provider-lmstudio,provider-local,provider-local-gpu,provider-local-vulkan,provider-local-metal,plugin-mcp,plugin-sandbox,plugin-memory,plugin-guardrails,plugin-subagent,plugin-hitl,plugin-web-search,plugin-skills,plugin-telemetry,plugin-session-log,plugin-redaction,plugin-cost,service-entity-extraction,service-prompt-cache,service-rate-limit,service-replay,service-scheduler,service-speculative,service-vector-store,sysmon,server,server-tui,config-kdl"
+  ALL_NO_LLVM: "provider-openai,provider-anthropic,provider-gemini,provider-deepseek,provider-llamacpp,provider-vllm,provider-lmstudio,provider-local,provider-local-gpu,provider-local-vulkan,provider-local-metal,plugin-mcp,plugin-sandbox,plugin-memory,plugin-guardrails,plugin-subagent,plugin-hitl,plugin-web-search,plugin-skills,plugin-telemetry,plugin-session-log,plugin-redaction,plugin-cost,service-entity-extraction,service-prompt-cache,service-rate-limit,service-replay,service-scheduler,service-speculative,service-vector-store,sysmon,server,server-tui,config-kdl,provider-local-download,provider-local-convert,provider-local-drafters,provider-local-distributed,provider-local-deepseek41,provider-local-qwen4,provider-local-full"
 jobs:
   fmt:
     runs-on: ubuntu-latest
@@ -69,7 +69,31 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets --no-default-features --features provider-local-cuda,provider-local-rocm
+      - run: cargo check --all-targets --no-default-features --features provider-local-cuda,provider-local-rocm,provider-local-full
+  local_features:
+    # provider-local is a core plus additive features: every part alone, and
+    # with the GPU engine, builds warning-free (unused items show up only here).
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        features:
+          - provider-local
+          - provider-local-download
+          - provider-local-convert
+          - provider-local-drafters
+          - provider-local-distributed
+          - provider-local-deepseek41
+          - provider-local-qwen4
+          - provider-local-vulkan
+          - provider-local-vulkan,provider-local-drafters
+          - provider-local-vulkan,provider-local-distributed
+          - provider-local-vulkan,provider-local-deepseek41
+          - provider-local-vulkan,provider-local-qwen4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --no-default-features --features ${{ matrix.features }} -- -D warnings
   plugin_solo:
     runs-on: ubuntu-latest
     strategy:

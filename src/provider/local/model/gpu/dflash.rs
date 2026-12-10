@@ -668,7 +668,7 @@ impl GpuTransformer {
 
     /// [`GpuTransformer::dflash_candidates`] of a draft of `k` tokens after
     /// `first` (tests: compared with the CPU drafter's).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "provider-local-qwen4"))]
     pub(crate) fn dflash_inputs(
         &self,
         net: &GpuDflash,

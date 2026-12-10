@@ -13,8 +13,8 @@
 use std::fs::File;
 
 use super::{
-    GgmlDType, Lcg, N_EMBD, TinyModel, VOCAB, Value, gguf, kv, norm, overlay, quantized, temp_path,
-    u,
+    GgmlDType, Lcg, N_EMBD, TinyModel, VOCAB, Value, gguf, kv, mxfp4_bytes, norm, overlay,
+    quantized, temp_path, u,
 };
 use crate::provider::local::gguf::GgufType;
 
@@ -70,36 +70,6 @@ impl Default for TinyDeepseek41 {
             meta: Vec::new(),
         }
     }
-}
-
-/// MXFP4 blocks (17 bytes per 32 values: the E8M0 scale, then the nibbles of
-/// the first and second half) of `values`, whose length is a multiple of 32.
-pub(crate) fn mxfp4_bytes(values: &[f32]) -> Vec<u8> {
-    const GRID: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0];
-    let nearest = |v: f32| {
-        let m = GRID
-            .iter()
-            .enumerate()
-            .min_by(|a, b| (v.abs() - a.1).abs().total_cmp(&(v.abs() - b.1).abs()))
-            .map_or(0, |(i, _)| i as u8);
-        if v < 0.0 && m != 0 { m | 8 } else { m }
-    };
-    let mut out = Vec::with_capacity(values.len() / 32 * 17);
-    for block in values.as_chunks::<32>().0 {
-        let amax = block.iter().fold(0f32, |m, x| m.max(x.abs()));
-        let e = if amax > 0.0 {
-            ((amax.log2().floor() as i32) - 2 + 127).clamp(0, 254) as u8
-        } else {
-            0
-        };
-        let inv = 1.0 / crate::provider::local::model::quant::e8m0_half(e);
-        out.push(e);
-        let (lo, hi) = block.split_at(16);
-        for (a, b) in lo.iter().zip(hi) {
-            out.push(nearest(a * inv) | (nearest(b * inv) << 4));
-        }
-    }
-    out
 }
 
 /// One tensor to write: name, type, dimensions (slowest first), bytes.

@@ -33,8 +33,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(feature = "provider-local-drafters")]
+use candle_core::D;
 use candle_core::quantized::{GgmlDType, QMatMul as CandleMatMul, QTensor};
-use candle_core::{D, DType, Device, Module, Tensor};
+use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::ops::{rms_norm, sigmoid, softmax_last_dim};
 use candle_nn::rotary_emb::{rope, rope_i};
 
@@ -42,6 +44,7 @@ use super::arch::Act;
 use super::csa::Gating;
 use super::delta::{DeltaCell, DeltaKernel, DeltaState, Rows};
 use super::engram::{self, RowSource};
+use super::engram_io::EngramCounters;
 use super::layout::{Ffn, LayerLayout, Qkv, ffn_norm_part, name, tensor_info};
 use super::moe::Routing;
 use super::moe::{route, route_with};
@@ -51,7 +54,9 @@ use super::paged::{BLOCK_SIZE, BlockTable, KvLayout, Sizing};
 use super::params::{DeltaSpec, Hparams, LayerSpec, MlaSpec, MoeSpec};
 use super::qmm::QmmWeight;
 use super::quant::{RowTable, TokenEmbedding, dequant_row};
-use super::rope::{CosSin, RopeKind};
+#[cfg(feature = "provider-local-qwen4")]
+use super::rope::CosSin;
+use super::rope::RopeKind;
 use super::split::{Carry, LayerRange, MirrorRows, Part, StageOut, passes};
 use super::tier::{BuildFn, ExpertSlice, ExpertStore, LayerExperts, TierShared, add};
 use super::{
@@ -61,43 +66,77 @@ use crate::error::CucaError;
 use crate::provider::local::gguf::{self, GgufType};
 use crate::provider::local::{EngramCache, ExpertPlacement, ExpertTiers};
 
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) mod dflash;
+#[cfg(all(
+    feature = "provider-local-drafters",
+    feature = "provider-local-deepseek41"
+))]
 pub(crate) mod dspark;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "provider-local-convert",
+    feature = "provider-local-drafters",
+    feature = "provider-local-deepseek41"
+))]
 mod dspark_tests;
+#[cfg(feature = "provider-local-drafters")]
 mod dspine;
+#[cfg(feature = "provider-local-drafters")]
 mod eagle;
+#[cfg(feature = "provider-local-qwen4")]
 mod gated;
 #[cfg(test)]
 mod gemma4_moe_tests;
+#[cfg(feature = "provider-local-drafters")]
 mod head;
+#[cfg(feature = "provider-local-deepseek41")]
 mod hyper;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "provider-local-convert",
+    feature = "provider-local-deepseek41"
+))]
 mod hyper_tests;
-#[cfg(test)]
+mod merged;
+#[cfg(all(
+    test,
+    feature = "provider-local-convert",
+    feature = "provider-local-deepseek41"
+))]
 pub(super) mod real_tests;
 
 /// Run `f` with models loaded on this thread simulating no quantization (the
-/// unquantized reference of the GPU oracle tests).
+/// unquantized reference of the GPU oracle tests). Only hyper-connection
+/// models simulate it, so without `provider-local-deepseek41` this is `f()`.
 #[cfg(all(test, feature = "provider-local-gpu"))]
 pub(super) fn without_qdq<R>(f: impl FnOnce() -> R) -> R {
-    hyper::without_qdq(f)
+    #[cfg(feature = "provider-local-deepseek41")]
+    let f = || hyper::without_qdq(f);
+    f()
 }
 mod mla;
+#[cfg(feature = "provider-local-qwen4")]
 mod ngram;
 pub(super) mod paged_attn;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) mod pairs;
+#[cfg(feature = "provider-local-qwen4")]
 mod qsa;
-#[cfg(test)]
+#[cfg(all(test, feature = "provider-local-qwen4"))]
 mod qwen4_real_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "provider-local-qwen4"))]
 mod qwen4_tests;
-#[cfg(test)]
+pub(super) mod rowops;
+#[cfg(all(test, feature = "provider-local-deepseek41"))]
 mod tier_tests;
+#[cfg(feature = "provider-local-distributed")]
 mod transfer;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) use eagle::EagleHead;
-#[cfg(feature = "provider-local-gpu")]
+#[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
 pub(crate) use eagle::check_compat as eagle_compat;
+#[cfg(feature = "provider-local-drafters")]
 pub(crate) use head::NextnHead;
 use paged_attn::{PoolShape, attend_paged_rows, gather, store_rows};
 
@@ -168,6 +207,7 @@ impl QMatMul {
     /// [`QMatMul::forward`] keeping only the first `rows` outputs (the first
     /// `rows` weight rows). The row-batched kernel computes just those; a
     /// float weight computes the whole product and drops the rest.
+    #[cfg(feature = "provider-local-drafters")]
     fn forward_rows(&self, x: &Tensor, rows: usize) -> candle_core::Result<Tensor> {
         if let Self::RowBatched(w) = self {
             return row_batched(w, x, rows.min(w.n()));
@@ -183,6 +223,7 @@ impl QMatMul {
     /// [`QMatMul::forward`] keeping only the output columns indexed by `ids`
     /// (the weight rows in `ids`). The row-batched kernel computes just those
     /// rows; a float weight computes the full product and selects `ids`.
+    #[cfg(feature = "provider-local-drafters")]
     fn forward_indexed(&self, x: &Tensor, ids: &[u32]) -> candle_core::Result<Tensor> {
         if let Self::RowBatched(w) = self {
             return row_indexed(w, x, ids);
@@ -256,6 +297,7 @@ fn row_batched(w: &QmmWeight, x: &Tensor, rows: usize) -> candle_core::Result<Te
 }
 
 /// `x * w^T` over the weight rows indexed by `ids`.
+#[cfg(feature = "provider-local-drafters")]
 fn row_indexed(w: &QmmWeight, x: &Tensor, ids: &[u32]) -> candle_core::Result<Tensor> {
     run_row_qmm(w, x, ids.len(), |data, n_rows| {
         w.forward_indexed(data, n_rows, ids)
@@ -305,6 +347,7 @@ struct AttnWeights {
     wo: Linear,
     /// The block-sparse selection's indexer
     /// ([`Behavior::sparse_attention`](super::arch::Behavior)).
+    #[cfg(feature = "provider-local-qwen4")]
     indexer: Option<Box<qsa::Indexer>>,
 }
 
@@ -605,9 +648,9 @@ struct DeltaWeights {
     kernel: DeltaKernel,
     /// `attn_qkv` and `attn_gate`: the convolution inputs `[q | k | v]` and
     /// the output gate `z` (one `attn_qkv_gate` matrix or the two).
-    qkv_gate: gated::Pair,
+    qkv_gate: merged::Pair,
     /// `ssm_beta` and `ssm_alpha`: the write strength and decay logits.
-    beta_alpha: gated::Pair,
+    beta_alpha: merged::Pair,
     /// `ssm_out`.
     out: QMatMul,
     /// One cell per state slot, each behind a mutex because a layer runs on a
@@ -622,6 +665,7 @@ enum Mixer {
     Mla(Box<MlaWeights>),
     Delta(Box<DeltaWeights>),
     /// Latent attention with compressed rows (hyper-connection models).
+    #[cfg(feature = "provider-local-deepseek41")]
     Csa(Box<hyper::CsaWeights>),
 }
 
@@ -642,12 +686,15 @@ struct LayerWeights {
     ple: Option<PleLayer>,
     out_scale: Option<f64>,
     /// The layer's hyper-connection sites.
+    #[cfg(feature = "provider-local-deepseek41")]
     hc: Option<Box<hyper::HcLayer>>,
     /// The layer's gated residual sites
     /// ([`Behavior::gated_residual`](super::arch::Behavior)).
+    #[cfg(feature = "provider-local-qwen4")]
     gated: Option<Box<gated::Layer>>,
     /// The n-gram embedding the layer adds before its block
     /// ([`Behavior::ngram_embd`](super::arch::Behavior)).
+    #[cfg(feature = "provider-local-qwen4")]
     ngram: Option<Box<ngram::NgramLayer>>,
 }
 
@@ -686,13 +733,15 @@ enum FinalNorm {
     /// `output_norm`.
     Rms(Tensor),
     /// The head site of a gated-residual model (`output_hc_*`).
+    #[cfg(feature = "provider-local-qwen4")]
     Gated(gated::Site),
     /// A stage that ends before the last layer: no head.
+    #[cfg(feature = "provider-local-qwen4")]
     Absent,
 }
 
 /// The key and value tensors of one contiguous K/V cache: the in-trunk
-/// prediction head's own (see [`head`]); the trunk's is paged.
+/// prediction head's own (see `head`); the trunk's is paged.
 type KvPair = (Tensor, Tensor);
 
 /// What [`Transformer::trunk`] returns: the residual stream after the last
@@ -739,6 +788,10 @@ impl KvLayer {
     }
 
     /// An empty pool of `blocks` blocks of compressed rows of `width` floats.
+    #[cfg(any(
+        feature = "provider-local-deepseek41",
+        feature = "provider-local-qwen4"
+    ))]
     fn compressed(width: usize, blocks: usize) -> Arc<Self> {
         Arc::new(Self {
             data: Mutex::new(KvData {
@@ -1183,9 +1236,18 @@ struct Slot {
 pub(crate) struct Transformer {
     hp: Hparams,
     context_length: usize,
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        all(
+            test,
+            feature = "provider-local-convert",
+            feature = "provider-local-deepseek41"
+        )
+    ))]
     vocab: usize,
     /// Sorted, deduplicated token ids suppressed during decoding
     /// (`tokenizer.ggml.suppress_tokens`).
+    #[cfg(feature = "provider-local-drafters")]
     suppressed: Vec<u32>,
     /// Token embedding table; `None` on a drafter, whose input is a hidden
     /// state, and on a stage that starts after layer 0.
@@ -1204,6 +1266,7 @@ pub(crate) struct Transformer {
     /// their output to the stage that holds the head.
     lm_head: Option<QMatMul>,
     /// Drafter projections between the target's hidden width and its own.
+    #[cfg(feature = "provider-local-drafters")]
     nextn: Option<Nextn>,
     ropes: Vec<RopeTable>,
     /// The paged K/V of every layer that owns K/V in the range, and of the
@@ -1212,13 +1275,16 @@ pub(crate) struct Transformer {
     kv: Vec<Option<Arc<KvLayer>>>,
     /// The hyper-connection path's state: compressed-row pools, rotary
     /// tables, compressor state ([`Behavior::hyper_connections`](super::arch::Behavior)).
+    #[cfg(feature = "provider-local-deepseek41")]
     hyper: Option<hyper::HyperModel>,
     /// The index rows of every sparse-attention layer of the range
     /// ([`Behavior::sparse_attention`](super::arch::Behavior)), indexed by
     /// layer.
+    #[cfg(feature = "provider-local-qwen4")]
     index: Vec<Option<Arc<KvLayer>>>,
     /// Host copies of the rotary tables, for the indexer of a model with
     /// sparse attention (empty otherwise).
+    #[cfg(feature = "provider-local-qwen4")]
     host_ropes: Vec<CosSin>,
     /// The n-gram embedding's table, when the range holds its layer.
     table: Option<Arc<dyn RowSource>>,
@@ -1246,6 +1312,10 @@ pub(crate) struct Transformer {
 
 /// Which hidden-state rows a forward pass returns next to the logits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "provider-local-drafters"),
+    expect(dead_code, reason = "only drafters ask for hidden rows")
+)]
 pub(crate) enum Hidden {
     None,
     /// The final-norm output the LM head reads, one row of `n_embd` floats
@@ -1264,7 +1334,7 @@ pub(crate) enum Hidden {
     /// n_embd` in all). Nothing else changes: the logits `want` selects are
     /// bit-equal to what `PostNorm` computes, and with `Want::None` the final
     /// norm and the LM head are skipped altogether. A block-diffusion drafter
-    /// reads these rows ([`dflash`]).
+    /// reads these rows (`dflash`).
     ///
     /// For a hyper-connection model a layer's row is the mean over the
     /// residual streams of what enters the layer (after its Engram lookup),
@@ -1288,6 +1358,7 @@ pub(crate) struct LayerSet(u128);
 
 impl LayerSet {
     /// The set of `layers`; `None` when an index does not fit (`>= 128`).
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn new(layers: impl IntoIterator<Item = usize>) -> Option<Self> {
         let mut bits = 0u128;
         for il in layers {
@@ -1305,7 +1376,10 @@ impl LayerSet {
     }
 
     /// Number of layers in the set.
-    #[cfg(any(test, feature = "provider-local-gpu"))]
+    #[cfg(any(
+        feature = "provider-local-gpu",
+        all(test, feature = "provider-local-drafters")
+    ))]
     pub(crate) fn len(self) -> usize {
         self.0.count_ones() as usize
     }
@@ -1343,6 +1417,7 @@ pub(crate) struct ExtKv {
 enum KvAccess<'a> {
     /// One contiguous cache (the in-trunk prediction head's): the call's
     /// rows fill the slots `start..`, which are not RoPE positions.
+    #[cfg(feature = "provider-local-drafters")]
     Slab(&'a KvPair),
     /// A paged layer cache: position `p` is row `p % BLOCK_SIZE` of block
     /// `table[p / BLOCK_SIZE]`.
@@ -1360,7 +1435,7 @@ enum KvAccess<'a> {
 
 /// One attention call: the rows one sequence contributes and the K/V storage it
 /// uses. The trunk runs a layer at `rope_start == start` over the paged cache;
-/// the multi-token-prediction head (see [`head`]) runs its block over its own
+/// the multi-token-prediction head (see `head`) runs its block over its own
 /// cache, whose slots are not RoPE positions.
 #[derive(Clone, Copy)]
 struct AttnCall<'a> {
@@ -1375,6 +1450,7 @@ struct AttnCall<'a> {
     t: usize,
     kv: KvAccess<'a>,
     /// The index rows of a sparse-attention layer.
+    #[cfg(feature = "provider-local-qwen4")]
     index: Option<qsa::IndexAccess<'a>>,
 }
 
@@ -1405,8 +1481,22 @@ struct Seg<'a> {
     want: Want,
     hidden: Hidden,
     /// The tokens of the rows.
+    #[cfg_attr(
+        not(any(
+            feature = "provider-local-deepseek41",
+            feature = "provider-local-qwen4"
+        )),
+        expect(dead_code, reason = "read only by the Engram and n-gram lookups")
+    )]
     tokens: &'a [u32],
     /// The sequence's tokens before `start`.
+    #[cfg_attr(
+        not(any(
+            feature = "provider-local-deepseek41",
+            feature = "provider-local-qwen4"
+        )),
+        expect(dead_code, reason = "read only by the Engram and n-gram lookups")
+    )]
     history: &'a [u32],
 }
 
@@ -1414,6 +1504,7 @@ struct Seg<'a> {
 /// the target's hidden state and the next token's embedding (`2 * n_embd_out`
 /// wide) to the drafter width; `post` maps the drafter's output back to the
 /// target's hidden width.
+#[cfg(feature = "provider-local-drafters")]
 struct Nextn {
     pre: QMatMul,
     post: QMatMul,
@@ -1475,6 +1566,7 @@ impl Transformer {
     ///
     /// As [`Transformer::load_placed`], plus [`CucaError::Provider`] for a
     /// range that is empty or ends past the last layer.
+    #[cfg(any(feature = "provider-local-gpu", feature = "provider-local-distributed"))]
     pub(crate) fn load_range(
         content: &gguf::Content,
         context_length: usize,
@@ -1503,6 +1595,7 @@ impl Transformer {
     ///
     /// As [`Transformer::load_placed`], plus [`CucaError::Provider`] when the file
     /// is not a drafter architecture.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn load_drafter(
         content: &gguf::Content,
         context_length: usize,
@@ -1539,12 +1632,21 @@ impl Transformer {
     }
 
     /// Vocabulary size.
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        all(
+            test,
+            feature = "provider-local-convert",
+            feature = "provider-local-deepseek41"
+        )
+    ))]
     pub(crate) fn vocab(&self) -> usize {
         self.vocab
     }
 
     /// Sorted, deduplicated token ids suppressed during decoding
     /// (`tokenizer.ggml.suppress_tokens`).
+    #[cfg(feature = "provider-local-drafters")]
     pub(super) fn suppressed(&self) -> &[u32] {
         &self.suppressed
     }
@@ -1638,6 +1740,7 @@ impl Transformer {
             .dims()
             .first()
             .ok_or_else(|| err(format!("tensor `{}`: scalar", name::TOKEN_EMBD)))?;
+        #[cfg(feature = "provider-local-drafters")]
         let suppressed = if drafter {
             Vec::new()
         } else {
@@ -1676,6 +1779,7 @@ impl Transformer {
         };
         // A gated-residual model's head site is its only output norm; a
         // stage without the head has none.
+        #[cfg(feature = "provider-local-qwen4")]
         let final_norm = if hp.behavior.gated_residual {
             if heads {
                 FinalNorm::Gated(gated::load_head_site(
@@ -1693,6 +1797,8 @@ impl Transformer {
         } else {
             FinalNorm::Rms(loader.vector(name::OUTPUT_NORM, n_embd)?)
         };
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let final_norm = FinalNorm::Rms(loader.vector(name::OUTPUT_NORM, n_embd)?);
 
         // Only the stage that embeds computes the per-layer inputs; the
         // stages after it receive them.
@@ -1728,7 +1834,9 @@ impl Transformer {
         let kv_layout = KvLayout::sized(&hp, context_length, sizing);
         let mut layers = Vec::with_capacity(range.len());
         let mut kv_layers = Vec::with_capacity(hp.n_layer);
+        #[cfg(feature = "provider-local-deepseek41")]
         let mut compressed = Vec::with_capacity(hp.n_layer);
+        #[cfg(feature = "provider-local-qwen4")]
         let mut index = Vec::with_capacity(hp.n_layer);
         for (il, spec) in hp.layers.iter().enumerate() {
             let in_range = range.contains(il);
@@ -1739,6 +1847,7 @@ impl Transformer {
                 Some(g) => kv_layers.push(Some(KvLayer::zeros(spec, kv_layout.blocks[g]))),
                 None => kv_layers.push(None),
             }
+            #[cfg(feature = "provider-local-deepseek41")]
             compressed.push(
                 match (
                     spec.csa.filter(|c| held && c.owns_kv),
@@ -1750,6 +1859,7 @@ impl Transformer {
                     _ => None,
                 },
             );
+            #[cfg(feature = "provider-local-qwen4")]
             index.push(
                 match (spec.qsa.filter(|_| in_range), kv_layout.csa_group[il]) {
                     (Some(q), Some(g)) => {
@@ -1771,6 +1881,7 @@ impl Transformer {
             }
         }
 
+        #[cfg(feature = "provider-local-drafters")]
         let nextn = if drafter {
             Some(Nextn {
                 pre: loader.matmul("nextn.pre_projection.weight", &[n_embd, 2 * hp.n_embd_out])?,
@@ -1794,16 +1905,21 @@ impl Transformer {
             }
             None => None,
         };
+        #[cfg(feature = "provider-local-deepseek41")]
         let (engram_rows, table) = if hp.hyper.is_some() {
             (rows, None)
         } else {
             (None, rows)
         };
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let table = rows;
+        #[cfg(feature = "provider-local-qwen4")]
         let host_ropes = if hp.behavior.sparse_attention {
             rope_tables.clone()
         } else {
             Vec::new()
         };
+        #[cfg(feature = "provider-local-deepseek41")]
         let hyper = hyper::HyperModel::new(
             &hp,
             &rope_tables,
@@ -1817,6 +1933,7 @@ impl Transformer {
             if let Mixer::Delta(dw) = &mut lw.mixer {
                 dw.set_slots(sizing.max_sequences);
             }
+            #[cfg(feature = "provider-local-qwen4")]
             if let Some(ng) = &mut lw.ngram {
                 ng.set_slots(sizing.max_sequences);
             }
@@ -1827,7 +1944,16 @@ impl Transformer {
         Ok(Self {
             hp,
             context_length,
+            #[cfg(any(
+                feature = "provider-local-drafters",
+                all(
+                    test,
+                    feature = "provider-local-convert",
+                    feature = "provider-local-deepseek41"
+                )
+            ))]
             vocab,
+            #[cfg(feature = "provider-local-drafters")]
             suppressed,
             embed,
             ple,
@@ -1836,11 +1962,15 @@ impl Transformer {
             end: range.end,
             final_norm,
             lm_head,
+            #[cfg(feature = "provider-local-drafters")]
             nextn,
             ropes,
             kv: kv_layers,
+            #[cfg(feature = "provider-local-deepseek41")]
             hyper,
+            #[cfg(feature = "provider-local-qwen4")]
             index,
+            #[cfg(feature = "provider-local-qwen4")]
             host_ropes,
             table,
             layout: kv_layout,
@@ -2014,6 +2144,7 @@ impl Transformer {
                 return Err(candle_err(e));
             }
         };
+        #[cfg(feature = "provider-local-deepseek41")]
         if let Some(hy) = &self.hyper {
             hy.commit(segs.iter().map(|s| s.slot));
         }
@@ -2035,7 +2166,6 @@ impl Transformer {
     fn check_carry(&self, carry: &Carry, segs: &[Seg<'_>]) -> Result<(), CucaError> {
         let hp = &self.hp;
         let rows: usize = segs.iter().map(|s| s.t).sum();
-        let streams = self.hyper.as_ref().map_or(1, |hy| hy.spec.streams);
         let width = hp.stream_width();
         if carry.hidden.len() != rows * width {
             return Err(err(format!(
@@ -2050,7 +2180,10 @@ impl Transformer {
                 carry.per_layer.as_ref().map(Vec::len)
             )));
         }
-        let pre = self.hyper.as_ref().map(|_| rows * streams);
+        #[cfg(feature = "provider-local-deepseek41")]
+        let pre = self.hyper.as_ref().map(|hy| rows * hy.spec.streams);
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let pre: Option<usize> = None;
         if carry.pre.as_ref().map(Vec::len) != pre {
             return Err(err(format!(
                 "the pre weights hold {:?} values, {pre:?} expected for {rows} rows",
@@ -2134,7 +2267,6 @@ impl Transformer {
     /// them: the final norm and the head, or the carry for the next stage.
     fn stage_pass(&self, entry: Entry, segs: &[Seg<'_>]) -> candle_core::Result<StageOut> {
         let hp = &self.hp;
-        let dev = &Device::Cpu;
         let mut incoming = Vec::new();
         let (x, second, captured) = match entry {
             Entry::Embedded {
@@ -2148,22 +2280,7 @@ impl Transformer {
                     .into_iter()
                     .filter(|m| self.passes.contains(&m.layer))
                     .collect();
-                let rows: usize = segs.iter().map(|s| s.t).sum();
-                if self.hyper.is_some() {
-                    let pre = carry
-                        .pre
-                        .ok_or_else(|| candle_core::Error::msg("the pre weights are missing"))?;
-                    self.hyper_trunk_from(carry.hidden, pre, segs)?
-                } else {
-                    let x = Tensor::from_vec(carry.hidden, (1, rows, hp.stream_width()), dev)?;
-                    let ple = match (carry.per_layer, hp.ple_dim) {
-                        (Some(values), Some(dim)) => {
-                            Some(Tensor::from_vec(values, (1, rows, hp.n_layer, dim), dev)?)
-                        }
-                        _ => None,
-                    };
-                    self.trunk_from(x, ple, segs)?
-                }
+                self.trunk_carried(carry.hidden, carry.per_layer, carry.pre, segs)?
             }
         };
         if self.end == hp.n_layer {
@@ -2191,13 +2308,46 @@ impl Transformer {
         }
         kv.append(&mut incoming);
         let flat = |t: Tensor| t.flatten_all().and_then(|t| t.to_vec1::<f32>());
+        #[cfg(feature = "provider-local-deepseek41")]
         let hyper = self.hyper.is_some();
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let hyper = false;
         Ok(StageOut::Carry(Carry {
             hidden: flat(x)?,
             per_layer: second.clone().filter(|_| !hyper).map(flat).transpose()?,
             pre: second.filter(|_| hyper).map(flat).transpose()?,
             kv,
         }))
+    }
+
+    /// The layers of the range over the stream a previous stage carried:
+    /// the hyper-connection streams and their pre weights, or the residual
+    /// stream and Gemma 4's per-layer inputs.
+    fn trunk_carried(
+        &self,
+        hidden: Vec<f32>,
+        per_layer: Option<Vec<f32>>,
+        pre: Option<Vec<f32>>,
+        segs: &[Seg<'_>],
+    ) -> candle_core::Result<TrunkOut> {
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let _ = pre;
+        #[cfg(feature = "provider-local-deepseek41")]
+        if self.hyper.is_some() {
+            let pre = pre.ok_or_else(|| candle_core::Error::msg("the pre weights are missing"))?;
+            return self.hyper_trunk_from(hidden, pre, segs);
+        }
+        let hp = &self.hp;
+        let dev = &Device::Cpu;
+        let rows: usize = segs.iter().map(|s| s.t).sum();
+        let x = Tensor::from_vec(hidden, (1, rows, hp.stream_width()), dev)?;
+        let ple = match (per_layer, hp.ple_dim) {
+            (Some(values), Some(dim)) => {
+                Some(Tensor::from_vec(values, (1, rows, hp.n_layer, dim), dev)?)
+            }
+            _ => None,
+        };
+        self.trunk_from(x, ple, segs)
     }
 
     /// Copies of the recurrent state of every recurrent cell for `slot`
@@ -2228,6 +2378,7 @@ impl Transformer {
     ///
     /// [`CucaError::Provider`] when the model has no sliding or no
     /// full-attention K/V-owning layer to share.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn ext_kv(&self, tables: &[BlockTable]) -> Result<ExtKv, CucaError> {
         let source = |sliding: bool| -> Result<(Arc<KvLayer>, BlockTable), CucaError> {
             let layer = self
@@ -2260,21 +2411,25 @@ impl Transformer {
     }
 
     /// Width of the hidden state the target exchanges with a drafter.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn n_embd(&self) -> usize {
         self.hp.n_embd
     }
 
     /// Positions this model's caches hold.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn context_length(&self) -> usize {
         self.context_length
     }
 
     /// A drafter's hidden width on the target side (`embedding_length_out`).
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn n_embd_out(&self) -> usize {
         self.hp.n_embd_out
     }
 
     /// The architecture.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn arch(&self) -> super::arch::Arch {
         self.hp.arch
     }
@@ -2301,6 +2456,10 @@ impl Transformer {
     ///
     /// [`CucaError::Provider`] when the file has no such table or it does
     /// not fit the model's shape.
+    #[cfg(all(
+        feature = "provider-local-distributed",
+        feature = "provider-local-drafters"
+    ))]
     pub(crate) fn keep_embedding(&mut self, content: &gguf::Content) -> Result<(), CucaError> {
         if self.embed.is_some() {
             return Ok(());
@@ -2327,6 +2486,7 @@ impl Transformer {
     /// # Errors
     ///
     /// As [`Transformer::embedding_rows`].
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn embedding_row(&self, token: u32) -> Result<Vec<f32>, CucaError> {
         self.embedding_rows(&[token])
     }
@@ -2342,6 +2502,7 @@ impl Transformer {
     ///
     /// [`CucaError::Provider`] when the model is not a drafter, `input` has
     /// the wrong width or a layer fails.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn draft(
         &self,
         ext: &ExtKv,
@@ -2415,6 +2576,7 @@ impl Transformer {
     pub(crate) fn rewind(&mut self, slot: usize, len: usize) -> usize {
         // A hyper-connection model keeps only the compressor's half-pooled
         // pair (see [`hyper`]): the rest of its state is positional.
+        #[cfg(feature = "provider-local-deepseek41")]
         if let Some(hy) = &self.hyper {
             return hy.rewind(slot, len);
         }
@@ -2490,8 +2652,17 @@ impl Transformer {
     /// Most rows of one forward call whose every intermediate position can be
     /// returned to afterwards: unbounded for an attention-only model,
     /// [`MAX_VERIFY_ROWS`] for a hybrid one.
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-distributed",
+        test
+    ))]
     pub(crate) fn rollback_rows(&self) -> usize {
-        if self.hybrid || self.hyper.is_some() {
+        #[cfg(feature = "provider-local-deepseek41")]
+        let recurrent = self.hybrid || self.hyper.is_some();
+        #[cfg(not(feature = "provider-local-deepseek41"))]
+        let recurrent = self.hybrid;
+        if recurrent {
             MAX_VERIFY_ROWS
         } else {
             usize::MAX
@@ -2503,7 +2674,9 @@ impl Transformer {
     fn delta_layers(&self) -> impl Iterator<Item = &DeltaWeights> {
         self.layers.iter().filter_map(|l| match &l.mixer {
             Mixer::Delta(dw) => Some(dw.as_ref()),
-            Mixer::Attention(_) | Mixer::Mla(_) | Mixer::Csa(_) => None,
+            Mixer::Attention(_) | Mixer::Mla(_) => None,
+            #[cfg(feature = "provider-local-deepseek41")]
+            Mixer::Csa(_) => None,
         })
     }
 
@@ -2514,15 +2687,22 @@ impl Transformer {
         self.layers.iter().flat_map(|l| {
             let delta = match &l.mixer {
                 Mixer::Delta(dw) => Some(Cell::Delta(dw)),
-                Mixer::Attention(_) | Mixer::Mla(_) | Mixer::Csa(_) => None,
+                Mixer::Attention(_) | Mixer::Mla(_) => None,
+                #[cfg(feature = "provider-local-deepseek41")]
+                Mixer::Csa(_) => None,
             };
-            l.ngram.as_deref().map(Cell::Ngram).into_iter().chain(delta)
+            #[cfg(feature = "provider-local-qwen4")]
+            let ngram = l.ngram.as_deref().map(Cell::Ngram);
+            #[cfg(not(feature = "provider-local-qwen4"))]
+            let ngram = None;
+            ngram.into_iter().chain(delta)
         })
     }
 
     /// The zero state at position 0 for `slot` (a sequence start, or after a
     /// failed pass).
     pub(crate) fn reset_slot(&mut self, slot: usize) {
+        #[cfg(feature = "provider-local-deepseek41")]
         if let Some(hy) = &self.hyper {
             hy.reset(slot);
         }
@@ -2533,6 +2713,32 @@ impl Transformer {
             cell.reset(slot);
         }
         self.slots[slot] = Slot::default();
+    }
+
+    /// Start reading, in the background, the table rows a later pass over
+    /// `tokens` (the next ones of a sequence, which follow `history`) will
+    /// look up, so that they are in the cache by then. A hint: a model without
+    /// an engram table, or a bad id, does nothing.
+    pub(crate) fn engram_prefetch(&self, history: &[u32], tokens: &[u32]) {
+        #[cfg(feature = "provider-local-deepseek41")]
+        self.hyper_engram_prefetch(history, tokens);
+        if let (Some(ng), Some(table)) = (self.hp.ngram.as_ref(), self.table.as_deref()) {
+            let mut ids = vec![0u64; tokens.len() * ng.cols()];
+            super::ngram::sequence_row_ids(ng, tokens, history, &mut ids);
+            table.prefetch(&ids);
+        }
+    }
+
+    /// The counters of the engram (or n-gram) table, when the model has one.
+    pub(crate) fn engram_counters(&self) -> Option<Arc<EngramCounters>> {
+        if let Some(table) = self.table.as_deref() {
+            return table.counters();
+        }
+        #[cfg(feature = "provider-local-deepseek41")]
+        if let Some(hy) = &self.hyper {
+            return hy.engram.as_deref()?.counters();
+        }
+        None
     }
 
     /// The concatenated rows `embeddings` of the sequences `segs` describe
@@ -2547,6 +2753,7 @@ impl Transformer {
         per_layer: Option<Vec<f32>>,
         segs: &[Seg<'_>],
     ) -> candle_core::Result<TrunkOut> {
+        #[cfg(feature = "provider-local-deepseek41")]
         if self.hyper.is_some() {
             return self.hyper_trunk(embeddings, segs);
         }
@@ -2737,11 +2944,13 @@ impl Transformer {
 
     /// [`Transformer::head`] over the first `rows` vocabulary entries only
     /// (a proposal head that need not rank the whole vocabulary).
+    #[cfg(feature = "provider-local-drafters")]
     fn head_rows(&self, normed: &Tensor, rows: usize) -> candle_core::Result<Tensor> {
         self.cap_logits(self.lm_head()?.forward_rows(normed, rows)?)
     }
 
     /// [`Transformer::head`] over the vocabulary entries indexed by `ids` only.
+    #[cfg(feature = "provider-local-drafters")]
     fn head_indexed(&self, normed: &Tensor, ids: &[u32]) -> candle_core::Result<Tensor> {
         self.cap_logits(self.lm_head()?.forward_indexed(normed, ids)?)
     }
@@ -2773,20 +2982,24 @@ impl Transformer {
         ext: Option<(&ExtKv, usize)>,
         tap: Option<&mut Option<Tensor>>,
     ) -> candle_core::Result<Tensor> {
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let _ = tap;
         let lw = &self.layers[il - self.first];
         let t = x.dim(1)?;
         let mix = |h: &Tensor| match &lw.mixer {
             Mixer::Attention(aw) => self.attention_in(&self.attn_calls(il, segs, ext)?, aw, h),
             Mixer::Mla(mw) => self.mla_in(&self.attn_calls(il, segs, ext)?, mw, h),
             Mixer::Delta(dw) => dw.forward_segs(h, segs),
+            #[cfg(feature = "provider-local-deepseek41")]
             Mixer::Csa(_) => Err(candle_core::Error::msg(
                 "a hyper-connection layer runs through `hyper_trunk`",
             )),
         };
-        match &lw.gated {
-            Some(g) => self.block_gated(lw, g, x, Some(segs), mix, tap),
-            None => self.block(lw, x, ple.map(|p| (p, il)), t, mix),
+        #[cfg(feature = "provider-local-qwen4")]
+        if let Some(g) = &lw.gated {
+            return self.block_gated(lw, g, x, Some(segs), mix, tap);
         }
+        self.block(lw, x, ple.map(|p| (p, il)), t, mix)
     }
 
     /// The block `lw` of a gated-residual model over the stream `x` `(1, t,
@@ -2794,6 +3007,7 @@ impl Transformer {
     /// sequences; the prediction head passes `None`), then the mixer `mix`
     /// and the FFN, each between its site's mix and write-back. `tap`
     /// receives the block input `(1, t, D)` the mixer reads.
+    #[cfg(feature = "provider-local-qwen4")]
     fn block_gated(
         &self,
         lw: &LayerWeights,
@@ -2828,6 +3042,7 @@ impl Transformer {
         let eps = self.hp.eps as f32;
         match &self.final_norm {
             FinalNorm::Rms(w) => rms(rows, w, eps),
+            #[cfg(feature = "provider-local-qwen4")]
             FinalNorm::Gated(site) => {
                 let spec = self
                     .hp
@@ -2835,6 +3050,7 @@ impl Transformer {
                     .ok_or_else(|| candle_core::Error::msg("a head site without a gated spec"))?;
                 Ok(site.mix(rows, spec, eps)?.0)
             }
+            #[cfg(feature = "provider-local-qwen4")]
             FinalNorm::Absent => Err(candle_core::Error::msg(
                 "this model holds the first layers only: no final norm",
             )),
@@ -3003,6 +3219,7 @@ impl Transformer {
                 };
                 // A sparse-attention layer's index rows sit in the
                 // compressed group of its own layer.
+                #[cfg(feature = "provider-local-qwen4")]
                 let index = match (spec.qsa, self.index.get(il).and_then(Option::as_deref)) {
                     (Some(_), Some(layer)) => {
                         let table = self.layout.csa_group[il]
@@ -3021,6 +3238,7 @@ impl Transformer {
                     rope_start: seg.start,
                     t: seg.t,
                     kv,
+                    #[cfg(feature = "provider-local-qwen4")]
                     index,
                 })
             })
@@ -3106,24 +3324,29 @@ impl Transformer {
         }
         // A sparse-attention layer's selection: `None` for a call whose rows
         // all attend densely.
+        #[cfg(feature = "provider-local-qwen4")]
         let selection = match &aw.indexer {
             Some(ix) => self.index_rows(calls, ix, h)?,
             None => vec![None; calls.len()],
         };
 
+        let q_of = |call: &AttnCall<'_>| match calls {
+            [_] => Ok(q.clone()),
+            _ => q.narrow(2, call.offset, call.t),
+        };
+        #[cfg(feature = "provider-local-qwen4")]
         let mut outs = calls
             .iter()
             .zip(&selection)
-            .map(|(call, runs)| {
-                let q = match calls {
-                    [_] => q.clone(),
-                    _ => q.narrow(2, call.offset, call.t)?,
-                };
-                match runs {
-                    Some(runs) => self.attend_runs(call, &q, runs),
-                    None => self.attend_call(call, &q),
-                }
+            .map(|(call, runs)| match runs {
+                Some(runs) => self.attend_runs(call, &q_of(call)?, runs),
+                None => self.attend_call(call, &q_of(call)?),
             })
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let mut outs = calls
+            .iter()
+            .map(|call| self.attend_call(call, &q_of(call)?))
             .collect::<candle_core::Result<Vec<_>>>()?;
         let attn = if outs.len() == 1 {
             outs.swap_remove(0)
@@ -3145,6 +3368,7 @@ impl Transformer {
         } = *call;
         let (nh, nkv, d) = (spec.n_head, spec.n_kv_head, spec.head_dim);
         Ok(match kv {
+            #[cfg(feature = "provider-local-drafters")]
             KvAccess::Slab((cache_k, cache_v)) => {
                 let hi = start + t;
                 let lo = window_lo(spec, start, hi);
@@ -3291,6 +3515,7 @@ impl Transformer {
                 ),
             };
             match call.kv {
+                #[cfg(feature = "provider-local-drafters")]
                 KvAccess::Slab((cache_k, cache_v)) => {
                     cache_k.slice_set(&k.contiguous()?, 2, call.start)?;
                     cache_v.slice_set(&v.contiguous()?, 2, call.start)?;
@@ -3346,6 +3571,7 @@ fn load_layer(
     let mixer = match (spec.delta(), spec.mla) {
         (Some(delta), _) => Mixer::Delta(Box::new(load_delta(loader, hp, il, delta, layout)?)),
         (None, Some(mla)) => Mixer::Mla(Box::new(load_mla(loader, hp, il, spec, &mla)?)),
+        #[cfg(feature = "provider-local-deepseek41")]
         (None, None) if hp.behavior.compressed_attention => {
             Mixer::Csa(Box::new(hyper::load_csa(loader, hp, il, spec)?))
         }
@@ -3483,16 +3709,19 @@ fn load_layer(
         )?,
         ple,
         out_scale,
+        #[cfg(feature = "provider-local-deepseek41")]
         hc: if hp.behavior.hyper_connections {
             Some(Box::new(hyper::load_hc_layer(loader, hp, il)?))
         } else {
             None
         },
+        #[cfg(feature = "provider-local-qwen4")]
         gated: if hp.behavior.gated_residual {
             Some(Box::new(gated::load_layer_sites(loader, hp, il, layout)?))
         } else {
             None
         },
+        #[cfg(feature = "provider-local-qwen4")]
         ngram: match &hp.ngram {
             Some(ng) if ng.layer == il => Some(Box::new(ngram::load(loader, hp, il)?)),
             _ => None,
@@ -3586,6 +3815,7 @@ fn load_attention(
             None
         },
         wo: loader.linear(il, name::ATTN_OUTPUT, [n_embd, q_width], layout.biases.o)?,
+        #[cfg(feature = "provider-local-qwen4")]
         indexer: match spec.qsa {
             Some(q) => Some(Box::new(qsa::Indexer {
                 q_proj: loader.matmul(&blk(name::INDEXER_Q_PROJ), &[q.heads * q.dim, n_embd])?,
@@ -3653,7 +3883,7 @@ fn load_delta(
     let blk = |part: &str| name::blk(il, part);
     Ok(DeltaWeights {
         kernel,
-        qkv_gate: gated::load_pair(
+        qkv_gate: merged::load_pair(
             loader,
             layout.qkv_gate_merged,
             [
@@ -3664,7 +3894,7 @@ fn load_delta(
             [delta.conv_dim(), delta.value_dim()],
             n_embd,
         )?,
-        beta_alpha: gated::load_pair(
+        beta_alpha: merged::load_pair(
             loader,
             layout.beta_alpha_merged,
             [
@@ -3682,6 +3912,7 @@ fn load_delta(
 
 /// One recurrent cell kind of a layer (see [`Transformer::state_cells`]).
 enum Cell<'a> {
+    #[cfg(feature = "provider-local-qwen4")]
     Ngram(&'a ngram::NgramLayer),
     Delta(&'a DeltaWeights),
 }
@@ -3689,6 +3920,7 @@ enum Cell<'a> {
 impl Cell<'_> {
     fn snapshot(&self, slot: usize) -> DeltaState {
         match self {
+            #[cfg(feature = "provider-local-qwen4")]
             Cell::Ngram(ng) => ng.with_cell(slot, |c| c.snapshot()),
             Cell::Delta(dw) => dw.with_cell(slot, |c| c.snapshot()),
         }
@@ -3697,6 +3929,7 @@ impl Cell<'_> {
     /// Whether `state` is a state of this cell.
     fn fits(&self, state: &DeltaState) -> bool {
         match self {
+            #[cfg(feature = "provider-local-qwen4")]
             Cell::Ngram(ng) => ng.with_cell(0, |c| c.len()) == state.conv().len(),
             Cell::Delta(dw) => {
                 let zero = DeltaState::zeros(dw.kernel.spec());
@@ -3707,6 +3940,7 @@ impl Cell<'_> {
 
     fn load(&self, slot: usize, state: &DeltaState) {
         match self {
+            #[cfg(feature = "provider-local-qwen4")]
             Cell::Ngram(ng) => ng.with_cell(slot, |c| c.load(state)),
             Cell::Delta(dw) => dw.with_cell(slot, |c| c.load(state)),
         }
@@ -3714,6 +3948,7 @@ impl Cell<'_> {
 
     fn reset(&self, slot: usize) {
         match self {
+            #[cfg(feature = "provider-local-qwen4")]
             Cell::Ngram(ng) => ng.with_cell(slot, super::ngram::NgramCell::reset),
             Cell::Delta(dw) => dw.with_cell(slot, DeltaCell::reset),
         }
@@ -3723,6 +3958,7 @@ impl Cell<'_> {
     /// call; `false` when the record does not hold them.
     fn restore_prefix(&self, slot: usize, n: usize) -> bool {
         match self {
+            #[cfg(feature = "provider-local-qwen4")]
             Cell::Ngram(ng) => ng.with_cell(slot, |c| c.restore_prefix(n).is_ok()),
             Cell::Delta(dw) => {
                 dw.restore_prefix(slot, n);
@@ -3841,6 +4077,7 @@ impl AttnWeights {
     /// Key and value `(1, t, nkv * d)` projections of `h` for a layer that
     /// owns K/V, without the query projection (a fused `attn_qkv` computes
     /// all three anyway).
+    #[cfg(feature = "provider-local-drafters")]
     fn project_kv(
         &self,
         h: &Tensor,
@@ -4120,7 +4357,7 @@ impl Transformer {
 
     /// The implicit sequence's block tables, for a drafter that reads this
     /// target.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     pub(crate) fn solo_tables(&self) -> &[BlockTable] {
         self.solo.tables()
     }
@@ -4473,6 +4710,7 @@ mod tests {
         check_batched(&write_tiny_model(), "gemma4");
         check_batched(&write_gemma4_moe(&TinyGemma4Moe::default()), "gemma4 moe");
         check_batched(&write_qwen35(&TinyQwen35::default()), "qwen35");
+        #[cfg(feature = "provider-local-qwen4")]
         check_batched(
             &super::super::tiny::write_qwen4(&super::super::tiny::TinyQwen4::default()),
             "qwen4exp",
@@ -4875,6 +5113,7 @@ mod tests {
     /// The trunk loads without reading the prediction block's experts, and
     /// the in-trunk head of an MoE model fails loudly instead of silently.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn qwen35moe_loads_and_refuses_the_in_trunk_head() {
         let model = write_qwen35(&q35moe());
         let m = load(&model, 32);
@@ -5363,9 +5602,11 @@ mod hybrid_tests {
 
     use super::super::delta::tests::{Inputs, reference};
     use super::super::paged::KvPools;
+    #[cfg(feature = "provider-local-drafters")]
+    use super::super::tiny::VOCAB;
     use super::super::tiny::{
         CONTEXT, Lcg, N_EMBD, PROMPT, Q35_DK, Q35_DV, Q35_HEAD, Q35_N_HEAD, Q35_N_KV,
-        Q35_ROPE_DIMS, TinyModel, TinyQwen35, TinySpec, VOCAB, load, write_qwen35, write_spec,
+        Q35_ROPE_DIMS, TinyModel, TinyQwen35, TinySpec, load, write_qwen35, write_spec,
     };
     use super::tests::{mixed_dense, mixed_moe};
     use super::*;
@@ -5474,6 +5715,7 @@ mod hybrid_tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn the_trunk_loads_and_the_prediction_block_stays_in_the_file() {
         let model = write_qwen35(&TinyQwen35::default());
         let m = load(&model, CONTEXT);

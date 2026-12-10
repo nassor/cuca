@@ -12,7 +12,7 @@ weight = 10
 <dt>In one line</dt>
 <dd>DeepSeek-V4.1 Flash is a 510 GB model. CUCA downloads and converts it once, then keeps its experts on your SSD behind a RAM cache, so it runs on one PC.</dd>
 <dt>You need</dt>
-<dd>The <code>provider-local</code> feature (or <code>provider-local-vulkan</code> for a GPU), about 1 TB of free disk, about 90 GB of RAM and, for a usable speed, an NVMe SSD. The commands run from a checkout of this repository.</dd>
+<dd>The <code>provider-local-full</code> feature (it holds <code>provider-local-deepseek41</code>, <code>-download</code>, <code>-convert</code> and, for DSpark, <code>-drafters</code>; add <code>provider-local-vulkan</code> for a GPU), about 1 TB of free disk, about 90 GB of RAM and, for a usable speed, an NVMe SSD. The commands run from a checkout of this repository.</dd>
 <dt>Read this if</dt>
 <dd>You want the largest model the engine supports to answer on your own machine.</dd>
 </dl>
@@ -42,7 +42,7 @@ engram ram_bytes="4g" reader_threads=16
 
 The same setup in Rust:
 
-```rust,name=DeepSeek-V4.1 in code (provider-local)
+```rust,name=DeepSeek-V4.1 in code (provider-local-full)
 use cuca::{EngramCache, ExpertPlacement, ExpertTiers, LocalModel, LocalModelConfig};
 
 #[tokio::main(flavor = "current_thread")]
@@ -111,12 +111,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 </div>
 
 ```bash,name=Linux and macOS: ask a quick question
-RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local -- --config deepseek.kdl --prompt "What is the capital of France? Answer in one word." --thinking off --temperature 0
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local-full -- --config deepseek.kdl --prompt "What is the capital of France? Answer in one word." --thinking off --temperature 0
 ```
 
 ```powershell,name=Windows (PowerShell): ask a quick question
 $env:RUSTFLAGS = "-C target-cpu=native"
-cargo run --release --example local_model --features provider-local -- --config deepseek.kdl --prompt "What is the capital of France? Answer in one word." --thinking off --temperature 0
+cargo run --release --example local_model --features provider-local-full -- --config deepseek.kdl --prompt "What is the capital of France? Answer in one word." --thinking off --temperature 0
 ```
 
 `--thinking off` skips the model's reasoning and `--temperature 0` makes the answer repeatable.
@@ -144,12 +144,12 @@ engram ram_bytes="4g" reader_threads=16
 ```
 
 ```bash,name=Linux and macOS: run on Vulkan
-RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local-vulkan -- --config deepseek-gpu.kdl --prompt "What is the capital of France? Answer in one word." --thinking off --temperature 0
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local-vulkan,provider-local-full -- --config deepseek-gpu.kdl --prompt "What is the capital of France? Answer in one word." --thinking off --temperature 0
 ```
 
 ```powershell,name=Windows (PowerShell): run on Vulkan
 $env:RUSTFLAGS = "-C target-cpu=native"
-cargo run --release --example local_model --features provider-local-vulkan -- --config deepseek-gpu.kdl --prompt "What is the capital of France? Answer in one word." --thinking off --temperature 0
+cargo run --release --example local_model --features provider-local-vulkan,provider-local-full -- --config deepseek-gpu.kdl --prompt "What is the capital of France? Answer in one word." --thinking off --temperature 0
 ```
 
 The reply is `Paris` again, and the `loaded on` line names the device. This setup used 12.5 GiB of VRAM at its peak on a 16 GB card. It uses one GPU: a model split over several GPUs (`shards`) is rejected. GPU setup is on [Run on a GPU](@/local/gpu.md).

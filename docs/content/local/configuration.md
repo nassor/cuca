@@ -136,6 +136,8 @@ All fields are public. `LocalModel::load` checks the configuration before it sta
 | `shard_dirs` | none | extra directories searched for the parts of a split GGUF |
 | `on_download_progress` | none | download and conversion progress observer; Rust only |
 
+Some keys need a part feature: `drafter` and `draft_vocab` need `provider-local-drafters`; `kv_export`, `stage` and `remote_stage` need `provider-local-distributed`; `convert` applies only with `provider-local-convert`. With its feature off, `drafter`, `kv_export`, `stage` and `remote_stage` fail the load with `CucaError::Config` naming the feature (`draft_vocab` is refused without a `drafter` in every build). See [The feature matrix](@/reference/features.md#local-part-features).
+
 - `context_length`: an explicit value must be at least 1 and at most the model's own maximum, or the load fails with `context_length N exceeds the model maximum M`. The K/V memory it costs depends on the model; see [Limits and errors](@/local/limits-and-errors.md#how-much-memory-a-model-needs).
 - `device`: `cpu`, `vulkan`, `vulkan:<n>` (the n-th discrete GPU), `vulkan:integrated:<n>`, `metal` in the same three forms, `cuda` or `cuda:<n>`, `rocm` or `rocm:<n>`. Plain `vulkan` or `metal` is the adapter wgpu prefers for high performance, usually a discrete GPU. A GPU needs its cargo feature, or the load fails with `CucaError::Config` naming the feature. The load logs which adapter it took. See [Run on a GPU](@/local/gpu.md).
 - `shards`: the model runs on `1 + shards.len()` devices, `device` being the first. Every device is a GPU of the same backend, there is no `drafter`, `experts` is `resident`, and the model must be splittable. See [Run on a GPU](@/local/gpu.md).
@@ -275,12 +277,12 @@ Only DeepSeek-V4.1 has an Engram table. It is too large for memory, so the engin
 | `--thinking off` | disables thinking; any other value or none leaves it enabled |
 
 ```bash,name=Linux and macOS
-RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local -- --config examples/configs/local_model.kdl --prompt "Say hi"
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example local_model --features provider-local-download -- --config examples/configs/local_model.kdl --prompt "Say hi"
 ```
 
 ```powershell,name=Windows (PowerShell)
 $env:RUSTFLAGS = "-C target-cpu=native"
-cargo run --release --example local_model --features provider-local -- --config examples/configs/local_model.kdl --prompt "Say hi"
+cargo run --release --example local_model --features provider-local-download -- --config examples/configs/local_model.kdl --prompt "Say hi"
 ```
 
 On stderr the example prints `load: <seconds> s` and `loaded on <device>` before the reply, and a `timing:` line after it with the prompt tokens, the time to the first block and the tokens per second. The reply text goes to stdout and depends on the model.

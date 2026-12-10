@@ -41,15 +41,14 @@ use candle_core::{Device, Tensor};
 
 use super::super::csa::{Candidates, CsaGlobals, CsaSpec, EngramSpec, HyperSpec};
 use super::super::engram::{self, RowSource};
-use super::super::engram_io::EngramCounters;
-use super::super::hc::{self, HcWeights, coeff_len, coefficients, collapse, dot, expand};
+use super::super::hc::{self, HcWeights, coeff_len, coefficients, collapse, expand};
 use super::super::kvquant;
 use super::super::layout::name;
-use super::super::paged::{BLOCK_SIZE, NO_BLOCK};
 use super::super::params::{Hparams, LayerSpec};
 use super::super::pool::{for_each, par_chunks, par_chunks_with};
 use super::super::rope::CosSin;
 use super::super::split::LayerRange;
+use super::rowops::{dot, mm, pool_row, rms_row};
 use super::{
     Hidden, KvLayer, LayerWeights, Loader, MAX_VERIFY_ROWS, Mixer, QMatMul, Seg, Transformer,
     TrunkOut,
@@ -491,7 +490,7 @@ pub(super) struct HyperModel {
     /// `head_dim` of the pairing layers' rows.
     row_floats: usize,
     /// The engram table's rows.
-    engram: Option<std::sync::Arc<dyn RowSource>>,
+    pub(super) engram: Option<std::sync::Arc<dyn RowSource>>,
 }
 
 impl HyperModel {
@@ -600,21 +599,6 @@ impl HyperModel {
 
 // ---- small row helpers -----------------------------------------------------
 
-/// `x` through the weight `w`: `rows` is `t` rows of `k` floats.
-pub(super) fn mm(w: &QMatMul, rows: &[f32], k: usize) -> candle_core::Result<Vec<f32>> {
-    let t = rows.len() / k;
-    let x = Tensor::from_slice(rows, (1, t, k), &Device::Cpu)?;
-    w.forward(&x)?.flatten_all()?.to_vec1::<f32>()
-}
-
-/// `out = w * (x / rms(x))`.
-pub(super) fn rms_row(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
-    let inv = 1.0 / (dot(x, x) / x.len() as f32 + eps).sqrt();
-    for ((o, &x), &w) in out.iter_mut().zip(x).zip(w) {
-        *o = w * (x * inv);
-    }
-}
-
 /// Rotate adjacent pairs of `x` (the rotated tail of a vector) by the angles
 /// of one position: `(a, b) -> (a cos - b sin, a sin + b cos)`, or the inverse
 /// rotation.
@@ -641,12 +625,6 @@ impl Rope {
         let n = v.len();
         rotate(&mut v[n - 2 * self.half..], cos, sin, inverse);
     }
-}
-
-/// The row of position/row `i` of a paged pool of rows of `width` floats.
-pub(super) fn pool_row(table: &[u32], i: usize, width: usize) -> Option<usize> {
-    let b = *table.get(i / BLOCK_SIZE)?;
-    (b != NO_BLOCK).then(|| (b as usize * BLOCK_SIZE + i % BLOCK_SIZE) * width)
 }
 
 /// Where each row of the step sits.
@@ -886,17 +864,9 @@ impl Transformer {
         Ok(ids)
     }
 
-    /// Start reading, in the background, the table rows a later pass over
-    /// `tokens` (the next ones of a sequence, which follow `history`) will
-    /// look up, so that they are in the cache by then. A hint: a model without
-    /// an engram table, or a bad id, does nothing.
-    pub(crate) fn engram_prefetch(&self, history: &[u32], tokens: &[u32]) {
-        if let (Some(ng), Some(table)) = (self.hp.ngram.as_ref(), self.table.as_deref()) {
-            let mut ids = vec![0u64; tokens.len() * ng.cols()];
-            super::super::ngram::sequence_row_ids(ng, tokens, history, &mut ids);
-            table.prefetch(&ids);
-            return;
-        }
+    /// The hyper-connection part of [`Transformer::engram_prefetch`]: start
+    /// reading the engram table rows a later pass over `tokens` looks up.
+    pub(super) fn hyper_engram_prefetch(&self, history: &[u32], tokens: &[u32]) {
         let (Some(hy), Some(es)) = (self.hyper.as_ref(), self.hp.engram.as_ref()) else {
             return;
         };
@@ -912,14 +882,6 @@ impl Transformer {
                 source.prefetch(&ids);
             }
         }
-    }
-
-    /// The counters of the engram (or n-gram) table, when the model has one.
-    pub(crate) fn engram_counters(&self) -> Option<std::sync::Arc<EngramCounters>> {
-        if let Some(table) = self.table.as_deref() {
-            return table.counters();
-        }
-        self.hyper.as_ref()?.engram.as_deref()?.counters()
     }
 
     /// One layer: attention then FFN, each between its hyper-connection
@@ -1543,7 +1505,7 @@ fn index_split() -> (usize, usize) {
 
 /// Run `f` with the indexer scoring in jobs of `chunk` rows and groups of at
 /// most `budget` floats on this thread (the split must not change a bit).
-#[cfg(test)]
+#[cfg(all(test, feature = "provider-local-convert"))]
 pub(super) fn with_index_split<R>(chunk: usize, budget: usize, f: impl FnOnce() -> R) -> R {
     let before = INDEX_SPLIT.replace(Some((chunk, budget)));
     let r = f();
@@ -1574,7 +1536,10 @@ pub(super) fn qdq_disabled() -> bool {
 }
 
 /// Run `f` with models loaded on this thread simulating no quantization.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "provider-local-convert", feature = "provider-local-gpu")
+))]
 pub(super) fn without_qdq<R>(f: impl FnOnce() -> R) -> R {
     let before = QDQ_OFF.replace(true);
     let r = f();

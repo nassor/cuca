@@ -31,10 +31,10 @@
 //!
 //! ```sh
 //! # cuca-test.kdl: local { model { source "olmoe-1b-7b-q4_0"; experts { tiered ram_bytes="500m"; }; }; }
-//! RUSTFLAGS="-C target-cpu=native" cargo test --release --features provider-local --test provider_local_tiers -- --nocapture
+//! RUSTFLAGS="-C target-cpu=native" cargo test --release --features provider-local-full --test provider_local_tiers -- --nocapture
 //! ```
 
-#![cfg(feature = "provider-local")]
+#![cfg(feature = "provider-local-full")]
 
 mod local_env;
 

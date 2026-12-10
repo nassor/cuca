@@ -54,6 +54,7 @@
 //! consistent with the ids it processed, so its work is reusable.
 
 mod scheduler;
+#[cfg(feature = "provider-local-distributed")]
 mod stage;
 mod stop;
 
@@ -65,27 +66,44 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::provider::local::gguf;
 use tokio::sync::mpsc;
 
+#[cfg(feature = "provider-local-distributed")]
 pub(crate) use self::scheduler::ExportReady;
-use self::scheduler::{Export, Import, Sequence, SnapshotStore, StepBufs};
+#[cfg(feature = "provider-local-distributed")]
+use self::scheduler::{Export, Import};
+use self::scheduler::{Sequence, SnapshotStore, StepBufs};
+#[cfg(feature = "provider-local-drafters")]
+use super::MAX_DRAFT_TOKENS;
 use super::chat::{ChatFormat, ChatTemplate, expand_template_name};
 use super::model::Model;
+#[cfg(feature = "provider-local-drafters")]
 use super::model::arch::Arch;
 use super::model::err as local_err;
+#[cfg(feature = "provider-local-drafters")]
 use super::model::mtp::Drafter;
-use super::model::paged::{KvLayout, KvPools, Sizing};
+#[cfg(feature = "provider-local-distributed")]
+use super::model::paged::KvLayout;
+use super::model::paged::{KvPools, Sizing};
 #[cfg(test)]
 use super::model::prefill_chunk;
+#[cfg(feature = "provider-local-distributed")]
 use super::model::split::LayerRange;
 use super::sampler::{SplitMix64, random_seed};
 use super::sampling::{FileSampling, Sampling};
 use super::tokenizer::Tokenizer;
-use super::{GpuInfo, LocalDevice, LocalModelConfig, MAX_DRAFT_TOKENS};
+use super::{GpuInfo, LocalDevice, LocalModelConfig};
 use crate::client::ResponseMetadataHandle;
 use crate::error::CucaError;
 use crate::types::MessageContentBlock;
 
 /// A [`DrafterSource`](super::DrafterSource) with its file resolved: the path
 /// of the drafter GGUF, or the head inside the main model's own file.
+#[cfg_attr(
+    not(feature = "provider-local-drafters"),
+    expect(
+        dead_code,
+        reason = "a build without drafters refuses them before resolving one"
+    )
+)]
 pub(crate) enum ResolvedDrafter {
     File(PathBuf),
     InTrunk,
@@ -125,6 +143,7 @@ pub(crate) struct Job {
 /// queue: a call behind a full queue of requests waits like one.
 pub(crate) enum Msg {
     Job(Job),
+    #[cfg(any(feature = "provider-local-distributed", test))]
     Call(Box<dyn FnOnce(&mut Engine) + Send + 'static>),
 }
 
@@ -167,6 +186,7 @@ pub(crate) struct Engine {
     /// The ids of the last sequence each state slot served, for a drafter
     /// that observes every position: the slot's drafter cache holds pairs
     /// for them.
+    #[cfg(feature = "provider-local-drafters")]
     drafter_ids: Vec<Vec<u32>>,
     /// Sampling generator when no fixed seed is configured.
     rng: SplitMix64,
@@ -175,8 +195,10 @@ pub(crate) struct Engine {
     /// The multi-token-prediction drafters: none, one shared assistant
     /// (reads the target's K/V, holds no state), or one drafter per state
     /// slot (an observing drafter keeps a cache per sequence).
+    #[cfg(feature = "provider-local-drafters")]
     drafters: Vec<Drafter>,
     /// Most tokens drafted per verification round.
+    #[cfg(feature = "provider-local-drafters")]
     draft_tokens: usize,
     /// Speculation counters shared with `LocalModel::draft_stats`.
     stats: Arc<DraftCounters>,
@@ -184,9 +206,11 @@ pub(crate) struct Engine {
     serving: Arc<ServingCounters>,
     /// Cost-aware on/off switch of speculation per concurrency class
     /// ([`spec_class`]), kept across requests.
+    #[cfg(feature = "provider-local-drafters")]
     governor: [Governor; SPEC_CLASSES],
     /// Measured costs that set each round's draft length per concurrency
     /// class, kept across requests.
+    #[cfg(feature = "provider-local-drafters")]
     cost: [CostModel; SPEC_CLASSES],
     /// Scratch the scheduler refills every step.
     bufs: StepBufs,
@@ -196,22 +220,29 @@ pub(crate) struct Engine {
     /// What identifies the model's file and cache layout to a peer that
     /// transfers K/V ([`model_fingerprint`]); `0` for an engine not built by
     /// [`Engine::open`].
+    #[cfg(feature = "provider-local-distributed")]
     fingerprint: u64,
     /// Most K/V exports (running and leased) at once; `None` when the model
     /// does not export ([`LocalModelConfig::kv_export`]).
+    #[cfg(feature = "provider-local-distributed")]
     max_exports: Option<usize>,
     /// Prefixes whose blocks a peer is reading.
+    #[cfg(feature = "provider-local-distributed")]
     exports: Vec<Export>,
     /// Prefixes being imported from a peer.
+    #[cfg(feature = "provider-local-distributed")]
     imports: Vec<Import>,
     /// The id of the next export or import.
+    #[cfg(feature = "provider-local-distributed")]
     next_transfer: u64,
     /// What the model was sized for, as a layer-stage peer must agree on it.
+    #[cfg(feature = "provider-local-distributed")]
     sizing: Sizing,
     /// The state of a layer-stage worker ([`LocalModelConfig::stage`]);
     /// `None` for every other engine.
+    #[cfg(feature = "provider-local-distributed")]
     stage: Option<stage::StageHost>,
-    /// Set by [`Engine::stop`]: the loop ends the requests and returns.
+    /// Set by `Engine::stop`: the loop ends the requests and returns.
     stopping: bool,
     /// The GPU adapters the model runs on ([`LocalModel::gpus`]); empty for
     /// an engine on the CPU and for one not built by [`Engine::open`].
@@ -223,6 +254,7 @@ pub(crate) struct Engine {
 
 /// Exponential moving average of a measurement (a throughput, a duration, a
 /// count).
+#[cfg(feature = "provider-local-drafters")]
 #[derive(Debug, Clone, Copy, Default)]
 struct Ema {
     value: f64,
@@ -232,6 +264,7 @@ struct Ema {
     skipped: bool,
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl Ema {
     const ALPHA: f64 = 0.3;
 
@@ -251,12 +284,14 @@ impl Ema {
 
 /// Per-round decay of the accepted and judged draft counts behind
 /// [`CostModel::block_acceptance`]: about the last twenty rounds count.
+#[cfg(feature = "provider-local-drafters")]
 const ACCEPT_DECAY: f64 = 0.95;
 
 /// Cost model of a speculative round: verification seconds by row count,
 /// drafter-step seconds, and how the drafter's confidence calibrates against
 /// realised acceptance. It sets how many drafts a round verifies
 /// ([`take_draft`]); the [`Governor`] decides whether a round drafts at all.
+#[cfg(feature = "provider-local-drafters")]
 #[derive(Debug, Clone, Default)]
 struct CostModel {
     /// Seconds of one verification forward over `n` rows at index `n - 1`
@@ -279,6 +314,7 @@ struct CostModel {
     frozen: bool,
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl CostModel {
     /// Estimated seconds of one verification over `n` rows (`n >= 1`).
     ///
@@ -373,7 +409,7 @@ impl CostModel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "provider-local-drafters"))]
 impl CostModel {
     /// A cost model that never learns: verification costs the same for
     /// every row count and drafting is free, so every round drafts the full
@@ -392,6 +428,7 @@ impl CostModel {
 /// over `j` and `j + 1` rows and `d` the seconds of one drafter step. True
 /// when adding the draft raises the round's expected tokens per second:
 /// `(e_prev + a_j) / (t_next + j d) > e_prev / (t_j + (j - 1) d)`.
+#[cfg(feature = "provider-local-drafters")]
 fn take_draft(a_j: f64, e_prev: f64, j: usize, t_j: f64, t_next: f64, d: f64) -> bool {
     a_j * (t_j + (j - 1) as f64 * d) > e_prev * (t_next - t_j + d)
 }
@@ -401,6 +438,7 @@ fn take_draft(a_j: f64, e_prev: f64, j: usize, t_j: f64, t_next: f64, d: f64) ->
 /// second comparison `(e_prev + a_j) / (t_next + f) > e_prev / (t_j + f)`
 /// reduces to `a_j (t_j + f) > e_prev (t_next - t_j)`. Adding a draft then
 /// costs only the extra verified row.
+#[cfg(feature = "provider-local-drafters")]
 fn take_block_draft(a_j: f64, e_prev: f64, t_j: f64, t_next: f64, f: f64) -> bool {
     a_j * (t_j + f) > e_prev * (t_next - t_j)
 }
@@ -409,6 +447,7 @@ fn take_block_draft(a_j: f64, e_prev: f64, t_j: f64, t_next: f64, f: f64) -> boo
 /// recorded round: a mode's estimate is about its last twenty rounds, and
 /// the history of a mode that has not run for a while fades, so a probe of
 /// it measures the text as it is now.
+#[cfg(feature = "provider-local-drafters")]
 const RATE_DECAY: f64 = 0.95;
 
 /// Decayed sums of the tokens one mode advanced and the seconds it took:
@@ -416,6 +455,7 @@ const RATE_DECAY: f64 = 0.95;
 /// rounds taken together, not an average of per-round ratios (a rejected
 /// round of a drafter that wins on average weighs as one round of its
 /// seconds, not as a collapse of the average).
+#[cfg(feature = "provider-local-drafters")]
 #[derive(Debug, Clone, Copy, Default)]
 struct Rate {
     tokens: f64,
@@ -426,6 +466,7 @@ struct Rate {
     skipped: bool,
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl Rate {
     /// Tokens per second (0 before any round).
     fn value(&self) -> f64 {
@@ -467,6 +508,7 @@ impl Rate {
 /// faster it refreshes the plain estimate with two plain rounds every
 /// `REFRESH_EVERY` rounds. State: two [`Rate`]s and four counters per
 /// concurrency class.
+#[cfg(feature = "provider-local-drafters")]
 #[derive(Debug, Clone, Default)]
 struct Governor {
     plain: Rate,
@@ -482,6 +524,7 @@ struct Governor {
     always: bool,
 }
 
+#[cfg(feature = "provider-local-drafters")]
 impl Governor {
     const MIN_SAMPLES: u32 = 2;
     const PROBE_EVERY: u32 = 16;
@@ -571,7 +614,7 @@ impl Governor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "provider-local-drafters"))]
 impl Governor {
     /// A governor that keeps speculating whatever it measures, so tests
     /// exercise the drafting path whatever the tiny model's timings (after
@@ -587,10 +630,12 @@ impl Governor {
 /// Concurrency classes of the speculation [`Governor`] and [`CostModel`]: a
 /// round's cost and the benefit of drafting depend on how many sequences
 /// share the step, so each class measures its own.
+#[cfg(feature = "provider-local-drafters")]
 pub(super) const SPEC_CLASSES: usize = 7;
 
 /// The class of a step with `decoding` decoding sequences: 1, 2, 3 to 4, 5 to
 /// 8, 9 to 16, 17 to 32, and 33 or more (at most 64) sequences.
+#[cfg(feature = "provider-local-drafters")]
 pub(super) fn spec_class(decoding: usize) -> usize {
     ((usize::BITS - decoding.max(1).saturating_sub(1).leading_zeros()) as usize)
         .min(SPEC_CLASSES - 1)
@@ -682,7 +727,9 @@ impl Engine {
     ///
     /// [`CucaError::Io`] when the file cannot be opened or read,
     /// [`CucaError::Config`] when `config.context_length` exceeds the model
-    /// maximum or `config.device` is compiled out, and
+    /// maximum, `config.device` is compiled out, or the architecture or the
+    /// drafter (a DSpark file included) needs a cargo feature this build
+    /// lacks, and
     /// [`CucaError::Provider`] for a file that is not a GGUF file (or split
     /// set) the reader can parse, an unsupported checkpoint (wrong architecture, a
     /// weight dtype the GPU engine does not read), a missing tensor or
@@ -698,18 +745,31 @@ impl Engine {
         config: &LocalModelConfig,
         chat_template: Option<&str>,
     ) -> Result<(Self, Arc<Tokenizer>, ChatTemplate, ChatFormat), CucaError> {
+        #[cfg(not(feature = "provider-local-drafters"))]
+        if drafter.is_some() {
+            return Err(super::feature_off("`drafter`", "provider-local-drafters"));
+        }
         let content = open_gguf(path, &config.shard_dirs)?;
 
         let hp = super::model::read_hparams(&content)?;
         let context_length = super::resolve_context_length(config.context_length, hp.n_ctx_train);
         // A separate drafter file is indexed before the model loads: its
         // architecture says which drafter to open.
+        #[cfg(feature = "provider-local-drafters")]
         let file_drafter = match drafter {
             Some(ResolvedDrafter::File(dp)) => Some(open_gguf(dp, &config.shard_dirs)?),
             _ => None,
         };
+        #[cfg(feature = "provider-local-drafters")]
         let file_arch = file_drafter.as_ref().map_or("", architecture_of);
+        #[cfg(all(
+            feature = "provider-local-distributed",
+            not(feature = "provider-local-drafters")
+        ))]
+        let file_arch = "";
+        #[cfg(feature = "provider-local-distributed")]
         stage::check_stages(&hp, config, file_arch)?;
+        #[cfg(feature = "provider-local-distributed")]
         if hp.behavior.gated_residual
             && config.device != LocalDevice::Cpu
             && config.kv_export.is_some()
@@ -729,6 +789,7 @@ impl Engine {
             .iter()
             .map(|f| std::fs::metadata(&f.path).map_or(0, |m| m.len()))
             .sum();
+        #[cfg(feature = "provider-local-distributed")]
         let fingerprint_of = |tokenizer: &Tokenizer| {
             model_fingerprint(
                 &content,
@@ -741,13 +802,29 @@ impl Engine {
         // A coordinator names the file to its workers (and a worker checks
         // it) before any weights load; every other model reads the
         // tokenizer after its drafter, as it always did.
+        #[cfg(feature = "provider-local-distributed")]
         let staged = stage::is_staged(config);
+        #[cfg(feature = "provider-local-distributed")]
         let early_tokenizer = if staged {
             Some(Arc::new(Tokenizer::from_gguf(&content.metadata)?))
         } else {
             None
         };
+        #[cfg(feature = "provider-local-distributed")]
         let early_fingerprint = early_tokenizer.as_deref().map_or(0, &fingerprint_of);
+        let load_whole = || {
+            Model::load(
+                &content,
+                context_length,
+                config.device,
+                &config.shards,
+                &config.experts,
+                &sizing,
+                config.gpu_layers,
+                &config.engram,
+            )
+        };
+        #[cfg(feature = "provider-local-distributed")]
         let model = match (&config.stage, config.remote_stages.is_empty()) {
             (Some(stage), _) => Model::load_stage(
                 &content,
@@ -772,38 +849,44 @@ impl Engine {
                 drafter.is_some(),
                 early_fingerprint,
             )?,
-            (None, true) => Model::load(
-                &content,
-                context_length,
-                config.device,
-                &config.shards,
-                &config.experts,
-                &sizing,
-                config.gpu_layers,
-                &config.engram,
-            )?,
+            (None, true) => load_whole()?,
         };
+        #[cfg(not(feature = "provider-local-distributed"))]
+        let model = load_whole()?;
         // Only the in-trunk head, a DFlash 2 drafter and the Gemma 4
         // assistant on a GPU rank a draft vocabulary.
+        #[cfg(feature = "provider-local-drafters")]
         let ranks_none = |what: &str| {
             Err(CucaError::Config(format!(
                 "draft_vocab {:?} needs a drafter that ranks a vocabulary (the in-trunk head, a DFlash 2 drafter or the Gemma 4 assistant on a GPU), not {what}",
                 config.draft_vocab
             )))
         };
+        #[cfg(feature = "provider-local-drafters")]
         let default_vocab = config.draft_vocab == super::DraftVocab::Prefix;
+        #[cfg(feature = "provider-local-drafters")]
         let drafter = drafter
             .map(|source| match (source, &file_drafter) {
                 (ResolvedDrafter::File(_), Some(dc)) => match file_arch {
-                    super::model::cpu::dflash::ARCH
-                        if super::model::cpu::dspark::is_dspark(&dc.metadata) =>
+                    #[cfg(feature = "provider-local-deepseek41")]
+                    super::model::arch::DFLASH_ARCH
+                        if super::model::cpu::dflash::is_dspark(&dc.metadata) =>
                     {
                         if !default_vocab {
                             return ranks_none("the DSpark drafter");
                         }
                         Drafter::open_dspark(dc, &model, context_length)
                     }
-                    super::model::cpu::dflash::ARCH => Drafter::open_dflash(
+                    #[cfg(not(feature = "provider-local-deepseek41"))]
+                    super::model::arch::DFLASH_ARCH
+                        if super::model::cpu::dflash::is_dspark(&dc.metadata) =>
+                    {
+                        Err(super::feature_off(
+                            "the DSpark drafter",
+                            "provider-local-deepseek41",
+                        ))
+                    }
+                    super::model::arch::DFLASH_ARCH => Drafter::open_dflash(
                         dc,
                         &content,
                         &model,
@@ -827,14 +910,19 @@ impl Engine {
                 }
             })
             .transpose()?;
+        #[cfg(feature = "provider-local-drafters")]
         let drafters = match drafter {
             None => Vec::new(),
             Some(d) => drafters_per_slot(d, batching.max_sequences)?,
         };
+        #[cfg(feature = "provider-local-distributed")]
         let tokenizer = match early_tokenizer {
             Some(tokenizer) => tokenizer,
             None => Arc::new(Tokenizer::from_gguf(&content.metadata)?),
         };
+        #[cfg(not(feature = "provider-local-distributed"))]
+        let tokenizer = Arc::new(Tokenizer::from_gguf(&content.metadata)?);
+        #[cfg(feature = "provider-local-distributed")]
         let fingerprint = if staged {
             early_fingerprint
         } else {
@@ -852,23 +940,29 @@ impl Engine {
             ),
             context_length,
             batching,
-            drafters,
-            config.draft_tokens,
             stats,
         );
         engine.file_bytes = file_bytes;
-        engine.fingerprint = fingerprint;
-        engine.sizing = sizing;
-        engine.stage = config.stage.map(|s| {
-            stage::StageHost::new(
-                LayerRange {
-                    first: s.first,
-                    end: s.first + s.layers,
-                },
-                sizing.max_sequences,
-            )
-        });
-        engine.max_exports = config.kv_export.as_ref().map(|c| c.max_exports);
+        #[cfg(feature = "provider-local-drafters")]
+        {
+            engine.drafters = drafters;
+            engine.draft_tokens = config.draft_tokens;
+        }
+        #[cfg(feature = "provider-local-distributed")]
+        {
+            engine.fingerprint = fingerprint;
+            engine.sizing = sizing;
+            engine.stage = config.stage.map(|s| {
+                stage::StageHost::new(
+                    LayerRange {
+                        first: s.first,
+                        end: s.first + s.layers,
+                    },
+                    sizing.max_sequences,
+                )
+            });
+            engine.max_exports = config.kv_export.as_ref().map(|c| c.max_exports);
+        }
         #[cfg(feature = "provider-local-gpu")]
         {
             engine.gpus = gpu_info(config, &engine.model);
@@ -876,11 +970,7 @@ impl Engine {
         Ok((engine, tokenizer, template, format))
     }
 
-    /// An engine over a loaded `model` with nothing queued.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the engine's parts; a struct would only rename them"
-    )]
+    /// An engine over a loaded `model` with nothing queued and no drafter.
     fn new(
         mut model: Model,
         tokenizer: Arc<Tokenizer>,
@@ -888,8 +978,6 @@ impl Engine {
         sampling: Sampling,
         context_length: usize,
         batching: Batching,
-        drafters: Vec<Drafter>,
-        draft_tokens: usize,
         stats: Arc<DraftCounters>,
     ) -> Self {
         // A model that picks greedy tokens itself masks what the host would.
@@ -912,25 +1000,37 @@ impl Engine {
             draining: Vec::new(),
             free_slots: (0..batching.max_sequences).rev().collect(),
             snapshots: SnapshotStore::new(batching.max_sequences + 4),
+            #[cfg(feature = "provider-local-drafters")]
             drafter_ids: vec![Vec::new(); batching.max_sequences],
             rng: SplitMix64(random_seed()),
             id_rng: SplitMix64(random_seed()),
-            drafters,
-            draft_tokens,
+            #[cfg(feature = "provider-local-drafters")]
+            drafters: Vec::new(),
+            #[cfg(feature = "provider-local-drafters")]
+            draft_tokens: 0,
             bufs: StepBufs::default(),
             file_bytes: 0,
+            #[cfg(feature = "provider-local-distributed")]
             fingerprint: 0,
+            #[cfg(feature = "provider-local-distributed")]
             max_exports: None,
+            #[cfg(feature = "provider-local-distributed")]
             exports: Vec::new(),
+            #[cfg(feature = "provider-local-distributed")]
             imports: Vec::new(),
+            #[cfg(feature = "provider-local-distributed")]
             next_transfer: 0,
+            #[cfg(feature = "provider-local-distributed")]
             sizing: Sizing::single(context_length),
+            #[cfg(feature = "provider-local-distributed")]
             stage: None,
             stopping: false,
             gpus: Vec::new(),
             stats,
             serving,
+            #[cfg(feature = "provider-local-drafters")]
             governor: std::array::from_fn(|_| Governor::default()),
+            #[cfg(feature = "provider-local-drafters")]
             cost: std::array::from_fn(|_| CostModel::default()),
             #[cfg(test)]
             last_ids: Vec::new(),
@@ -991,12 +1091,14 @@ impl Engine {
 
     /// The call counters of the remote stages (empty unless this engine
     /// coordinates a chain), with their names.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn stage_counters(&self) -> Vec<(String, Arc<super::model::chain::StageCounters>)> {
         self.model.stage_counters()
     }
 
     /// What identifies this model's file and cache layout to a peer, see
     /// [`model_fingerprint`].
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
@@ -1112,7 +1214,10 @@ fn resolve_batching_with(
     use super::model::paged::BLOCK_SIZE;
     let b = &config.batching;
     let kv_tokens = match b.kv_tokens {
+        #[cfg(feature = "provider-local-distributed")]
         None => default_kv_tokens(context_length, config.device, stage::is_staged(config)),
+        #[cfg(not(feature = "provider-local-distributed"))]
+        None => default_kv_tokens(context_length, config.device, false),
         Some(n) if n >= context_length + BLOCK_SIZE => n.div_ceil(BLOCK_SIZE) * BLOCK_SIZE,
         Some(n) => {
             return Err(CucaError::Config(format!(
@@ -1159,6 +1264,10 @@ fn gpu_info(config: &LocalModelConfig, model: &Model) -> Vec<GpuInfo> {
 }
 
 /// The `general.architecture` of a GGUF file (empty when absent).
+#[cfg(any(
+    feature = "provider-local-drafters",
+    feature = "provider-local-distributed"
+))]
 fn architecture_of(content: &gguf::Content) -> &str {
     content
         .metadata
@@ -1168,8 +1277,10 @@ fn architecture_of(content: &gguf::Content) -> &str {
 }
 
 /// FNV-1a over 64 bits.
+#[cfg(feature = "provider-local-distributed")]
 struct Fnv(u64);
 
+#[cfg(feature = "provider-local-distributed")]
 impl Fnv {
     const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01b3;
@@ -1201,6 +1312,7 @@ impl Fnv {
 /// (sorted by name) and every K/V group of the cache layout (window, stride,
 /// kind, layers). The pool sizes are left out: nodes may size `kv_tokens`
 /// differently.
+#[cfg(feature = "provider-local-distributed")]
 fn model_fingerprint(
     content: &gguf::Content,
     file_bytes: u64,
@@ -1244,6 +1356,7 @@ fn model_fingerprint(
 /// # Errors
 ///
 /// [`CucaError::Provider`] when a fork cannot allocate its cache.
+#[cfg(feature = "provider-local-drafters")]
 fn drafters_per_slot(drafter: Drafter, max_sequences: usize) -> Result<Vec<Drafter>, CucaError> {
     if !drafter.observes() {
         return Ok(vec![drafter]);
@@ -1269,12 +1382,14 @@ fn saturating_u64(n: u128) -> u64 {
 impl Engine {
     /// Install `drafter` the way [`Engine::open`] does: one shared
     /// assistant, or one drafter per state slot.
+    #[cfg(feature = "provider-local-drafters")]
     fn set_drafter(&mut self, drafter: Drafter) {
         self.drafters = drafters_per_slot(drafter, self.batching.max_sequences).unwrap();
     }
 
     /// Make every concurrency class draft the full cap whatever the tiny
     /// drafter's confidence and the tiny model's timings.
+    #[cfg(feature = "provider-local-drafters")]
     fn force_speculation(&mut self) {
         self.governor = std::array::from_fn(|_| Governor::always_speculating());
         self.cost = std::array::from_fn(|_| CostModel::always_drafting());
@@ -1282,6 +1397,7 @@ impl Engine {
 
     /// An engine that exports up to `max` prefixes at once, as a configured
     /// `kv_export` does.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn with_exports(mut self, max: usize) -> Self {
         self.max_exports = Some(max);
         self
@@ -1292,6 +1408,7 @@ impl Engine {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    #[cfg(feature = "provider-local-distributed")]
     use crate::provider::local::model::chain::{StageCounters, StageTransport};
     use crate::provider::local::model::tiny::{TinyModel, VOCAB, load_sized};
 
@@ -1416,7 +1533,7 @@ pub(crate) mod testing {
         max_step_tokens: usize,
     ) -> Engine {
         let tokenizer = Arc::new(tiny_tokenizer());
-        let mut e = Engine::new(
+        let e = Engine::new(
             model,
             Arc::clone(&tokenizer),
             tiny_format(&tokenizer),
@@ -1433,16 +1550,16 @@ pub(crate) mod testing {
                 prefill_chunk: prefill_chunk(context_length),
                 prefix_cache: true,
             },
-            Vec::new(),
-            0,
             Arc::default(),
         );
-        e.sizing = sizing;
+        #[cfg(feature = "provider-local-distributed")]
+        let e = Engine { sizing, ..e };
         e
     }
 
     /// A layer-stage worker over the layers `range` of the tiny model,
     /// sized as [`engine_sized`] sizes `max_sequences` sequences.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn stage_worker(
         file: &TinyModel,
         context_length: usize,
@@ -1455,6 +1572,7 @@ pub(crate) mod testing {
 
     /// [`stage_worker`] over pools sized as `sizing`, which a step of
     /// `max_step_tokens` rows goes with.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn stage_worker_sized(
         file: &TinyModel,
         context_length: usize,
@@ -1482,6 +1600,7 @@ pub(crate) mod testing {
     /// An engine whose first layers run on the workers behind `links`
     /// (consecutive ranges from layer 0, in order) and whose last layers run
     /// here.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn chain_engine(
         file: &TinyModel,
         context_length: usize,
@@ -1506,6 +1625,7 @@ pub(crate) mod testing {
     /// [`chain_engine`] over pools sized as `sizing`, which a step of
     /// `max_step_tokens` rows goes with; a worker that refuses the
     /// coordinator fails the load, and its error comes back.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn try_chain_engine(
         file: &TinyModel,
         context_length: usize,
@@ -1540,6 +1660,10 @@ pub(crate) mod testing {
     /// [`chain_engine`] drafting with the Gemma 4 assistant in `drafter`,
     /// `draft_tokens` per round, and a governor and cost model that always
     /// draft the full cap.
+    #[cfg(all(
+        feature = "provider-local-distributed",
+        feature = "provider-local-drafters"
+    ))]
     pub(crate) fn chain_engine_with_drafter(
         file: &TinyModel,
         drafter: &TinyModel,
@@ -1564,6 +1688,7 @@ pub(crate) mod testing {
     }
 
     /// A frame the worker ran and what it answered, shared with a test.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) type KeptCall = Arc<std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>>;
 
     /// A transport that answers with a worker engine of this process. It
@@ -1574,6 +1699,7 @@ pub(crate) mod testing {
     /// (or at every call, with `lose_every_reply`) the worker runs the frame
     /// and its answer is lost on the way, so the transport sends the same
     /// frame again, once, as `HttpTransport` does.
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) struct Loopback {
         pub(crate) worker: Arc<std::sync::Mutex<Engine>>,
         /// The op byte of every frame sent, in order, a frame sent again
@@ -1603,6 +1729,7 @@ pub(crate) mod testing {
         pub(crate) carry: super::super::CarryDtype,
     }
 
+    #[cfg(feature = "provider-local-distributed")]
     impl Loopback {
         pub(crate) fn new(worker: Engine) -> Self {
             Self {
@@ -1622,6 +1749,7 @@ pub(crate) mod testing {
         }
     }
 
+    #[cfg(feature = "provider-local-distributed")]
     impl StageTransport for Loopback {
         fn call(&self, frame: Vec<u8>) -> Result<Vec<u8>, CucaError> {
             if let Ok(crate::provider::local::stageframe::Call::Forward(call)) =
@@ -1700,6 +1828,7 @@ pub(crate) mod testing {
 
     /// [`engine`] with a drafter proposing `draft_tokens` per round, over
     /// `max_sequences` slots.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn engine_with_drafter(
         model: &TinyModel,
         drafter: &TinyModel,
@@ -1735,6 +1864,7 @@ pub(crate) mod testing {
     /// file (a tiny `qwen35`), `draft_tokens` per round, and a governor and
     /// cost model that always draft the full cap (the tiny head's
     /// confidence would end most chains early).
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn engine_in_trunk(
         model: &TinyModel,
         context_length: usize,
@@ -1768,6 +1898,7 @@ pub(crate) mod testing {
     /// [`engine`] drafting with the EAGLE drafter in the file `eagle` for the
     /// tiny `mistral4` `model`, `draft_tokens` per round, and a governor and
     /// cost model that always draft the full cap.
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn engine_with_eagle(
         model: &TinyModel,
         eagle: &TinyModel,
@@ -1795,6 +1926,7 @@ pub(crate) mod testing {
     /// [`engine`] drafting with a DFlash block drafter, `draft_tokens` per
     /// round, and a governor and cost model that always draft the full cap
     /// (the tiny drafter's confidence would end most chains early).
+    #[cfg(feature = "provider-local-drafters")]
     pub(crate) fn engine_with_dflash(
         model: &TinyModel,
         drafter: &TinyModel,
@@ -1831,6 +1963,10 @@ pub(crate) mod testing {
 
     /// [`engine`] drafting with a DSpark block drafter, `draft_tokens` per
     /// round, and a governor and cost model that always draft the full cap.
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     pub(crate) fn engine_with_dspark(
         model: &TinyModel,
         drafter: &TinyModel,
@@ -1880,6 +2016,7 @@ pub(crate) mod testing {
 
     /// [`stage_worker`] over the tiny model file at `path`, which stays the
     /// caller's (build it on the engine thread, from the path).
+    #[cfg(feature = "provider-local-distributed")]
     pub(crate) fn stage_worker_at(
         path: &Path,
         context_length: usize,
@@ -2004,17 +2141,28 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
+    use super::testing::engine_with_dspark;
+    use super::testing::{engine, engine_sized};
+    #[cfg(feature = "provider-local-drafters")]
     use super::testing::{
-        engine, engine_in_trunk, engine_sized, engine_with_dflash, engine_with_drafter,
-        engine_with_dspark, engine_with_eagle,
+        engine_in_trunk, engine_with_dflash, engine_with_drafter, engine_with_eagle,
     };
     use super::*;
-    use crate::provider::local::model::tiny::{
-        TinyDeepseek41, TinyGemma4Moe, write_deepseek41, write_gemma4_moe, write_tiny_drafter,
-        write_tiny_model,
-    };
+    #[cfg(feature = "provider-local-drafters")]
+    use crate::provider::local::model::tiny::write_tiny_drafter;
+    use crate::provider::local::model::tiny::write_tiny_model;
+    #[cfg(feature = "provider-local-deepseek41")]
+    use crate::provider::local::model::tiny::{TinyDeepseek41, write_deepseek41};
+    #[cfg(feature = "provider-local-drafters")]
     use crate::provider::local::model::tiny::{TinyDflash, TinyDspine, write_tiny_dflash};
+    #[cfg(feature = "provider-local-drafters")]
+    use crate::provider::local::model::tiny::{TinyGemma4Moe, write_gemma4_moe};
     use crate::provider::local::model::tiny::{TinyQwen35, TinySpec, write_qwen35, write_spec};
+    #[cfg(feature = "provider-local-distributed")]
     use crate::provider::local::stageframe;
     use crate::request::PromptCacheUsage;
 
@@ -2063,12 +2211,20 @@ mod tests {
     }
 
     /// The completion tokens a request reported.
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-distributed"
+    ))]
     fn completion_tokens(out: &Outcome) -> Option<u32> {
         out.metadata.token_usage.map(|u| u.completion_tokens)
     }
 
     /// Speculation must not change what a request replies: the same text and
     /// the same completion tokens.
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-distributed"
+    ))]
     fn assert_same_reply(got: &Outcome, expected: &Outcome, what: &str) {
         assert_eq!(text(got), text(expected), "{what}");
         assert_eq!(
@@ -2080,6 +2236,7 @@ mod tests {
 
     /// A fixed seed reproduces a sampled reply, its usage and the draft
     /// counters, and every round of it drafts.
+    #[cfg(feature = "provider-local-drafters")]
     fn seeded_run_is_reproducible(make: impl Fn() -> Engine) {
         let run_once = || {
             let mut e = make();
@@ -2172,6 +2329,7 @@ mod tests {
     /// compressed rows in blocks that span 32 tokens: a prefix is reused in
     /// multiples of 32, and the reply after a hit equals the cold one.
     #[test]
+    #[cfg(feature = "provider-local-deepseek41")]
     fn a_compressed_attention_model_reuses_prefixes_in_whole_compressed_blocks() {
         let model = write_deepseek41(&TinyDeepseek41::default());
         let mut e = engine(&model, 96, 0.0, None);
@@ -2383,6 +2541,7 @@ mod tests {
     /// Simulated rounds: plain costs 1 s per token; a speculative round costs
     /// `spec_cost` s and yields `spec_tokens` tokens. Returns (tokens, seconds,
     /// speculative rounds).
+    #[cfg(feature = "provider-local-drafters")]
     fn simulate(spec_tokens: usize, spec_cost: f64, rounds: usize) -> (usize, f64, usize) {
         let mut g = Governor::default();
         let (mut tokens, mut secs, mut spec_rounds) = (0, 0.0, 0);
@@ -2402,6 +2561,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn governor_keeps_profitable_speculation_on() {
         let (tokens, secs, spec_rounds) = simulate(3, 1.5, 1000);
         assert!(spec_rounds > 900, "{spec_rounds}");
@@ -2409,6 +2569,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn governor_bounds_the_cost_of_unprofitable_speculation() {
         // 1.4 tokens for 2.5 s: speculation would run at 0.56x.
         let (tokens, secs, spec_rounds) = simulate(1, 2.5, 3000);
@@ -2421,6 +2582,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn governor_recovers_when_the_text_becomes_predictable() {
         let mut g = Governor::default();
         let mut spec_late = 0;
@@ -2444,6 +2606,7 @@ mod tests {
     /// rejected draft), in a fixed pseudo-random order; `bad` rounds yield 1
     /// token whatever the draw. Plain rounds cost 1 s per token. Returns,
     /// per round, whether it drafted, and the tokens per second of the run.
+    #[cfg(feature = "provider-local-drafters")]
     fn noisy(rounds: usize, cost: f64, bad: std::ops::Range<usize>) -> (Vec<bool>, f64) {
         let mut g = Governor::default();
         let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -2472,6 +2635,7 @@ mod tests {
     /// 1.75 tokens per 1.5 s round (1.17x): rejected rounds come in runs of
     /// a few, and speculation stays on through them.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn governor_keeps_a_noisy_winner_on() {
         let (spec, speed) = noisy(2000, 1.5, 0..0);
         let on = spec[100..].iter().filter(|&&s| s).count();
@@ -2483,6 +2647,7 @@ mod tests {
     /// a stretch is: speculation is off but for the probes and the lucky
     /// probes' short runs, which cost about 1 % of plain decoding.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn governor_turns_a_noisy_loser_off() {
         let (spec, speed) = noisy(3000, 1.9, 0..0);
         let on = spec[200..].iter().filter(|&&s| s).count();
@@ -2493,6 +2658,7 @@ mod tests {
     /// Twenty rejected rounds in a row turn a winner off, and a probe a
     /// bounded number of rounds later turns it back on.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn governor_recovers_after_a_bad_stretch() {
         let (spec, _) = noisy(1200, 1.5, 300..320);
         let after = spec[400..].iter().filter(|&&s| s).count();
@@ -2506,6 +2672,7 @@ mod tests {
     /// measurement, from the one measured count, then interpolated between
     /// and extrapolated beyond the measured counts (never downward).
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn cost_model_interpolates_and_bootstraps() {
         let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
         let mut c = CostModel::default();
@@ -2546,6 +2713,7 @@ mod tests {
     /// rejected one is not judged, and before any round every draft counts
     /// as accepted (the first rounds draft the full cap).
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn block_acceptance_follows_the_judged_drafts() {
         let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
         let mut c = CostModel::default();
@@ -2573,6 +2741,7 @@ mod tests {
     /// With an affine verification cost the chain stops at the first draft
     /// whose chained confidence no longer pays for its row.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn draft_rule_stops_when_confidence_drops() {
         let t = |n: usize| 0.010 + 0.002 * (n - 1) as f64;
         let d = 0.001;
@@ -2595,6 +2764,7 @@ mod tests {
     /// decoding, whatever the draft length and however many drafts the target
     /// rejects.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn drafter_leaves_greedy_output_unchanged() {
         let model = write_tiny_model();
         let drafter = write_tiny_drafter();
@@ -2626,6 +2796,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn drafter_respects_max_tokens_and_the_context_limit() {
         let model = write_tiny_model();
         let drafter = write_tiny_drafter();
@@ -2648,6 +2819,7 @@ mod tests {
     /// (checked in the sampler tests); here it must run, report usage and
     /// stay reproducible for a fixed seed.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn drafter_with_sampling_is_reproducible_for_a_seed() {
         let model = write_tiny_model();
         let drafter = write_tiny_drafter();
@@ -2666,6 +2838,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn a_drafter_cannot_be_a_main_model_and_checks_its_target() {
         use crate::provider::local::model::cpu::Transformer;
         let model = write_tiny_model();
@@ -2752,6 +2925,7 @@ mod tests {
 
     /// A hybrid model mixing the weight dtypes of the row-batched kernel,
     /// with 256-value-type FFN down projections (trunk and head).
+    #[cfg(feature = "provider-local-drafters")]
     fn mixed_qwen35() -> TinyQwen35 {
         TinyQwen35 {
             ff: 256,
@@ -2838,6 +3012,7 @@ mod tests {
     /// shares three blocks with an earlier one starts from the snapshot
     /// there and replies as a cold engine does.
     #[test]
+    #[cfg(feature = "provider-local-qwen4")]
     fn a_qwen4_prefix_hit_matches_a_cold_prefill() {
         use crate::provider::local::model::tiny::{TinyQwen4, write_qwen4};
         let model = write_qwen4(&TinyQwen4::default());
@@ -2872,6 +3047,7 @@ mod tests {
     }
 
     /// The committed pairs of the in-trunk head of `e`.
+    #[cfg(feature = "provider-local-drafters")]
     fn head_len(e: &Engine) -> usize {
         match e.drafters.as_slice() {
             [drafter @ Drafter::InTrunk(head, _), ..] => head.len() + drafter.pending(),
@@ -2884,6 +3060,7 @@ mod tests {
     /// plain decoding, whatever the draft length and however many drafts the
     /// trunk rejects; and the head stays one pair behind the trunk's cache.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn in_trunk_head_leaves_greedy_output_unchanged() {
         in_trunk_head_is_exact(&write_qwen35(&TinyQwen35::default()), true);
         // The mixed-dtype model's head is random noise that never agrees with
@@ -2893,6 +3070,7 @@ mod tests {
     }
 
     /// `accepts`: some drafts must be accepted and rolled forward.
+    #[cfg(feature = "provider-local-drafters")]
     fn in_trunk_head_is_exact(
         model: &crate::provider::local::model::tiny::TinyModel,
         accepts: bool,
@@ -2936,6 +3114,7 @@ mod tests {
     /// bound; drafting never changes greedy output and the head stays one
     /// pair behind the trunk's cache.
     #[test]
+    #[cfg(all(feature = "provider-local-drafters", feature = "provider-local-qwen4"))]
     fn qwen4_in_trunk_head_equals_plain_greedy() {
         use crate::provider::local::model::tiny::{TinyQwen4, write_qwen4};
         let model = write_qwen4(&TinyQwen4::default());
@@ -2964,7 +3143,7 @@ mod tests {
 
     /// The GPU of `local { model { device ... } }` in cuca-test.kdl; `None`
     /// (with a `SKIP` line) without one.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     fn test_gpu() -> Option<LocalDevice> {
         let device = crate::test_config::get()
             .local_devices()
@@ -2980,7 +3159,7 @@ mod tests {
 
     /// A greedy engine over `model` loaded whole on the GPU `device`, with
     /// `ctx` positions.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     fn gpu_engine(
         model: &crate::provider::local::model::tiny::TinyModel,
         ctx: usize,
@@ -3008,7 +3187,7 @@ mod tests {
     /// the same GPU over three prompts: the same tokens, usage and cached
     /// ids. `check` sees every speculative engine after its reply. Returns
     /// the drafts proposed.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     fn gpu_speculation_equals_plain(
         model: &crate::provider::local::model::tiny::TinyModel,
         ctx: usize,
@@ -3042,7 +3221,7 @@ mod tests {
 
     /// The committed pairs of the GPU in-trunk head of `e`, the deferred
     /// rows included.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     fn gpu_head_len(e: &Engine) -> usize {
         match e.drafters.as_slice() {
             [d @ Drafter::GpuInTrunk(head, _), ..] => head.len() + d.pending(),
@@ -3057,7 +3236,11 @@ mod tests {
     /// equals the GPU's own plain greedy output for every draft length, with
     /// the default proposals and with a draft vocabulary list, and the head
     /// stays one pair behind the trunk's cache.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(
+        feature = "provider-local-gpu",
+        feature = "provider-local-drafters",
+        feature = "provider-local-qwen4"
+    ))]
     #[test]
     fn qwen4_gpu_in_trunk_head_equals_plain_greedy() {
         use super::super::DraftVocab;
@@ -3096,7 +3279,7 @@ mod tests {
     /// the head observes the final-norm rows the GPU returns, greedy output
     /// equals the GPU's own plain greedy output for every draft length, and
     /// the head stays one pair behind the trunk's cache.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     #[test]
     fn qwen35_gpu_in_trunk_head_equals_plain_greedy() {
         use super::super::DraftVocab;
@@ -3133,7 +3316,7 @@ mod tests {
     /// device, its steps ranking the rows `draft_vocab` selects): greedy
     /// output equals the GPU's own plain greedy output for every draft
     /// length, with the default draft vocabulary and with a list.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     #[test]
     fn gpu_assistant_equals_plain_greedy() {
         use super::super::DraftVocab;
@@ -3168,7 +3351,7 @@ mod tests {
     /// The EAGLE drafter on the GPU of its `mistral4` target: greedy output
     /// equals plain decoding on the same GPU for every draft length, while
     /// the drafter holds every position the trunk caches.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     #[test]
     fn gpu_eagle_equals_plain_greedy() {
         let Some(device) = test_gpu() else {
@@ -3199,6 +3382,7 @@ mod tests {
     /// length, with the default draft vocabulary and with a list, while the
     /// drafter holds every position the trunk caches.
     #[test]
+    #[cfg(all(feature = "provider-local-drafters", feature = "provider-local-qwen4"))]
     fn qwen4_dflash2_drafter_equals_plain_greedy() {
         use super::super::DraftVocab;
         use crate::provider::local::model::tiny::{TinyDflash2, TinyQwen4, VOCAB, write_qwen4};
@@ -3246,7 +3430,7 @@ mod tests {
 
     /// The positions the GPU DFlash drafter of `e` holds up to, the deferred
     /// rows included.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     fn gpu_dflash_held(e: &Engine) -> usize {
         match e.drafters.as_slice() {
             [d @ Drafter::GpuDflash(net, _), ..] => net.held().1 + d.pending(),
@@ -3259,7 +3443,11 @@ mod tests {
     /// equals the GPU's own plain greedy output for every draft length, with
     /// the default draft vocabulary and with a list, while the drafter holds
     /// every position the trunk caches.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(
+        feature = "provider-local-gpu",
+        feature = "provider-local-drafters",
+        feature = "provider-local-qwen4"
+    ))]
     #[test]
     fn qwen4_gpu_dflash2_drafter_equals_plain_greedy() {
         use super::super::DraftVocab;
@@ -3305,7 +3493,7 @@ mod tests {
     /// a window, over the whole context) and a causal one, at every draft
     /// length up to the block's, while the drafter holds every position the
     /// trunk caches.
-    #[cfg(feature = "provider-local-gpu")]
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
     #[test]
     fn gpu_dflash_drafter_equals_plain_greedy() {
         use super::super::DraftVocab;
@@ -3352,6 +3540,7 @@ mod tests {
     /// the ids plain decoding does: the draft that spends the last token is
     /// emitted but, as in plain decoding, never forwarded.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn a_budget_ending_inside_a_round_caches_what_plain_decoding_does() {
         let (model, eagle) = (mistral4(16), eagle());
         let mut spent = 0;
@@ -3385,6 +3574,7 @@ mod tests {
     /// and caches exactly what plain decoding does: the draft that completes
     /// it is emitted but never forwarded.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn a_stop_string_ending_inside_a_round_caches_what_plain_decoding_does() {
         let (model, eagle) = (mistral4(16), eagle());
         let mut stopped = 0;
@@ -3416,6 +3606,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn in_trunk_head_respects_max_tokens_and_the_context_limit() {
         let model = write_qwen35(&TinyQwen35::default());
         for max in [1u32, 2, 3, 7] {
@@ -3460,12 +3651,14 @@ mod tests {
     /// keeps what the shared tokens still determine and re-observes the
     /// replayed rows.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn in_trunk_head_warm_prefix_reuse_equals_cold() {
         for base in [TinyQwen35::default(), mixed_qwen35()] {
             in_trunk_head_warm_prefix_reuse_is_exact(&hybrid(base));
         }
     }
 
+    #[cfg(feature = "provider-local-drafters")]
     fn in_trunk_head_warm_prefix_reuse_is_exact(
         model: &crate::provider::local::model::tiny::TinyModel,
     ) {
@@ -3521,6 +3714,7 @@ mod tests {
     /// A failed request resets the head with the trunk, and the engine keeps
     /// serving.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn in_trunk_head_recovers_from_a_failed_request() {
         let model = write_qwen35(&TinyQwen35::default());
         let mut e = engine_in_trunk(&model, 32, 0.0, None, 3, 1);
@@ -3537,6 +3731,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn in_trunk_head_with_sampling_is_reproducible_for_a_seed() {
         let model = write_qwen35(&TinyQwen35::default());
         seeded_run_is_reproducible(|| engine_in_trunk(&model, 32, 1.0, Some(5), 3, 1));
@@ -3587,6 +3782,7 @@ mod tests {
     /// `DrafterSource::InTrunk` on a model whose file has no prediction block
     /// (or whose architecture embeds none) says so, before anything else.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn in_trunk_head_needs_a_prediction_block() {
         let config = LocalModelConfig {
             context_length: Some(32),
@@ -3624,6 +3820,7 @@ mod tests {
     /// [`CucaError::Config`] naming the mixture-of-experts FFN; without a
     /// drafter the same file opens and generates.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn in_trunk_head_on_a_moe_model_fails_loudly_and_plain_decoding_works() {
         let model = write_qwen35(&TinyQwen35 {
             moe: Some(crate::provider::local::model::tiny::TinyMoe {
@@ -3665,6 +3862,10 @@ mod tests {
 
     /// A tiny `mistral4` target (latent attention over a dense FFN in its
     /// first layer and experts after it) with a context of `context`.
+    #[cfg(any(
+        feature = "provider-local-drafters",
+        feature = "provider-local-distributed"
+    ))]
     fn mistral4(context: usize) -> crate::provider::local::model::tiny::TinyModel {
         use crate::provider::local::model::tiny::{TinyMistral4, write_mistral4};
         write_mistral4(&TinyMistral4 {
@@ -3674,12 +3875,14 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "provider-local-drafters")]
     fn eagle() -> crate::provider::local::model::tiny::TinyModel {
         use crate::provider::local::model::tiny::{TinyEagle, write_tiny_eagle};
         write_tiny_eagle(&TinyEagle::default())
     }
 
     /// The committed pairs of the EAGLE drafter of `e`.
+    #[cfg(feature = "provider-local-drafters")]
     fn eagle_len(e: &Engine) -> usize {
         match e.drafters.as_slice() {
             [drafter @ Drafter::Eagle(head, _), ..] => head.len() + drafter.pending(),
@@ -3692,6 +3895,7 @@ mod tests {
     /// the draft length and however many drafts the target rejects; and the
     /// drafter stays one pair behind the target's cache.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn eagle_leaves_greedy_output_unchanged() {
         let (model, eagle) = (mistral4(32), eagle());
         let prompts: [&[u32]; 5] = [
@@ -3727,6 +3931,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn eagle_respects_max_tokens_and_the_context_limit() {
         let (model, eagle) = (mistral4(32), eagle());
         for max in [1u32, 2, 3, 7] {
@@ -3770,6 +3975,7 @@ mod tests {
     /// the shared tokens still determine and re-observes the replayed rows,
     /// and its K/V ends up the cold drafter's.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn eagle_warm_prefix_reuse_equals_cold() {
         let (model, eagle) = (mistral4(128), eagle());
         let mut first = long_prompt(40);
@@ -3828,6 +4034,7 @@ mod tests {
     /// A failed request resets the drafter with the target, and the engine
     /// keeps serving.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn eagle_recovers_from_a_failed_request() {
         let (model, eagle) = (mistral4(32), eagle());
         let mut e = engine_with_eagle(&model, &eagle, 32, 0.0, None, 3, 1);
@@ -3844,6 +4051,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn eagle_with_sampling_is_reproducible_for_a_seed() {
         let (model, eagle) = (mistral4(32), eagle());
         seeded_run_is_reproducible(|| engine_with_eagle(&model, &eagle, 32, 1.0, Some(5), 3, 1));
@@ -3853,6 +4061,7 @@ mod tests {
     /// drafter cache per sequence with it and pairs it with a `mistral4`
     /// target only.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn the_eagle_drafter_serves_mistral4_sequences_on_the_cpu() {
         use crate::provider::local::model::mtp::Drafter;
         let (model, eagle) = (mistral4(32), eagle());
@@ -3890,6 +4099,7 @@ mod tests {
     // ---- DFlash block drafter ----------------------------------------------
 
     /// A tiny `muse-glimmer` target that loads with `context` positions.
+    #[cfg(feature = "provider-local-drafters")]
     fn muse_target(context: usize) -> crate::provider::local::model::tiny::TinyModel {
         write_spec(&TinySpec {
             context,
@@ -3898,6 +4108,7 @@ mod tests {
     }
 
     /// The positions `lo..hi` the DFlash drafter of `e` holds context for.
+    #[cfg(feature = "provider-local-drafters")]
     fn dflash_held(e: &Engine) -> (usize, usize) {
         match e.drafters.as_slice() {
             [drafter @ Drafter::Dflash(net, _), ..] => {
@@ -3914,6 +4125,7 @@ mod tests {
     /// many drafts the target rejects; and the drafter's context ends where
     /// the trunk's cache does.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn dflash_drafter_leaves_greedy_output_unchanged() {
         let model = muse_target(32);
         let prompts: [&[u32]; 5] = [
@@ -3959,6 +4171,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn dflash_drafter_respects_max_tokens_and_the_context_limit() {
         let model = muse_target(32);
         let drafter = write_tiny_dflash(&TinyDflash::default());
@@ -4002,6 +4215,7 @@ mod tests {
     /// resumes from the shared blocks, the drafter keeps the positions the
     /// shared tokens still determine and observes the replayed rows.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn dflash_warm_prefix_reuse_equals_cold() {
         let model = muse_target(128);
         let drafter = write_tiny_dflash(&TinyDflash::default());
@@ -4053,6 +4267,7 @@ mod tests {
     /// A failed request resets the drafter with the trunk, and the engine
     /// keeps serving.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn dflash_drafter_recovers_from_a_failed_request() {
         let model = muse_target(32);
         let drafter = write_tiny_dflash(&TinyDflash::default());
@@ -4070,6 +4285,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn dflash_drafter_with_sampling_is_reproducible_for_a_seed() {
         let model = muse_target(32);
         let drafter = write_tiny_dflash(&TinyDflash::default());
@@ -4080,6 +4296,7 @@ mod tests {
     /// drafter per round: the output is still plain greedy's, and the
     /// drafter's cost is recorded once per round, not once per draft.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn dflash_drafter_with_the_measured_cost_model_matches_plain() {
         let model = muse_target(128);
         let drafter = write_tiny_dflash(&TinyDflash::default());
@@ -4102,6 +4319,7 @@ mod tests {
     /// marginal rule keeps a draft while its acceptance beats the extra
     /// verified row, and the flat pass cost only weighs the whole round.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn a_block_draft_is_priced_per_round() {
         // Free rows: every draft with any chance of acceptance is kept.
         assert!(take_block_draft(0.01, 1.0, 1.0, 1.0, 0.0));
@@ -4117,6 +4335,7 @@ mod tests {
         assert!(!take_draft(0.5, 1.0, 2, 1.0, 2.0, 10.0));
     }
 
+    #[cfg(feature = "provider-local-drafters")]
     fn run_batch(e: &mut Engine, prompts: &[&[u32]], max_tokens: Option<u32>) -> Vec<Outcome> {
         let mut receivers = Vec::with_capacity(prompts.len());
         let mut metadata = Vec::with_capacity(prompts.len());
@@ -4149,6 +4368,7 @@ mod tests {
     /// attention) and hybrid `TinyQwen35` (sliding window + GatedDeltaNet
     /// rollback), prefix cache reuse, and 4-sequence concurrent batches.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn dspine_drafter_equals_plain_greedy_on_qwen3_and_hybrid_qwen35() {
         let qwen3 = write_spec(&TinySpec {
             context: 64,
@@ -4227,6 +4447,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn dspine_drafter_with_sampling_is_reproducible_for_a_seed() {
         let qwen3 = write_spec(&TinySpec {
             context: 64,
@@ -4261,6 +4482,7 @@ mod tests {
     /// K/V, `embd_scale`, logit soft-cap 30.0) and MoE Gemma 4 (26B-A4B
     /// dialect: DualFfn + K-as-V), for single requests and concurrent batches.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn dflash_and_dspine_drafters_equal_plain_greedy_on_gemma4_dense_and_moe() {
         let g4_dense = write_tiny_model();
         let g4_moe = write_gemma4_moe(&TinyGemma4Moe::default());
@@ -4338,6 +4560,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn suppress_tokens_mask_plain_dflash_and_dspine() {
         use crate::provider::local::model::tiny::{
             TinyDflash, TinyDspine, TinyOptions, write_tiny_dflash, write_tiny_model_with_meta,
@@ -4486,6 +4709,10 @@ mod tests {
     }
 
     /// The positions the DSpark drafter of `e` holds context for.
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     fn dspark_held(e: &Engine) -> (usize, usize) {
         match e.drafters.as_slice() {
             [drafter @ Drafter::Dspark(net, _), ..] => {
@@ -4496,6 +4723,10 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     fn ds41() -> crate::provider::local::model::tiny::TinyModel {
         use crate::provider::local::model::tiny::{TinyDeepseek41, write_deepseek41};
         write_deepseek41(&TinyDeepseek41 {
@@ -4505,6 +4736,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     fn dspark_drafter_leaves_greedy_output_unchanged() {
         use crate::provider::local::model::tiny::{TinyDspark, write_tiny_dspark};
         let model = ds41();
@@ -4544,6 +4779,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     fn dspark_drafter_respects_max_tokens_and_the_context_limit() {
         use crate::provider::local::model::tiny::{TinyDspark, write_tiny_dspark};
         let model = ds41();
@@ -4566,6 +4805,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     fn dspark_warm_prefix_reuse_equals_cold() {
         use crate::provider::local::model::tiny::{TinyDspark, write_tiny_dspark};
         let model = ds41();
@@ -4583,6 +4826,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     fn dspark_drafter_recovers_from_a_failed_request() {
         use crate::provider::local::model::tiny::{TinyDspark, write_tiny_dspark};
         let model = ds41();
@@ -4600,6 +4847,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     fn dspark_drafter_with_sampling_is_reproducible_for_a_seed() {
         use crate::provider::local::model::tiny::{TinyDspark, write_tiny_dspark};
         let model = ds41();
@@ -4623,6 +4874,10 @@ mod tests {
     /// The measured cost model and governor price the block drafter per round
     /// like DFlash's: the output is still plain greedy's.
     #[test]
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     fn dspark_drafter_with_the_measured_cost_model_matches_plain() {
         use crate::provider::local::model::tiny::{TinyDspark, write_tiny_dspark};
         let model = ds41();
@@ -4644,8 +4899,12 @@ mod tests {
     /// A DSpark file is a `dflash` file, told apart by its stream count, and
     /// observes every position like a DFlash one.
     #[test]
+    #[cfg(all(
+        feature = "provider-local-drafters",
+        feature = "provider-local-deepseek41"
+    ))]
     fn a_dspark_file_is_recognised_by_its_hyper_connections() {
-        use crate::provider::local::model::cpu::dspark::is_dspark;
+        use crate::provider::local::model::cpu::dflash::is_dspark;
         use crate::provider::local::model::tiny::{TinyDspark, write_tiny_dspark};
         let dspark = write_tiny_dspark(&TinyDspark::default());
         let content = gguf::Content::open(&dspark.path).unwrap();
@@ -4662,6 +4921,7 @@ mod tests {
     /// tiny GGUFs carry no tokenizer, so what is checked is everything `open`
     /// does before it.)
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn a_dflash_file_is_dispatched_by_its_architecture() {
         let config = LocalModelConfig {
             context_length: Some(32),
@@ -4710,6 +4970,7 @@ mod tests {
 
     /// The committed pair count and latent K/V rows of the EAGLE drafter of
     /// `e`: what the drafter has taken into its cache, not what it holds back.
+    #[cfg(feature = "provider-local-drafters")]
     fn eagle_cache(e: &Engine) -> (usize, Vec<Vec<f32>>) {
         match e.drafters.as_slice() {
             [Drafter::Eagle(head, _), ..] => (head.len(), head.kv_prefix()),
@@ -4718,11 +4979,13 @@ mod tests {
     }
 
     /// Rows the drafter of `e` holds back.
+    #[cfg(feature = "provider-local-drafters")]
     fn pending(e: &Engine) -> usize {
         e.drafters[0].pending()
     }
 
     /// Make the drafter of `e` take the rows it holds back into its cache.
+    #[cfg(feature = "provider-local-drafters")]
     fn catch_up(e: &mut Engine) {
         let drafter = &mut e.drafters[0];
         drafter.catch_up(&e.model).unwrap();
@@ -4733,6 +4996,7 @@ mod tests {
     /// would, bit for bit, whatever the chunking and the cap that forces a
     /// pass early; the held rows follow truncation, replay and reset.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn eagle_deferred_rows_catch_up_to_the_eager_cache() {
         use crate::provider::local::model::tiny::{Lcg, N_EMBD};
         let (model, eagle) = (mistral4(128), eagle());
@@ -4844,6 +5108,7 @@ mod tests {
     }
 
     /// The committed pairs and K/V rows of the in-trunk head of `e`.
+    #[cfg(feature = "provider-local-drafters")]
     fn head_cache(e: &Engine) -> (usize, Vec<Vec<f32>>) {
         match e.drafters.as_slice() {
             [Drafter::InTrunk(head, _), ..] => (head.len(), head.kv_prefix()),
@@ -4853,6 +5118,7 @@ mod tests {
 
     /// The positions the DFlash drafter of `e` holds context for (`hi`) and
     /// its whole ring: the first held position and every K and V row.
+    #[cfg(feature = "provider-local-drafters")]
     fn dflash_cache(e: &Engine) -> (usize, Vec<Vec<f32>>) {
         match e.drafters.as_slice() {
             [Drafter::Dflash(net, _), ..] => {
@@ -4866,6 +5132,7 @@ mod tests {
     }
 
     /// A drafter with a per-token upkeep, as the lazy-upkeep test drives it.
+    #[cfg(feature = "provider-local-drafters")]
     struct Upkeep<'a> {
         name: &'static str,
         /// An engine over the same target that never drafts.
@@ -4887,6 +5154,7 @@ mod tests {
     /// round that drafts takes them in one pass. A following request that
     /// replays the cached ids starts from the rows still held.
     #[test]
+    #[cfg(feature = "provider-local-drafters")]
     fn plain_rounds_defer_the_upkeep_and_the_next_draft_catches_up() {
         let (mistral, eagle) = (mistral4(128), eagle());
         let qwen = hybrid(TinyQwen35::default());
@@ -4936,6 +5204,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "provider-local-drafters")]
     fn lazy_upkeep_is_exact(case: &Upkeep<'_>) {
         let name = case.name;
         let prompt = long_prompt(20);
@@ -5042,6 +5311,7 @@ mod tests {
     /// Export the prefix of `prompt` (from `from`) out of `p`: the lease, every
     /// frame the peer reads (the rows, the snapshot of a hybrid model, the
     /// end) and the receiver whose drop ends the lease.
+    #[cfg(feature = "provider-local-distributed")]
     fn export_frames(
         p: &mut Engine,
         prompt: &[u32],
@@ -5085,6 +5355,7 @@ mod tests {
     /// Engine D imports what engine P exports for `prompt` and then serves
     /// the prompt: it reads the whole imported prefix, re-exports exactly the
     /// rows it took in, and replies what a fresh engine replies.
+    #[cfg(feature = "provider-local-distributed")]
     fn imported_prefix_equals_local_prefill(
         name: &str,
         model: &crate::provider::local::model::tiny::TinyModel,
@@ -5140,7 +5411,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn an_imported_prefix_decodes_like_a_local_prefill() {
+        #[cfg(feature = "provider-local-deepseek41")]
         use crate::provider::local::model::tiny::{TinyDeepseek41, write_deepseek41};
         for spec in TinySpec::all() {
             let name = spec.arch;
@@ -5153,20 +5426,27 @@ mod tests {
         imported_prefix_equals_local_prefill("gemma4", &write_tiny_model(), 32, 28);
         imported_prefix_equals_local_prefill("qwen35", &hybrid_model(), 128, 100);
         imported_prefix_equals_local_prefill("mistral4", &mistral4(128), 128, 100);
-        let ds41 = write_deepseek41(&TinyDeepseek41 {
-            meta: vec![("context_length".into(), gguf::Value::U32(128))],
-            ..TinyDeepseek41::default()
-        });
-        imported_prefix_equals_local_prefill("deepseek41", &ds41, 128, 100);
-        let qwen4 = crate::provider::local::model::tiny::write_qwen4(
-            &crate::provider::local::model::tiny::TinyQwen4::default(),
-        );
-        imported_prefix_equals_local_prefill("qwen4exp", &qwen4, 96, 80);
+        #[cfg(feature = "provider-local-deepseek41")]
+        {
+            let ds41 = write_deepseek41(&TinyDeepseek41 {
+                meta: vec![("context_length".into(), gguf::Value::U32(128))],
+                ..TinyDeepseek41::default()
+            });
+            imported_prefix_equals_local_prefill("deepseek41", &ds41, 128, 100);
+        }
+        #[cfg(feature = "provider-local-qwen4")]
+        {
+            let qwen4 = crate::provider::local::model::tiny::write_qwen4(
+                &crate::provider::local::model::tiny::TinyQwen4::default(),
+            );
+            imported_prefix_equals_local_prefill("qwen4exp", &qwen4, 96, 80);
+        }
     }
 
     /// A second import carries only what the first left: `from` is what the
     /// store holds, and the prefix ends where the whole prompt's does.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn an_import_starts_after_the_prefix_the_store_holds() {
         let model = write_spec(&TinySpec {
             context: 160,
@@ -5200,6 +5480,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn an_export_is_refused_when_it_cannot_run() {
         use tokio::sync::oneshot;
         let model = write_spec(&TinySpec {
@@ -5242,6 +5523,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_bad_frame_ends_an_import_and_gives_its_blocks_back() {
         use crate::provider::local::kvframe;
         let model = write_spec(&TinySpec {
@@ -5291,6 +5573,7 @@ mod tests {
     /// begin reaps what nobody waits for first, so a peer that gives up and
     /// starts again is not refused for the engine thread being behind.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_dropped_handle_gives_back_its_room_before_the_next_transfer_begins() {
         use tokio::sync::oneshot;
         let model = write_spec(&TinySpec {
@@ -5334,6 +5617,7 @@ mod tests {
     /// The fingerprint follows the file and the cache layout: the same file
     /// twice gives the same value, another model or a changed layout another.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn the_fingerprint_follows_the_file_and_the_cache_layout() {
         let fingerprint =
             |model: &crate::provider::local::model::tiny::TinyModel,
@@ -5376,6 +5660,7 @@ mod tests {
     /// A snapshot that does not fit the model fails a hybrid model's import
     /// when it arrives: nothing is filed, and the blocks are given back.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_snapshot_that_does_not_fit_fails_the_import() {
         use crate::provider::local::kvframe;
         use crate::provider::local::model::transfer::DeltaRows;
@@ -5438,6 +5723,7 @@ mod tests {
 
     /// The handles on the loopback transports of a chain engine, one per
     /// remote stage.
+    #[cfg(feature = "provider-local-distributed")]
     #[derive(Default)]
     struct Links {
         ops: Vec<Arc<std::sync::Mutex<Vec<u8>>>>,
@@ -5455,6 +5741,7 @@ mod tests {
     /// A chain engine over `file` whose remote stages hold the layers up to
     /// each of `bounds` in turn (a worker engine of this process behind
     /// each), and the layers after the last here.
+    #[cfg(feature = "provider-local-distributed")]
     fn chain_over(
         file: &crate::provider::local::model::tiny::TinyModel,
         context: usize,
@@ -5469,6 +5756,7 @@ mod tests {
     }
 
     /// [`chain_over`] with every stage's carries in `dtype`.
+    #[cfg(feature = "provider-local-distributed")]
     fn chain_over_as(
         file: &crate::provider::local::model::tiny::TinyModel,
         context: usize,
@@ -5507,6 +5795,7 @@ mod tests {
     }
 
     /// The layer count and the legal stage boundaries of `file`.
+    #[cfg(feature = "provider-local-distributed")]
     fn cuts_of(file: &crate::provider::local::model::tiny::TinyModel) -> (usize, Vec<usize>) {
         let content = gguf::Content::open(&file.path).unwrap();
         let hp = crate::provider::local::model::read_hparams(&content).unwrap();
@@ -5519,6 +5808,7 @@ mod tests {
     /// A chain over `bounds` answers as the whole model does, for every
     /// prompt of `prompts`, in the same order: the same text, the same usage
     /// and cache hits.
+    #[cfg(feature = "provider-local-distributed")]
     fn chain_equals_whole(
         what: &str,
         file: &crate::provider::local::model::tiny::TinyModel,
@@ -5532,6 +5822,7 @@ mod tests {
     /// [`chain_equals_whole`], with `lose_replies`: the transports lose the
     /// first answer of every call after the load (the worker ran the frame
     /// and the answer never came back) and send the frame again.
+    #[cfg(feature = "provider-local-distributed")]
     fn chain_equals_whole_with(
         what: &str,
         file: &crate::provider::local::model::tiny::TinyModel,
@@ -5574,6 +5865,7 @@ mod tests {
     /// hyper-connection DeepSeek-V4.1 (whose compressor state a second run
     /// of a pass would refuse at an odd position).
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_lost_answer_leaves_the_chain_equal_to_the_whole_model() {
         let llama = write_spec(&TinySpec {
             context: 96,
@@ -5603,20 +5895,26 @@ mod tests {
         let prompts = [first, second, extended];
         chain_equals_whole_with("qwen35", &qwen, 128, &[cuts[0]], &prompts, true);
 
-        let deepseek = write_deepseek41(&TinyDeepseek41::default());
-        let (_, cuts) = cuts_of(&deepseek);
-        let prompts = [long_prompt(70), long_prompt(70)];
-        for &cut in &cuts {
-            chain_equals_whole_with("deepseek41", &deepseek, 96, &[cut], &prompts, true);
+        #[cfg(feature = "provider-local-deepseek41")]
+        {
+            let deepseek = write_deepseek41(&TinyDeepseek41::default());
+            let (_, cuts) = cuts_of(&deepseek);
+            let prompts = [long_prompt(70), long_prompt(70)];
+            for &cut in &cuts {
+                chain_equals_whole_with("deepseek41", &deepseek, 96, &[cut], &prompts, true);
+            }
         }
 
-        let qwen4 = crate::provider::local::model::tiny::write_qwen4(
-            &crate::provider::local::model::tiny::TinyQwen4::default(),
-        );
-        let (_, cuts) = cuts_of(&qwen4);
-        let prompts = [long_prompt(40), long_prompt(40), long_prompt(33)];
-        for &cut in &cuts {
-            chain_equals_whole_with("qwen4exp", &qwen4, 96, &[cut], &prompts, true);
+        #[cfg(feature = "provider-local-qwen4")]
+        {
+            let qwen4 = crate::provider::local::model::tiny::write_qwen4(
+                &crate::provider::local::model::tiny::TinyQwen4::default(),
+            );
+            let (_, cuts) = cuts_of(&qwen4);
+            let prompts = [long_prompt(40), long_prompt(40), long_prompt(33)];
+            for &cut in &cuts {
+                chain_equals_whole_with("qwen4exp", &qwen4, 96, &[cut], &prompts, true);
+            }
         }
     }
 
@@ -5627,9 +5925,11 @@ mod tests {
     /// 40-token prompt: 7 calls for 5 steps; DeepSeek-V4.1, 70 tokens: 12
     /// calls for 8 steps).
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_step_costs_one_call_per_stage() {
         use stageframe::{OP_FORWARD, OP_OPEN};
         let qwen = hybrid_model();
+        #[cfg(feature = "provider-local-deepseek41")]
         let deepseek = write_deepseek41(&TinyDeepseek41::default());
         let mut first = long_prompt(40);
         first[19] = 3;
@@ -5639,6 +5939,7 @@ mod tests {
         extended.extend([15, 14, 13]);
         for (what, model, context, prompts) in [
             ("qwen35", &qwen, 128, vec![first, second, extended]),
+            #[cfg(feature = "provider-local-deepseek41")]
             (
                 "deepseek41",
                 &deepseek,
@@ -5694,6 +5995,7 @@ mod tests {
     /// a repeat succeed everywhere. A call no newer than the last, or
     /// numbered 0, is refused.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_worker_answers_a_repeated_call_from_memory() {
         use stageframe::{Call, decode, forward_frame};
         let llama = write_spec(&TinySpec {
@@ -5701,10 +6003,12 @@ mod tests {
             ..TinySpec::llama()
         });
         let hybrid = hybrid_model();
+        #[cfg(feature = "provider-local-deepseek41")]
         let deepseek = write_deepseek41(&TinyDeepseek41::default());
         for (what, model, context) in [
             ("llama", &llama, 96),
             ("qwen35", &hybrid, 128),
+            #[cfg(feature = "provider-local-deepseek41")]
             ("deepseek41", &deepseek, 96),
         ] {
             let (_, cuts) = cuts_of(model);
@@ -5757,6 +6061,7 @@ mod tests {
     /// transport saw, with the bytes both ways and the compute time, and
     /// the model without remote stages counts none.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_chain_counts_the_calls_of_each_remote_stage() {
         let llama = write_spec(&TinySpec {
             context: 96,
@@ -5789,6 +6094,7 @@ mod tests {
     /// in it), and for a hybrid model the snapshots and restores that ride
     /// in the frames still work across turns.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_chain_over_reduced_carries_runs_in_fewer_bytes() {
         use crate::provider::local::CarryDtype;
         let llama = write_spec(&TinySpec {
@@ -5824,6 +6130,10 @@ mod tests {
 
     /// `spec` over a chain drafting with `open`, `k` tokens a round, the
     /// governor and cost model forced to always draft.
+    #[cfg(all(
+        feature = "provider-local-distributed",
+        feature = "provider-local-drafters"
+    ))]
     fn chain_drafting(
         file: &crate::provider::local::model::tiny::TinyModel,
         drafter_file: &crate::provider::local::model::tiny::TinyModel,
@@ -5848,6 +6158,10 @@ mod tests {
     /// pass crosses the network for `k + 1` rows, and the reply is plain
     /// greedy decoding's, with and without lost answers.
     #[test]
+    #[cfg(all(
+        feature = "provider-local-distributed",
+        feature = "provider-local-drafters"
+    ))]
     fn speculation_on_a_chain_equals_plain_greedy() {
         use crate::provider::local::model::tiny::{TinyQwen35, write_qwen35};
         let mistral = mistral4(32);
@@ -5864,6 +6178,7 @@ mod tests {
             &[2, 12, 10, 14, 13, 11, 9, 15, 10, 12, 14, 11],
         ];
         let hybrid = write_qwen35(&TinyQwen35::default());
+        #[cfg(feature = "provider-local-qwen4")]
         let qwen4 = crate::provider::local::model::tiny::write_qwen4(
             &crate::provider::local::model::tiny::TinyQwen4::default(),
         );
@@ -5872,16 +6187,20 @@ mod tests {
             "in-trunk",
             "in-trunk hybrid",
             "in-trunk hybrid, 2 workers",
+            #[cfg(feature = "provider-local-qwen4")]
             "in-trunk qwen4",
+            #[cfg(feature = "provider-local-qwen4")]
             "in-trunk qwen4, 2 workers",
         ] {
             let (file, drafter_file, workers) = match what {
                 "eagle" => (&mistral, &eagle_file, 1),
                 "in-trunk" => (&attention, &attention, 1),
                 "in-trunk hybrid" => (&hybrid, &hybrid, 1),
-                "in-trunk hybrid, 2 workers" => (&hybrid, &hybrid, 2),
+                #[cfg(feature = "provider-local-qwen4")]
                 "in-trunk qwen4" => (&qwen4, &qwen4, 1),
-                _ => (&qwen4, &qwen4, 2),
+                #[cfg(feature = "provider-local-qwen4")]
+                "in-trunk qwen4, 2 workers" => (&qwen4, &qwen4, 2),
+                _ => (&hybrid, &hybrid, 2),
             };
             let (_, cuts) = cuts_of(file);
             let bounds = &cuts[..workers];
@@ -5966,6 +6285,10 @@ mod tests {
     /// workers also lose a pending rewind), and the next request is plain
     /// greedy decoding's.
     #[test]
+    #[cfg(all(
+        feature = "provider-local-distributed",
+        feature = "provider-local-drafters"
+    ))]
     fn a_failure_in_a_speculative_round_fails_one_request() {
         use crate::provider::local::model::tiny::{TinyQwen35, write_qwen35};
         let (mistral, eagle_file) = (mistral4(32), eagle());
@@ -6020,6 +6343,10 @@ mod tests {
     /// and the block drafters, which read the hidden rows of layers a stage
     /// call does not return.
     #[test]
+    #[cfg(all(
+        feature = "provider-local-distributed",
+        feature = "provider-local-drafters"
+    ))]
     fn a_chain_refuses_the_drafters_it_cannot_serve() {
         use crate::provider::local::model::tiny::{TinyQwen35, write_qwen35};
         let hybrid = write_qwen35(&TinyQwen35::default());
@@ -6065,12 +6392,14 @@ mod tests {
     }
 
     /// The token at position `i` of the rollback tests.
+    #[cfg(feature = "provider-local-distributed")]
     fn rollback_token(i: usize) -> u32 {
         ((i * 5 + 3) % 14 + 1) as u32
     }
 
     /// One forward call of slot 0 over `ids` from position `start` (its history
     /// is the tokens before it); the last row's logits when it wants any.
+    #[cfg(feature = "provider-local-distributed")]
     fn rollback_step(
         e: &mut Engine,
         pools: &mut crate::provider::local::model::paged::KvPools,
@@ -6104,6 +6433,7 @@ mod tests {
     /// `rewind` on the engine's model with `keeps`, in order, and finish with
     /// one call from the last position kept: its logits, and what each rewind
     /// returned.
+    #[cfg(feature = "provider-local-distributed")]
     fn rollback_run(e: &mut Engine, keeps: &[usize]) -> (Vec<f32>, Vec<usize>) {
         use crate::provider::local::model::paged::KvPools;
         use crate::provider::local::model::{StateSlot, Want};
@@ -6129,7 +6459,9 @@ mod tests {
     /// one worker, two, and a coordinator that holds only an attention layer
     /// of a hybrid model (or only layers with no compressor of a hyper one).
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_chain_rolls_back_a_verification_round_like_the_whole_model() {
+        #[cfg(feature = "provider-local-deepseek41")]
         use crate::provider::local::model::tiny::{TinyDeepseek41, write_deepseek41};
         let qwen = hybrid_model();
         // Four layers, the last of them full attention: a coordinator cut at 3
@@ -6139,14 +6471,18 @@ mod tests {
             interval: 4,
             ..TinyQwen35::default()
         });
+        #[cfg(feature = "provider-local-deepseek41")]
         let hyper = write_deepseek41(&TinyDeepseek41::default());
+        #[cfg(feature = "provider-local-qwen4")]
         let qwen4 = crate::provider::local::model::tiny::write_qwen4(
             &crate::provider::local::model::tiny::TinyQwen4::default(),
         );
         for (what, file, context) in [
             ("qwen35", &qwen, 128),
             ("qwen35, attention last", &attention_last, 128),
+            #[cfg(feature = "provider-local-deepseek41")]
             ("deepseek41", &hyper, 32),
+            #[cfg(feature = "provider-local-qwen4")]
             ("qwen4exp", &qwen4, 96),
         ] {
             let (_, cuts) = cuts_of(file);
@@ -6179,6 +6515,10 @@ mod tests {
     /// reset, as the whole model does: the state of a half-pooled pair is
     /// gone. Stages without a compressor layer go anywhere.
     #[test]
+    #[cfg(all(
+        feature = "provider-local-distributed",
+        feature = "provider-local-deepseek41"
+    ))]
     fn a_second_rewind_to_an_odd_position_below_the_call_resets() {
         use crate::provider::local::model::tiny::{TinyDeepseek41, write_deepseek41};
         let hyper = write_deepseek41(&TinyDeepseek41::default());
@@ -6199,6 +6539,7 @@ mod tests {
     /// restores the recurrent state from snapshots the workers took) and the
     /// hyper-connection DeepSeek-V4.1.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_chain_over_loopback_stages_equals_the_whole_model() {
         let llama = write_spec(&TinySpec {
             context: 96,
@@ -6219,7 +6560,9 @@ mod tests {
         for &cut in &cuts {
             chain_equals_whole("gemma4", &gemma, 32, &[cut], &prompts);
         }
+        #[cfg(feature = "provider-local-drafters")]
         let drafter = write_tiny_drafter();
+        #[cfg(feature = "provider-local-drafters")]
         for k in [1usize, 4] {
             let (n, cuts) = cuts_of(&gemma);
             // The assistant reads the K/V of the last sliding and the last
@@ -6279,21 +6622,27 @@ mod tests {
         assert!(chain.snapshots.len() > 0, "the chain kept snapshots");
 
         // DeepSeek-V4.1: hyper-connection streams cross the cut.
-        let deepseek = write_deepseek41(&TinyDeepseek41::default());
-        let (_, cuts) = cuts_of(&deepseek);
-        let prompts = [long_prompt(70), long_prompt(70)];
-        for &cut in &cuts {
-            chain_equals_whole("deepseek41", &deepseek, 96, &[cut], &prompts);
+        #[cfg(feature = "provider-local-deepseek41")]
+        {
+            let deepseek = write_deepseek41(&TinyDeepseek41::default());
+            let (_, cuts) = cuts_of(&deepseek);
+            let prompts = [long_prompt(70), long_prompt(70)];
+            for &cut in &cuts {
+                chain_equals_whole("deepseek41", &deepseek, 96, &[cut], &prompts);
+            }
         }
 
         // Qwen4: gated streams, the n-gram history and the index rows.
-        let qwen4 = crate::provider::local::model::tiny::write_qwen4(
-            &crate::provider::local::model::tiny::TinyQwen4::default(),
-        );
-        let (_, cuts) = cuts_of(&qwen4);
-        let prompts = [long_prompt(40), long_prompt(40), long_prompt(33)];
-        for &cut in &cuts {
-            chain_equals_whole("qwen4exp", &qwen4, 96, &[cut], &prompts);
+        #[cfg(feature = "provider-local-qwen4")]
+        {
+            let qwen4 = crate::provider::local::model::tiny::write_qwen4(
+                &crate::provider::local::model::tiny::TinyQwen4::default(),
+            );
+            let (_, cuts) = cuts_of(&qwen4);
+            let prompts = [long_prompt(40), long_prompt(40), long_prompt(33)];
+            for &cut in &cuts {
+                chain_equals_whole("qwen4exp", &qwen4, 96, &[cut], &prompts);
+            }
         }
     }
 
@@ -6302,6 +6651,7 @@ mod tests {
     /// the next request finds the stages opened again under a new session and
     /// answers as a fresh engine does.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_failed_stage_fails_the_step_and_the_next_request_reopens() {
         use stageframe::{OP_FORWARD, OP_OPEN};
         for model in [
@@ -6382,6 +6732,7 @@ mod tests {
     /// the worker's configuration error; the next request opens the stages
     /// again and answers as a fresh engine does.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_worker_that_restarts_under_a_request_fails_it_as_a_provider_error() {
         use stageframe::OP_OPEN;
         for model in [
@@ -6447,6 +6798,7 @@ mod tests {
     /// worker's: only the calls of an open session turn a mismatch into a
     /// restart.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_worker_that_does_not_match_fails_the_load_as_a_configuration_error() {
         use super::testing::{Loopback, stage_worker, tiny_sizing};
         use crate::provider::local::model::chain::StageTransport;
@@ -6483,6 +6835,7 @@ mod tests {
     }
 
     /// An `open` frame for the worker `e` that matches it, to alter.
+    #[cfg(feature = "provider-local-distributed")]
     fn open_for(e: &Engine, first: usize, end: usize) -> stageframe::Open {
         stageframe::Open {
             fingerprint: e.fingerprint,
@@ -6501,6 +6854,7 @@ mod tests {
     /// layers and sized its pools as it did, names each difference, and
     /// serves nobody but the session it opened.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_stage_worker_checks_the_caller_and_the_session() {
         use crate::provider::local::model::Want;
         use crate::provider::local::model::cpu::Hidden;
@@ -6645,6 +6999,7 @@ mod tests {
     /// would hold the head, remote stages that leave no layer, and drafter
     /// files that cannot pair with a chain.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn stage_configuration_is_checked_against_the_model() {
         use crate::provider::local::{RemoteStage, StageRange};
         let hp_of = |file: &crate::provider::local::model::tiny::TinyModel| {
@@ -6689,33 +7044,40 @@ mod tests {
         // where the workers' rollback is known); the block drafters read the
         // hidden rows of several layers, which a stage call does not return.
         check(&llama, remotes(&[1]), "mistral4-eagle").unwrap();
-        let m = message(check(&llama, remotes(&[1]), "dflash"));
-        assert!(
-            m.contains("the dflash drafter reads the hidden rows of several layers of the target")
-                && m.contains("cannot be combined with `remote_stage`"),
-            "{m}"
-        );
+        #[cfg(feature = "provider-local-drafters")]
+        {
+            let m = message(check(&llama, remotes(&[1]), "dflash"));
+            assert!(
+                m.contains(
+                    "the dflash drafter reads the hidden rows of several layers of the target"
+                ) && m.contains("cannot be combined with `remote_stage`"),
+                "{m}"
+            );
+        }
 
         // A boundary inside the compressed attention's reach is no cut.
-        let ds = hp_of(&write_deepseek41(&TinyDeepseek41::default()));
-        let legal = crate::provider::local::model::split::legal_cuts(&ds);
-        let bad = (1..ds.n_layer)
-            .find(|b| !legal.contains(b))
-            .expect("an illegal cut");
-        let m = message(check(&ds, remotes(&[bad]), ""));
-        assert!(
-            m.contains(&format!(
-                "a stage boundary at layer {bad} cuts `deepseek41`"
-            )),
-            "{m}"
-        );
-        assert!(m.contains("legal boundaries: "), "{m}");
-        let m = message(check(&ds, stage(0, bad), ""));
-        assert!(
-            m.contains(&format!("a stage boundary at layer {bad}")),
-            "{m}"
-        );
-        check(&ds, remotes(&[legal[0]]), "").unwrap();
+        #[cfg(feature = "provider-local-deepseek41")]
+        {
+            let ds = hp_of(&write_deepseek41(&TinyDeepseek41::default()));
+            let legal = crate::provider::local::model::split::legal_cuts(&ds);
+            let bad = (1..ds.n_layer)
+                .find(|b| !legal.contains(b))
+                .expect("an illegal cut");
+            let m = message(check(&ds, remotes(&[bad]), ""));
+            assert!(
+                m.contains(&format!(
+                    "a stage boundary at layer {bad} cuts `deepseek41`"
+                )),
+                "{m}"
+            );
+            assert!(m.contains("legal boundaries: "), "{m}");
+            let m = message(check(&ds, stage(0, bad), ""));
+            assert!(
+                m.contains(&format!("a stage boundary at layer {bad}")),
+                "{m}"
+            );
+            check(&ds, remotes(&[legal[0]]), "").unwrap();
+        }
     }
 
     /// A worker opens for a coordinator whose `max_sequences`, `kv_tokens`
@@ -6733,6 +7095,7 @@ mod tests {
         let models = [
             ("llama", hp_of(&write_spec(&TinySpec::llama()))),
             ("gemma4", hp_of(&write_tiny_model())),
+            #[cfg(feature = "provider-local-deepseek41")]
             (
                 "deepseek41",
                 hp_of(&write_deepseek41(&TinyDeepseek41::default())),
@@ -6768,6 +7131,7 @@ mod tests {
     /// it answers as the whole model; one that holds less is refused with
     /// the key to change.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn a_worker_must_hold_at_least_what_the_coordinator_does() {
         use super::testing::{Loopback, stage_worker_sized, try_chain_engine};
         use crate::provider::local::model::chain::StageTransport;
@@ -6865,6 +7229,7 @@ mod tests {
     /// the worker refused the open), open each other, and answer as the
     /// whole model.
     #[test]
+    #[cfg(feature = "provider-local-distributed")]
     fn default_batching_opens_a_chain_across_devices() {
         use super::testing::{Loopback, stage_worker_sized, try_chain_engine};
         use crate::provider::local::model::chain::StageTransport;

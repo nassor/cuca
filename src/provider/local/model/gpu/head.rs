@@ -55,6 +55,7 @@ use super::super::paged::{BlockTable, KvLayout};
 use super::super::split::LayerRange;
 use super::super::tp::Tp;
 use super::draft_rows::{DraftScorer, DraftState};
+#[cfg(feature = "provider-local-qwen4")]
 use super::gated::GSite;
 use super::{
     GEMV_ROWS, GpuTransformer, KvLayers, Mixer, PassKv, PassSeq, Weight, WeightReader, Weights,
@@ -73,6 +74,7 @@ enum HeadOut {
     Rms(Tensor<1>),
     /// `nextn.hc_head_*`: the stream to the row the LM head reads (a
     /// gated-residual head).
+    #[cfg(feature = "provider-local-qwen4")]
     Gated(GSite),
 }
 
@@ -145,7 +147,11 @@ impl GpuNextnHead {
     /// The trunk rows the head reads when they are not the final-norm rows:
     /// the residual stream of a gated-residual model.
     pub(crate) fn features(&self) -> Option<Hidden> {
-        matches!(self.w.out, HeadOut::Gated(_)).then_some(Hidden::Residual)
+        #[cfg(feature = "provider-local-qwen4")]
+        let gated = matches!(self.w.out, HeadOut::Gated(_));
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let gated = false;
+        gated.then_some(Hidden::Residual)
     }
 
     fn cache_mut(&mut self) -> &mut HeadCache {
@@ -211,7 +217,11 @@ impl GpuTransformer {
         let layout = LayerLayout::read(hp, il, spec, content)?;
         let mut reader = WeightReader::open(content, &device, None);
         let block = load_layer(&mut reader, hp, Tp::SOLO, il, spec, &layout, None)?;
-        if !matches!(block.mixer, Mixer::Attention(_)) || block.gated.is_some() != gated {
+        #[cfg(feature = "provider-local-qwen4")]
+        let block_gated = block.gated.is_some();
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let block_gated = false;
+        if !matches!(block.mixer, Mixer::Attention(_)) || block_gated != gated {
             return Err(err(if gated {
                 "the multi-token-prediction block must be a gated attention block"
             } else {
@@ -222,6 +232,7 @@ impl GpuTransformer {
         let eh_proj = reader.matrix(&blk(name::NEXTN_EH_PROJ), n_embd, 2 * n_embd)?;
         let enorm = reader.vector(&blk(name::NEXTN_ENORM), n_embd)?;
         let hnorm = reader.vector(&blk(name::NEXTN_HNORM), width)?;
+        #[cfg(feature = "provider-local-qwen4")]
         let out = if gated {
             HeadOut::Gated(super::gated::load_head_site(
                 &mut reader,
@@ -235,6 +246,8 @@ impl GpuTransformer {
         } else {
             HeadOut::Rms(reader.vector(&blk(name::NEXTN_SHARED_HEAD_NORM), n_embd)?)
         };
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let out = HeadOut::Rms(reader.vector(&blk(name::NEXTN_SHARED_HEAD_NORM), n_embd)?);
 
         let scorer = w0.draft_scorer(&mut reader, content, vocab)?;
 
@@ -264,6 +277,7 @@ impl GpuTransformer {
                 end: 1,
                 head: None,
                 ropes: w0.ropes.clone(),
+                #[cfg(feature = "provider-local-deepseek41")]
                 hyper: None,
                 table: None,
             },
@@ -359,6 +373,7 @@ impl GpuTransformer {
         let cache = &mut *cache;
         let added = DraftScorer::take_round(&mut cache.draft);
         let m = &w.model;
+        #[cfg(feature = "provider-local-qwen4")]
         let lw = &m.layers[0];
         let mut h = self.upload(hidden, [1, w.width]);
         let mut token = first;
@@ -387,6 +402,7 @@ impl GpuTransformer {
                 }],
             )?;
             let (next_h, normed) = match &w.out {
+                #[cfg(feature = "provider-local-qwen4")]
                 HeadOut::Gated(site) => {
                     let (g, gs) = match (lw.gated.as_deref(), m.hp.gated) {
                         (Some(g), Some(gs)) => (g, gs),
@@ -461,11 +477,14 @@ impl GpuTransformer {
             return Err(err("the head block is not an attention block"));
         };
         let t = x.dims()[0];
+        #[cfg(feature = "provider-local-qwen4")]
         let h = match (lw.gated.as_deref(), m.hp.gated) {
             (Some(g), Some(gs)) => g.attn_input(x, gs, m.hp.eps),
             (Some(_), None) => return Err(err("gated sites without a gated residual spec")),
             (None, _) => m.attn_input(0, &x),
         };
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let h = m.attn_input(0, &x);
         let pass = m.pass(
             None,
             &[PassSeq {

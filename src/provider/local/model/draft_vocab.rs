@@ -13,7 +13,7 @@
 //! was made for, and a model with another vocabulary refuses it.
 //!
 //! The list shipped for Qwen 4 (`qwen4exp`, 248,320 ids:
-//! [`QWEN4_LIST`], 40,282 base and 65,774 added ids) is Basalt's
+//! `QWEN4_LIST`, 40,282 base and 65,774 added ids) is Basalt's
 //! `data/draft-vocab/qwen4-mtp.txt` (<https://github.com/jesdga95/basalt>,
 //! commit `f88eaab`), copied unchanged under the MIT License: see
 //! `draft_vocab/LICENSE-basalt`. Its header describes how the ids were
@@ -33,6 +33,7 @@ use crate::error::CucaError;
 use crate::provider::local::DraftVocab;
 
 /// The draft vocabulary list shipped for Qwen 4; see the [module docs](self).
+#[cfg(feature = "provider-local-qwen4")]
 pub(crate) const QWEN4_LIST: &str = include_str!("draft_vocab/qwen4-mtp.txt");
 
 /// Token ids a draft step ranks by default ([`DraftVocab::Prefix`]): the
@@ -65,9 +66,15 @@ impl DraftList {
     pub(crate) fn resolve(vocab: &DraftVocab, n_vocab: usize) -> Result<Option<Self>, CucaError> {
         match vocab {
             DraftVocab::Prefix | DraftVocab::Full => Ok(None),
+            #[cfg(feature = "provider-local-qwen4")]
             DraftVocab::Qwen4 => {
                 Self::parse(QWEN4_LIST, n_vocab, "the Qwen 4 draft vocabulary").map(Some)
             }
+            #[cfg(not(feature = "provider-local-qwen4"))]
+            DraftVocab::Qwen4 => Err(crate::provider::local::feature_off(
+                "`draft_vocab \"qwen4\"`",
+                "provider-local-qwen4",
+            )),
             DraftVocab::File(path) => {
                 let text = std::fs::read_to_string(path).map_err(|e| CucaError::Io {
                     message: format!("draft vocabulary `{}`: {e}", path.display()),
@@ -255,6 +262,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "provider-local-qwen4")]
     fn the_shipped_list_parses_into_its_two_tiers() {
         let list = DraftList::parse(QWEN4_LIST, 248_320, "qwen4").unwrap();
         assert_eq!((list.base.len(), list.added.len()), (40_282, 65_774));

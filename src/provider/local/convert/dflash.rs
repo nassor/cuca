@@ -54,7 +54,8 @@ use super::hf::CheckpointDir;
 use super::safetensors::Shards;
 use super::tensors::{Body, Plan, Slice};
 use crate::error::CucaError;
-use crate::provider::local::model::cpu::dflash::{ARCH, check_metadata};
+use crate::provider::local::model::arch::DFLASH_ARCH;
+use crate::provider::local::model::cpu::dflash::check_metadata;
 use crate::provider::local::{DownloadProgressCallback, WeightQuant};
 
 const CLASSES: &[&str] = &[
@@ -213,7 +214,7 @@ pub(crate) fn check_architecture(config: &Json) -> Result<(), CucaError> {
         check_unsupported_dflash_keys(config, has_arch(config, DFLASH2))?;
         Ok(())
     } else {
-        super::arch::ConvArch::from_config(config).map(|_| ())
+        super::arch::ConvArch::from_config(config).and_then(super::arch::check_compiled)
     }
 }
 
@@ -726,11 +727,11 @@ impl Config {
                 u32::try_from(v).map_err(|_| cfg_err(format!("{key}: {v} does not fit u32")))?;
             Ok((key.to_string(), Value::U32(v)))
         };
-        let key = |k: &str| format!("{ARCH}.{k}");
+        let key = |k: &str| format!("{DFLASH_ARCH}.{k}");
         let mut kv = vec![
             (
                 "general.architecture".to_string(),
-                Value::String(ARCH.into()),
+                Value::String(DFLASH_ARCH.into()),
             ),
             ("general.type".to_string(), Value::String("model".into())),
             ("general.name".to_string(), Value::String(name.to_string())),
@@ -1516,6 +1517,7 @@ mod tests {
     /// The checkpoint name and shape of a DFlash 2 tensor of the GGUF layout
     /// (RadixArk's `DFlash2DraftModel` names): the convolutions' base
     /// kernels go back to `[2, 2, n_embd]`.
+    #[cfg(feature = "provider-local-qwen4")]
     fn dflash2_hf_name(gguf_name: &str, shape: &[usize]) -> (String, Vec<usize>) {
         let hf = |n: &str| (n.to_string(), shape.to_vec());
         match gguf_name {
@@ -1553,6 +1555,7 @@ mod tests {
     /// every value kept, and proposes on a tiny Qwen4 target from the
     /// target's own feature rows as the file it was made from does.
     #[test]
+    #[cfg(feature = "provider-local-qwen4")]
     fn a_dflash2_checkpoint_converts_and_drafts() {
         use crate::provider::local::model::tiny::{TinyDflash2, TinyQwen4, VOCAB, write_qwen4};
         let fixture = write_tiny_dflash(&TinyDflash {

@@ -93,7 +93,7 @@ Two optional extras sit around the request. Plugins watch every request and ever
 
 ### Run a model yourself
 
-`provider-local` runs a language model in Rust, on the CPU, a GPU or both. The model is a GGUF file, the single-file format llama.cpp made common, or a Hugging Face safetensors checkpoint that CUCA converts once to a cached GGUF. A model that is bigger than your GPU memory can still run: CUCA keeps some of it in RAM or on the SSD. See [Model files and downloads](@/local/model-sources.md) and [Fit a large model](@/local/placement.md).
+`provider-local` runs a language model in Rust, on the CPU, a GPU or both. The model is a GGUF file, the single-file format llama.cpp made common, or a Hugging Face safetensors checkpoint that CUCA converts once to a cached GGUF (this needs the `provider-local-convert` feature). A model that is bigger than your GPU memory can still run: CUCA keeps some of it in RAM or on the SSD. See [Model files and downloads](@/local/model-sources.md) and [Fit a large model](@/local/placement.md).
 
 The local engine has three modes:
 
@@ -167,7 +167,7 @@ A build with no `provider-*` feature stops with this message:
 CUCA requires one provider-* feature; enable the adapter for the backend you use.
 ```
 
-`server` turns on `provider-local`, so it builds alone. The feature grid is on [The feature matrix](@/reference/features.md).
+`server` turns on `provider-local-full`, so it builds alone. The feature grid is on [The feature matrix](@/reference/features.md).
 
 ## Where to go
 

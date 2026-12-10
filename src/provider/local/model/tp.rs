@@ -251,6 +251,7 @@ pub(super) struct Heads {
 
 impl Tp {
     /// The whole model on one device.
+    #[cfg(any(feature = "provider-local-drafters", test))]
     pub(super) const SOLO: Tp = Tp { world: 1, shard: 0 };
 
     /// Whether the model is split at all.
@@ -933,6 +934,7 @@ mod tests {
         );
         rejected(TinySpec::llama(), 2, "dense FFN width");
         rejected(TinySpec::olmo2(), 2, "full-width Q/K norm");
+        #[cfg(feature = "provider-local-deepseek41")]
         {
             let model = super::super::tiny::write_deepseek41(
                 &super::super::tiny::TinyDeepseek41::default(),
