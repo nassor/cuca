@@ -276,9 +276,12 @@ fn route(state: &BalancerState, body: Result<Bytes, BytesRejection>) -> Result<R
                     .param("model")
             }
             NoCandidate::UnknownModel(name) => ApiError::model_not_found(&name),
+            // The same words as `/health` when no upstream is healthy.
             NoCandidate::NoneHealthy => no_healthy(match peek.model.as_deref() {
-                Some(name) => format!("no healthy upstream serves the model `{name}`"),
-                None => "no healthy upstream".to_string(),
+                Some(name) if views.iter().any(|v| v.healthy) => {
+                    format!("no healthy upstream serves the model `{name}`")
+                }
+                _ => "no healthy upstream".to_string(),
             }),
         })?;
     Ok(Routed {

@@ -445,6 +445,65 @@ async fn model_errors_are_openai_errors() {
     assert_eq!(bad.status(), 400);
 }
 
+async fn error_of(r: reqwest::Response) -> (u16, Value) {
+    let status = r.status().as_u16();
+    (status, r.json::<Value>().await.unwrap()["error"].clone())
+}
+
+#[tokio::test]
+async fn a_chat_before_the_first_poll_is_a_503_like_health() {
+    // Accepts connections and never answers: the first poll waits for its
+    // one-second timeout.
+    let hole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let h = balancer(
+        &[format!("http://{}", hole.local_addr().unwrap())],
+        Options::default(),
+    )
+    .await;
+    let (status, error) = error_of(h.chat(body("m", "x")).await).await;
+    assert!(!h.state.warmed_up(), "answered before the first poll ended");
+    assert_eq!(status, 503);
+    assert_eq!(error["code"], "no_healthy_upstream");
+    assert_eq!(error["message"], "no healthy upstream");
+    assert_eq!(h.get("/health").await.status(), 503);
+}
+
+#[tokio::test]
+async fn an_unknown_model_is_a_404_only_while_an_upstream_is_healthy() {
+    // A server still loading: its first poll fails.
+    let (ua, a) = Mock::new("a", &["m"]).spawn().await;
+    a.healthy.store(false, Ordering::Relaxed);
+    let h = balancer(&[ua], Options::default()).await;
+    h.until("the first poll", BalancerState::warmed_up).await;
+    for model in ["m", "zzz"] {
+        let (status, error) = error_of(h.chat(body(model, "x")).await).await;
+        assert_eq!(
+            (status, &error["code"]),
+            (503, &json!("no_healthy_upstream"))
+        );
+    }
+
+    // Loaded: the model is routed, another one is not found.
+    a.healthy.store(true, Ordering::Relaxed);
+    h.until("healthy", |s| s.healthy_count() == 1).await;
+    assert_eq!(answered_by(h.chat(body("m", "x")).await).await, "a");
+    let (status, error) = error_of(h.chat(body("zzz", "x")).await).await;
+    assert_eq!((status, &error["code"]), (404, &json!("model_not_found")));
+
+    // Every upstream down: the balancer cannot tell, so 503 again.
+    a.healthy.store(false, Ordering::Relaxed);
+    h.until("none healthy", |s| s.healthy_count() == 0).await;
+    for model in ["m", "zzz"] {
+        let (status, error) = error_of(h.chat(body(model, "x")).await).await;
+        assert_eq!(
+            (status, &error["code"]),
+            (503, &json!("no_healthy_upstream"))
+        );
+        assert_eq!(error["message"], "no healthy upstream");
+    }
+    assert_eq!(h.get("/health").await.status(), 503);
+}
+
 #[tokio::test]
 async fn a_missing_model_works_when_every_upstream_serves_the_same_single_one() {
     let (ua, _) = Mock::new("a", &["only"]).spawn().await;

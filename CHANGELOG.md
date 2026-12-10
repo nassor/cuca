@@ -115,6 +115,15 @@
 - `provider-local`: Mistral Small 4's EAGLE drafter runs on a GPU that holds the whole target.
   It used to fail with `the EAGLE drafter runs on the CPU only`.
 
+### Fixed
+
+- Balancer: for about a second after it started, before an upstream had answered a poll, a chat
+  request naming a model answered 404 `model_not_found` while `GET /health` answered 503 (a
+  failed first poll, such as a colocated server still loading, counted as knowing the upstream
+  serves nothing). An unknown model is now a 404 only when every upstream has completed a poll
+  and at least one is healthy; before that, and while no upstream is healthy, it is a 503
+  `no_healthy_upstream`, with the message `no healthy upstream` when none is healthy.
+
 ## 0.10.0 - 2026-11-19
 
 ### Added

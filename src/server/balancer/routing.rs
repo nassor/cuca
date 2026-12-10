@@ -104,19 +104,23 @@ pub enum NoCandidate {
     /// The request names no model and the healthy upstreams do not all serve
     /// the same single one.
     MissingModel,
-    /// No upstream, healthy or not, has reported this model.
+    /// No upstream, healthy or not, has reported this model, while every
+    /// upstream has completed a poll and at least one is healthy.
     UnknownModel(String),
-    /// The model exists but no healthy upstream serves it (or none is
-    /// healthy at all).
+    /// No healthy upstream serves the model: it is listed only by unhealthy
+    /// upstreams, no upstream is healthy, or not every upstream has completed
+    /// a poll yet (the model lists are not all known).
     NoneHealthy,
 }
 
 /// The model of a request and the indexes of the healthy upstreams serving
 /// it, in upstream order.
 ///
-/// `warmed_up` says every upstream has reported its models at least once; an
-/// unknown model is a 404 only then, before it a 503 (the answer may simply
-/// not have arrived).
+/// `warmed_up` says every upstream has completed a poll round (either
+/// result). An unknown model is a 404 only when the balancer has warmed up
+/// and at least one upstream is healthy, so that its model list is current;
+/// otherwise it is a 503 (the answer may simply not have arrived, or every
+/// upstream that could serve it is down).
 ///
 /// # Errors
 ///
@@ -150,14 +154,11 @@ pub fn resolve_model(
     if !candidates.is_empty() {
         return Ok((model, candidates));
     }
-    if upstreams.iter().any(serves) || !warmed_up {
+    let known = warmed_up && upstreams.iter().any(|u| u.healthy);
+    if requested.is_none() || !known || upstreams.iter().any(serves) {
         return Err(NoCandidate::NoneHealthy);
     }
-    if requested.is_some() {
-        Err(NoCandidate::UnknownModel(model))
-    } else {
-        Err(NoCandidate::NoneHealthy)
-    }
+    Err(NoCandidate::UnknownModel(model))
 }
 
 /// The load score of an upstream for `model`: the balancer's in-flight
@@ -567,6 +568,13 @@ mod tests {
         // Before every upstream reported, an unknown name may just be early.
         assert_eq!(
             resolve_model(Some("zzz"), &up, false),
+            Err(NoCandidate::NoneHealthy)
+        );
+        // With no upstream healthy (a failed first poll counts as a poll),
+        // an unknown name is a 503, never a 404.
+        let all_down = [view("a", false, &a), view("b", false, &b)];
+        assert_eq!(
+            resolve_model(Some("zzz"), &all_down, true),
             Err(NoCandidate::NoneHealthy)
         );
     }

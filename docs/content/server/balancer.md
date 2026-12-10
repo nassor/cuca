@@ -197,7 +197,7 @@ An upstream is healthy when its last `/health` answered 200 within three interva
 The candidates are the healthy upstreams whose last `/v1/models` lists the model.
 
 - A request with no `model` works when the healthy upstreams all serve the same single model. Otherwise it is a 400 `invalid_request` with `param: "model"`.
-- A model no upstream has reported is a 404 `model_not_found`, once every upstream has completed a poll. Before that, and for a model that only unhealthy upstreams list, the answer is a 503 `no_healthy_upstream`.
+- A model no upstream has reported is a 404 `model_not_found` once every upstream has completed a poll and at least one is healthy. Otherwise the answer is a 503 `no_healthy_upstream`: before the first polls end (a failed poll counts, as for a server still loading), while no upstream is healthy, and for a model that only unhealthy upstreams list. While no upstream is healthy its message is `no healthy upstream`, as on `GET /health`.
 
 ## Policies
 
@@ -276,11 +276,11 @@ Other routes are not proxied. `/v1/completions` is absent for the reason given o
 |---|---|---|
 | 400 | `invalid_request` | a body that is not JSON, or a missing `model` that is ambiguous |
 | 401 | `invalid_api_key` | `api_key` is set and the request lacks it |
-| 404 | `model_not_found` | no upstream serves the model |
+| 404 | `model_not_found` | no upstream serves the model, and at least one is healthy |
 | 413 | `request_too_large` | the body exceeds 32 MiB |
 | 429 | `too_many_streams` | 64 stats streams are already open |
 | 502 | `upstream_error` | the connection to the upstream failed after retries, or broke before a response |
-| 503 | `no_healthy_upstream` | no healthy upstream serves the model |
+| 503 | `no_healthy_upstream` | no healthy upstream serves the model, or none is healthy |
 
 ## Limits
 

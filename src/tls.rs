@@ -10,7 +10,18 @@
 pub fn ensure_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // A concurrent installer may win; either provider is valid.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        //
+        // rustls 0.23.48 deprecated `ring::default_provider` (no post-quantum key
+        // exchange) and offers no other ring constructor: the post-quantum provider
+        // needs aws-lc, whose C/cmake build this crate avoids. Ring stays. `allow`,
+        // not `expect`: the manifest's `0.23` range includes releases before the
+        // deprecation, where `expect` would fail as unfulfilled.
+        #[allow(
+            deprecated,
+            reason = "ring has no non-deprecated constructor; aws-lc needs a C build"
+        )]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
     }
 }
 
