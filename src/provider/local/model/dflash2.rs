@@ -38,6 +38,7 @@
 //! its best ranked ids. A draft is only a proposal, so the choice changes
 //! speed, never output.
 
+use super::mtp::{DraftPick, Proposal};
 use std::sync::Arc;
 
 use super::draft_vocab::{DraftList, DraftRows, PREFIX_ROWS};
@@ -265,7 +266,7 @@ impl Selector {
         rows: &[Vec<(u32, f32)>],
         h: &[f32],
         buf: &mut [f32],
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<Vec<u32>, CucaError> {
         let r = self.rank;
         let mut prev = anchor;
@@ -287,7 +288,7 @@ impl Selector {
                 buf[id as usize] = logit + dot;
             }
             let end = ids.iter().max().map_or(0, |&id| id as usize + 1);
-            let chosen = pick(&mut buf[..end]);
+            let chosen = pick.pick(Proposal::Logits(&mut buf[..end]));
             for &id in &ids {
                 buf[id as usize] = f32::NEG_INFINITY;
             }

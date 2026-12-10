@@ -23,6 +23,9 @@
 //!   units can run at once);
 //! - [`hc_collapse`]: the `D`-wide sub-block input `sum_s w[s] x[s]` (the
 //!   learned `pre` weights);
+//! - [`hc_collapse_norm`]: the same, RMS-normed for the sub-block in one
+//!   launch (a cube per token, a tree of fixed shape for the sum of
+//!   squares);
 //! - [`hc_expand`]: the stream after a sub-block, `new[j] = post[j] y +
 //!   sum_a comb[a][j] x[a]`;
 //! - [`stream_repeat`]: `S` copies of a `D`-wide row (a token's embedding
@@ -107,6 +110,9 @@ pub(crate) struct HcCall {
     pub(crate) tokens: usize,
     pub(crate) shape: HcShape,
 }
+
+/// Units of a cube of [`hc_collapse_norm_kernel`] (a power of two).
+const COLLAPSE_UNITS: usize = 256;
 
 // ---------------------------------------------------------------- kernels
 
@@ -312,6 +318,66 @@ fn hc_collapse_kernel(
     }
 }
 
+/// [`hc_collapse_kernel`] followed by the RMS norm of the collapsed row
+/// with weight `norm`, one cube of `units` units per token: unit `u` takes
+/// the columns `u, u + units, ...`, collapses each (the same expression and
+/// order as the elementwise kernel) for the sum of squares, the partial sums
+/// meet in a shared-memory tree of fixed shape, and the unit collapses its
+/// columns again to write them normed (`rms`: `x * inv * norm`).
+#[cube(launch)]
+fn hc_collapse_norm_kernel(
+    x: &Tensor<f32>,
+    coeffs: &Tensor<f32>,
+    norm: &Tensor<f32>,
+    out: &mut Tensor<f32>,
+    d: u32,
+    eps: f32,
+    #[comptime] s: usize,
+    #[comptime] cl: usize,
+    #[comptime] units: usize,
+    #[comptime] steps: usize,
+) {
+    let tok = CUBE_POS_X as usize;
+    let u = UNIT_POS_X as usize;
+    let dd = usize::cast_from(d);
+    let iters = (dd + units - 1usize) / units;
+    let mut red = Shared::<[f32]>::new_slice(units);
+    let mut part = eps - eps;
+    for k in 0..iters {
+        let i = u + k * units;
+        if i < dd {
+            let mut acc = eps - eps;
+            #[unroll]
+            for a in 0..s {
+                acc += coeffs[tok * cl + a] * x[(tok * s + a) * dd + i];
+            }
+            part += acc * acc;
+        }
+    }
+    red[u] = part;
+    sync_cube();
+    let mut st = (u - u) + units / 2usize;
+    for _ in 0..steps {
+        if u < st {
+            red[u] = red[u] + red[u + st];
+        }
+        sync_cube();
+        st = st / 2usize;
+    }
+    let inv = 1.0f32 / (red[0] / f32::cast_from(dd) + eps).sqrt();
+    for k in 0..iters {
+        let i = u + k * units;
+        if i < dd {
+            let mut acc = eps - eps;
+            #[unroll]
+            for a in 0..s {
+                acc += coeffs[tok * cl + a] * x[(tok * s + a) * dd + i];
+            }
+            out[tok * dd + i] = acc * inv * norm[i];
+        }
+    }
+}
+
 /// The stream after a sub-block (`hc::expand`): `new[j, i] = post[j] y[i] +
 /// sum_a comb[a][j] x[a, i]`, one unit per (token, `i`) writing the `s`
 /// copies. `coeffs` rows are `cl` wide (`pre | post | comb`).
@@ -500,6 +566,16 @@ pub trait HcKernels: burn::backend::Backend {
         call: HcCall,
     ) -> FloatTensor<Self>;
 
+    /// [`HcKernels::hc_collapse`] RMS-normed with the weight `norm` `[D]`
+    /// and the model's epsilon: the sub-block's normed input, `[tokens, D]`.
+    #[fusion(dtype = stream, shape = Shape::new([call.tokens, call.shape.dim]))]
+    fn hc_collapse_norm(
+        stream: FloatTensor<Self>,
+        coeffs: FloatTensor<Self>,
+        norm: FloatTensor<Self>,
+        call: HcCall,
+    ) -> FloatTensor<Self>;
+
     /// The stream after a sub-block: `y` `[tokens, D]` is the block's output,
     /// `stream` its input stream `[tokens, S D]`, `coeffs` the coefficients
     /// of the block's site: `[tokens, S D]`.
@@ -606,6 +682,35 @@ impl HcKernels for CubeBackend {
             d as u32,
             s,
             coeff_len(s),
+        );
+        out
+    }
+
+    fn hc_collapse_norm(
+        stream: CubeTensor,
+        coeffs: CubeTensor,
+        norm: CubeTensor,
+        call: HcCall,
+    ) -> CubeTensor {
+        let [stream, coeffs, norm] = [stream, coeffs, norm].map(into_contiguous);
+        let s = call.shape.streams;
+        let d = call.shape.dim;
+        let out = f32_tensor(&stream, Shape::new([call.tokens, d]));
+        let client = stream.client.clone();
+        hc_collapse_norm_kernel::launch(
+            &client,
+            CubeCount::Static(call.tokens as u32, 1, 1),
+            CubeDim::new_1d(COLLAPSE_UNITS as u32),
+            stream.into_tensor_arg(),
+            coeffs.into_tensor_arg(),
+            norm.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            d as u32,
+            call.shape.norm_eps,
+            s,
+            coeff_len(s),
+            COLLAPSE_UNITS,
+            COLLAPSE_UNITS.trailing_zeros() as usize,
         );
         out
     }
@@ -760,6 +865,24 @@ pub(crate) fn hc_collapse(stream: BTensor<2>, coeffs: BTensor<2>, shape: &HcShap
     BTensor::from_dispatch(<Dispatch as HcKernels>::hc_collapse(
         stream.into_dispatch(),
         coeffs.into_dispatch(),
+        call,
+    ))
+}
+
+/// [`HcKernels::hc_collapse_norm`] on tensors: [`hc_collapse`] RMS-normed
+/// with `norm` `[D]` and the shape's `norm_eps`; `[t, D]`.
+pub(crate) fn hc_collapse_norm(
+    stream: BTensor<2>,
+    coeffs: BTensor<2>,
+    norm: BTensor<1>,
+    shape: &HcShape,
+) -> BTensor<2> {
+    let call = call_of(&stream, shape);
+    assert_eq!(coeffs.dims(), [call.tokens, coeff_len(shape.streams)]);
+    BTensor::from_dispatch(<Dispatch as HcKernels>::hc_collapse_norm(
+        stream.into_dispatch(),
+        coeffs.into_dispatch(),
+        norm.into_dispatch(),
         call,
     ))
 }
@@ -1140,6 +1263,28 @@ mod tests {
                     &row_scales(t, &[(&x, site.width())]),
                 );
                 println!("collapse {what}: worst error {worst:.1} eps*scale");
+
+                // The same rows RMS-normed with a weight, in one launch.
+                let norm = rng.signed_vec(d, 1.0);
+                let got = down(hc_collapse_norm(
+                    up2(&device, &x, t),
+                    up2(&device, &coeffs, t),
+                    BTensor::<1>::from_data(TensorData::new(norm.clone(), [d]), &device),
+                    &site.shape,
+                ));
+                let want: Vec<f32> = host_collapse(&site, &x, &coeffs)
+                    .chunks_exact(d)
+                    .flat_map(|row| {
+                        let ms = row.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / d as f64;
+                        let inv = 1.0 / (ms + f64::from(site.shape.norm_eps)).sqrt();
+                        row.iter()
+                            .zip(&norm)
+                            .map(move |(v, w)| (f64::from(*v) * inv * f64::from(*w)) as f32)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let scale = vec![1.0f32; t];
+                assert_close_scaled(&format!("collapse norm {what}"), &got, &want, d, &scale);
 
                 let got = down(hc_expand(
                     up2(&device, &y, t),

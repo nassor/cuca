@@ -1372,7 +1372,7 @@ mod tests {
         b.observe(0, &feats).unwrap();
         let drafts = |net: &DflashNet| {
             let mut rows = Vec::new();
-            net.draft(&target, 5, 10, 4, &mut |l| {
+            net.draft(&target, 5, 10, 4, &mut |l: &mut [f32]| {
                 rows.push(l.to_vec());
                 Some(0)
             })
@@ -1709,7 +1709,7 @@ mod tests {
         }
         assert_eq!(ha, hb);
         let drafts = b
-            .draft(&target, 3, prompt.len(), 7, &mut |l| {
+            .draft(&target, 3, prompt.len(), 7, &mut |l: &mut [f32]| {
                 Some(crate::provider::local::sampler::greedy(l))
             })
             .unwrap();
@@ -1938,7 +1938,7 @@ mod tests {
             crate::provider::local::model::tiny::Lcg(5).values(6 * net.feature_width(), 1.0);
         net.observe(0, &feats).unwrap();
         let got = net
-            .draft(&target, 2, 6, 4, &mut |l| {
+            .draft(&target, 2, 6, 4, &mut |l: &mut [f32]| {
                 Some(crate::provider::local::sampler::greedy(l))
             })
             .unwrap();
@@ -2007,7 +2007,7 @@ mod tests {
                 crate::provider::local::model::tiny::Lcg(7).values(6 * net.feature_width(), 0.75);
             net.observe(0, &feats).unwrap();
             let drafts = net
-                .draft(&target, 3, 6, 4, &mut |l| {
+                .draft(&target, 3, 6, 4, &mut |l: &mut [f32]| {
                     Some(crate::provider::local::sampler::greedy(l))
                 })
                 .unwrap();
@@ -2049,7 +2049,7 @@ mod tests {
         net_b.observe(0, &feats).unwrap();
         assert_eq!(
             net_b
-                .draft(&target, 2, 12, 4, &mut |l| {
+                .draft(&target, 2, 12, 4, &mut |l: &mut [f32]| {
                     Some(crate::provider::local::sampler::greedy(l))
                 })
                 .unwrap()
@@ -2229,7 +2229,7 @@ mod tests {
             crate::provider::local::model::tiny::Lcg(11).values(6 * net_df.feature_width(), 0.75);
         net_df.observe(0, &feats_df).unwrap();
         let got_df = net_df
-            .draft(&target, 2, 6, 4, &mut |l| {
+            .draft(&target, 2, 6, 4, &mut |l: &mut [f32]| {
                 Some(crate::provider::local::sampler::greedy(l))
             })
             .unwrap();
@@ -2284,7 +2284,7 @@ mod tests {
             crate::provider::local::model::tiny::Lcg(13).values(6 * net_ds.feature_width(), 0.75);
         net_ds.observe(0, &feats_ds).unwrap();
         let got_ds = net_ds
-            .draft(&target, 2, 6, 4, &mut |l| {
+            .draft(&target, 2, 6, 4, &mut |l: &mut [f32]| {
                 Some(crate::provider::local::sampler::greedy(l))
             })
             .unwrap();

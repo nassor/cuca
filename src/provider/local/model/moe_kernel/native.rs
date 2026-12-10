@@ -503,22 +503,275 @@ fn q6k_block(
     acc
 }
 
+/// Whether [`native_tokens`] decodes a block of `format` once for all its
+/// slices.
+pub(super) const fn decodes_once(format: u32) -> bool {
+    format == code::Q4_K || format == code::Q5_K || format == code::Q6_K || format == code::IQ4_XS
+}
+
+/// The dot product of block `i0 + w * nblk` of a native-format matrix with
+/// `x[xo..]`: [`native_tokens`] of one slice for the formats it decodes once
+/// (so that one input row and a batch of them take the same f32 expression),
+/// [`native_block`] for the others.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn native_dot(
+    #[comptime] format: u32,
+    pool: &Tensor<u32>,
+    tables: &Tensor<u32>,
+    i0: usize,
+    nblk: usize,
+    x: &Tensor<f32>,
+    xo: usize,
+    sink: &mut Tensor<f32>,
+) -> f32 {
+    if comptime![decodes_once(format)] {
+        let mut one = Array::<f32>::new(1usize);
+        one[0] = 0.0f32;
+        let mut at = Array::<usize>::new(1usize);
+        at[0] = xo;
+        native_tokens(
+            format, pool, tables, i0, nblk, x, &at, 0usize, &mut one, 1usize, 1usize, sink,
+        );
+        one[0]
+    } else {
+        native_block(format, pool, tables, i0, nblk, x, xo, sink, 0usize, false)
+    }
+}
+
+/// [`native_block`]'s dot product of block `i0 + w * nblk` with each of the
+/// `n_tok` (at most `toks`) slices `x[xo[t] + bo..]`, added to `acc[t]`:
+/// per slice the f32 expression [`native_block`] computes, in its order, so
+/// a slice's sum is the same bits whatever slices share the call. Q4_K,
+/// Q5_K, Q6_K and IQ4_XS decode each run of values once for every slice; the
+/// other formats decode the block once per slice (its words then come from
+/// the cache).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn native_tokens(
+    #[comptime] format: u32,
+    pool: &Tensor<u32>,
+    tables: &Tensor<u32>,
+    i0: usize,
+    nblk: usize,
+    x: &Tensor<f32>,
+    xo: &Array<usize>,
+    bo: usize,
+    acc: &mut Array<f32>,
+    n_tok: usize,
+    #[comptime] toks: usize,
+    sink: &mut Tensor<f32>,
+) {
+    if comptime![format == code::Q4_K || format == code::Q5_K] {
+        let mut bacc = Array::<f32>::new(toks);
+        #[unroll]
+        for t in 0..toks {
+            bacc[t] = 0.0f32;
+        }
+        let dm = pool[i0];
+        let d = half_to_f32(dm & 0xFFFFu32);
+        let dmin = half_to_f32(dm >> 16u32);
+        let w0 = pool[i0 + nblk];
+        let w1 = pool[i0 + 2usize * nblk];
+        let w2 = pool[i0 + 3usize * nblk];
+        #[unroll]
+        for j in 0..4usize {
+            let s1 = k4_scale_min(w0, w1, w2, 2usize * j);
+            let s2 = k4_scale_min(w0, w1, w2, 2usize * j + 1usize);
+            let d1 = d * f32::cast_from(s1 & 0xFFu32);
+            let m1 = dmin * f32::cast_from(s1 >> 8u32);
+            let d2 = d * f32::cast_from(s2 & 0xFFu32);
+            let m2 = dmin * f32::cast_from(s2 >> 8u32);
+            let mut lo = Array::<f32>::new(32usize);
+            let mut hi = Array::<f32>::new(32usize);
+            #[unroll]
+            for wd in 0..8usize {
+                if comptime![format == code::Q4_K] {
+                    let q = pool[i0 + (4usize + 8usize * j + wd) * nblk];
+                    #[unroll]
+                    for k in 0..4usize {
+                        let b = byte_of(q, k);
+                        lo[4usize * wd + k] = d1 * f32::cast_from(b & 0xFu32) - m1;
+                        hi[4usize * wd + k] = d2 * f32::cast_from(b >> 4u32) - m2;
+                    }
+                } else {
+                    let u1 = 2u32 * u32::cast_from(j);
+                    let q = pool[i0 + (12usize + 8usize * j + wd) * nblk];
+                    let h = pool[i0 + (4usize + wd) * nblk];
+                    #[unroll]
+                    for k in 0..4usize {
+                        let b = byte_of(q, k);
+                        let hb = byte_of(h, k);
+                        lo[4usize * wd + k] =
+                            d1 * f32::cast_from((b & 0xFu32) + (((hb >> u1) & 1u32) << 4u32)) - m1;
+                        hi[4usize * wd + k] = d2
+                            * f32::cast_from((b >> 4u32) + (((hb >> (u1 + 1u32)) & 1u32) << 4u32))
+                            - m2;
+                    }
+                }
+            }
+            #[unroll]
+            for t in 0..toks {
+                if t < n_tok {
+                    let o = xo[t] + bo + 64usize * j;
+                    let mut a = bacc[t];
+                    #[unroll]
+                    for e in 0..32usize {
+                        a += lo[e] * x[o + e] + hi[e] * x[o + e + 32usize];
+                    }
+                    bacc[t] = a;
+                }
+            }
+        }
+        #[unroll]
+        for t in 0..toks {
+            if t < n_tok {
+                acc[t] += bacc[t];
+            }
+        }
+    } else if comptime![format == code::Q6_K] {
+        let mut bacc = Array::<f32>::new(toks);
+        #[unroll]
+        for t in 0..toks {
+            bacc[t] = 0.0f32;
+        }
+        let d = half_to_f32(pool[i0 + 52usize * nblk] & 0xFFFFu32);
+        #[unroll]
+        for n in 0..2usize {
+            let s0 = pool[i0 + (48usize + 2usize * n) * nblk];
+            let s1 = pool[i0 + (49usize + 2usize * n) * nblk];
+            #[unroll]
+            for lw in 0..8usize {
+                let is = lw / 4usize;
+                let c1 = d * sext8(byte_of(s0, is));
+                let c2 = d * sext8(byte_of(s0, is + 2usize));
+                let c3 = d * sext8(byte_of(s1, is));
+                let c4 = d * sext8(byte_of(s1, is + 2usize));
+                let a = pool[i0 + (16usize * n + lw) * nblk];
+                let b = pool[i0 + (16usize * n + 8usize + lw) * nblk];
+                let h = pool[i0 + (32usize + 8usize * n + lw) * nblk];
+                let mut v = Array::<f32>::new(16usize);
+                #[unroll]
+                for k in 0..4usize {
+                    let ab = byte_of(a, k);
+                    let bb = byte_of(b, k);
+                    let hb = byte_of(h, k);
+                    let q1 = (ab & 0xFu32) | ((hb & 3u32) << 4u32);
+                    let q2 = (bb & 0xFu32) | (((hb >> 2u32) & 3u32) << 4u32);
+                    let q3 = (ab >> 4u32) | (((hb >> 4u32) & 3u32) << 4u32);
+                    let q4 = (bb >> 4u32) | ((hb >> 6u32) << 4u32);
+                    v[4usize * k] = c1 * (f32::cast_from(q1) - 32.0f32);
+                    v[4usize * k + 1usize] = c2 * (f32::cast_from(q2) - 32.0f32);
+                    v[4usize * k + 2usize] = c3 * (f32::cast_from(q3) - 32.0f32);
+                    v[4usize * k + 3usize] = c4 * (f32::cast_from(q4) - 32.0f32);
+                }
+                #[unroll]
+                for t in 0..toks {
+                    if t < n_tok {
+                        let o = xo[t] + bo + 128usize * n + 4usize * lw;
+                        let mut s = bacc[t];
+                        #[unroll]
+                        for k in 0..4usize {
+                            s += v[4usize * k] * x[o + k]
+                                + v[4usize * k + 1usize] * x[o + k + 32usize]
+                                + v[4usize * k + 2usize] * x[o + k + 64usize]
+                                + v[4usize * k + 3usize] * x[o + k + 96usize];
+                        }
+                        bacc[t] = s;
+                    }
+                }
+            }
+        }
+        #[unroll]
+        for t in 0..toks {
+            if t < n_tok {
+                acc[t] += bacc[t];
+            }
+        }
+    } else if comptime![format == code::IQ4_XS] {
+        let mut bacc = Array::<f32>::new(toks);
+        #[unroll]
+        for t in 0..toks {
+            bacc[t] = 0.0f32;
+        }
+        let d = half_to_f32(rhalf(pool, i0, nblk, 0usize));
+        let high = rhalf(pool, i0, nblk, 2usize);
+        #[unroll]
+        for ib in 0..8usize {
+            let low = (rbyte(pool, i0, nblk, 4usize + ib / 2usize)
+                >> (4u32 * u32::cast_from(ib % 2usize)))
+                & 0xFu32;
+            let hi2 = (high >> (2u32 * u32::cast_from(ib))) & 3u32;
+            let dl = d * (f32::cast_from(low | (hi2 << 4u32)) - 32.0f32);
+            let mut lo = Array::<f32>::new(16usize);
+            let mut hi = Array::<f32>::new(16usize);
+            #[unroll]
+            for w in 0..4usize {
+                let q = pool[i0 + (2usize + 4usize * ib + w) * nblk];
+                #[unroll]
+                for k in 0..4usize {
+                    let b = byte_of(q, k);
+                    lo[4usize * w + k] = dl * kv4(tables, b & 0xFu32);
+                    hi[4usize * w + k] = dl * kv4(tables, b >> 4u32);
+                }
+            }
+            #[unroll]
+            for t in 0..toks {
+                if t < n_tok {
+                    let o = xo[t] + bo + 32usize * ib;
+                    let mut s = bacc[t];
+                    #[unroll]
+                    for l in 0..16usize {
+                        s += lo[l] * x[o + l];
+                        s += hi[l] * x[o + 16usize + l];
+                    }
+                    bacc[t] = s;
+                }
+            }
+        }
+        #[unroll]
+        for t in 0..toks {
+            if t < n_tok {
+                acc[t] += bacc[t];
+            }
+        }
+    } else {
+        #[unroll]
+        for t in 0..toks {
+            if t < n_tok {
+                acc[t] += native_block(
+                    format,
+                    pool,
+                    tables,
+                    i0,
+                    nblk,
+                    x,
+                    xo[t] + bo,
+                    sink,
+                    0usize,
+                    false,
+                );
+            }
+        }
+    }
+}
+
 /// Byte `off` of block `i0 + w * nblk` of a native matrix.
 #[cube]
-fn rbyte(pool: &Tensor<u32>, i0: usize, nblk: usize, off: usize) -> u32 {
+pub(super) fn rbyte(pool: &Tensor<u32>, i0: usize, nblk: usize, off: usize) -> u32 {
     (pool[i0 + (off / 4usize) * nblk] >> (u32::cast_from(off % 4usize) * 8u32)) & 0xFFu32
 }
 
 /// The little-endian `u16` at the even byte offset `off` of a block.
 #[cube]
-fn rhalf(pool: &Tensor<u32>, i0: usize, nblk: usize, off: usize) -> u32 {
+pub(super) fn rhalf(pool: &Tensor<u32>, i0: usize, nblk: usize, off: usize) -> u32 {
     (pool[i0 + (off / 4usize) * nblk] >> (u32::cast_from(off % 4usize) * 8u32)) & 0xFFFFu32
 }
 
 /// The little-endian `u32` at the even byte offset `off` of a block (it may
 /// straddle two words).
 #[cube]
-fn rword(pool: &Tensor<u32>, i0: usize, nblk: usize, off: usize) -> u32 {
+pub(super) fn rword(pool: &Tensor<u32>, i0: usize, nblk: usize, off: usize) -> u32 {
     rhalf(pool, i0, nblk, off) | (rhalf(pool, i0, nblk, off + 2usize) << 16u32)
 }
 

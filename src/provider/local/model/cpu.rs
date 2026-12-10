@@ -96,6 +96,8 @@ mod qwen4_tests;
 mod tier_tests;
 mod transfer;
 pub(crate) use eagle::EagleHead;
+#[cfg(feature = "provider-local-gpu")]
+pub(crate) use eagle::check_compat as eagle_compat;
 pub(crate) use head::NextnHead;
 use paged_attn::{PoolShape, attend_paged_rows, gather, store_rows};
 
@@ -1314,6 +1316,15 @@ impl LayerSet {
 pub(crate) struct Forward {
     pub(crate) logits: Option<Vec<f32>>,
     pub(crate) hidden: Option<Vec<f32>>,
+    /// The greedy choice of every logits row in place of `logits`, for a
+    /// sequence that asked for choices only ([`SeqRows::greedy`]): the
+    /// lowest token id among the row's maxima (a NaN never wins), the ids
+    /// `tokenizer.ggml.suppress_tokens` names excluded, id 0 for a row with
+    /// nothing above `-inf`: [`greedy`](crate::provider::local::sampler::greedy)
+    /// after `mask_suppressed`.
+    ///
+    /// [`SeqRows::greedy`]: super::SeqRows::greedy
+    pub(crate) picks: Option<Vec<u32>>,
 }
 
 /// The target's paged K/V a drafter attends to: the pools of the last
@@ -4434,6 +4445,7 @@ mod tests {
                         state: StateSlot(i),
                         want,
                         hidden,
+                        greedy: false,
                     })
                     .collect(),
                 exact: true,
@@ -4490,6 +4502,7 @@ mod tests {
             state: StateSlot(slot),
             want: Want::Last,
             hidden: Hidden::None,
+            greedy: false,
         };
         let run = |m: &mut Transformer, rows: Vec<super::super::SeqRows<'_>>| {
             m.forward_batch(&Batch { rows, exact: true })

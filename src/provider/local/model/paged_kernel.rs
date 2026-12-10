@@ -24,12 +24,16 @@
 //! summed in slice order), then the online softmax and the weighted values
 //! with one unit per value column.
 //!
-//! [`PagedKernels::attn_prep`] readies the rows of a decode step or a
-//! verification call before that: the RMS norms and the rotation of their
-//! query and key heads, and their key and value rows written into the
-//! pools, in one launch where the tensor operations of the norms, the
-//! rotation and the block writes were a few dozen. A row's result does not
-//! depend on the rows beside it, so a verified row's keys are those its
+//! [`PagedKernels::attn_prep`] readies the rows of a decode step (of one
+//! sequence or several) or of a verification call before that: the Q/K/V
+//! biases, the RMS norms of their query and key heads (per head, or over
+//! the whole projection), the rotation, the query scale, the weightless
+//! value norm, and their key and value rows written into the pools, in one
+//! launch where the tensor operations of the norms, the rotation and the
+//! block writes were a few dozen. The projections may be one stacked row or
+//! three tensors with row strides of their own. [`PagedKernels::query_prep`]
+//! is the same launch for a layer that writes no K/V. A row's result does
+//! not depend on the rows beside it, so a verified row's keys are those its
 //! decode step would write.
 //!
 //! # Latent attention
@@ -103,32 +107,76 @@ pub(crate) struct PagedCall {
     pub(crate) v_width: Option<usize>,
 }
 
-/// One [`PagedKernels::attn_prep`] call: `rows` rows of one sequence of a
-/// layer whose query, key and value projections are one stacked row each,
-/// the heads' shapes, where they sit in a row and what is applied to the
-/// query and key heads.
+/// One [`attn_prep`] or [`query_prep`] call: `rows` rows (of one sequence or
+/// of several, one after the other) of a layer, the heads' shapes, where
+/// the heads sit in the rows of the projections ([`PrepInputs`]) and what
+/// is applied to the query, key and value heads besides the optional inputs
+/// of [`PrepExtras`].
 #[derive(Clone, Debug)]
 pub(crate) struct AttnPrep {
     pub(crate) rows: usize,
     pub(crate) n_head: usize,
     pub(crate) n_kv: usize,
     pub(crate) d: usize,
-    /// Values of `y` from one query head to the next (`d`, or `2 d` for a
-    /// gated attention whose heads carry their gate).
+    /// Values of the query rows from one query head to the next (`d`, or
+    /// `2 d` for a gated attention whose heads carry their gate).
     pub(crate) q_stride: usize,
+    /// Column of the first query, key and value head in the rows of
+    /// [`PrepInputs::q`], [`PrepInputs::k`] and [`PrepInputs::v`].
+    pub(crate) q_at: usize,
     pub(crate) k_at: usize,
     pub(crate) v_at: usize,
     pub(crate) eps: f32,
-    pub(crate) q_norm: bool,
-    pub(crate) k_norm: bool,
-    /// RoPE: rotate the first `n_dims` elements, NEOX pairs or adjacent ones.
-    pub(crate) rotate: bool,
+    /// The Q and K norm weights span the whole projection (`n_head * d` and
+    /// `n_kv * d` values, OLMo 2): the root mean square is the row's, over
+    /// every head, not the head's. Needs `q_stride == d`.
+    pub(crate) full_norm: bool,
+    /// The weightless RMS norm of every value head (Gemma 4).
+    pub(crate) v_norm: bool,
+    /// RoPE (with [`PrepExtras::rope`]): rotate the first `n_dims` elements,
+    /// NEOX pairs or adjacent ones.
     pub(crate) n_dims: usize,
     pub(crate) neox: bool,
 }
 
-/// Widest head [`PagedKernels::attn_prep`] takes (one unit per element).
+/// The projected rows of an [`attn_prep`] call, `[rows, width]` each: one
+/// tensor three times for a stacked `[q | k | v]` projection.
+pub(crate) struct PrepInputs {
+    pub(crate) q: BTensor<2>,
+    pub(crate) k: BTensor<2>,
+    pub(crate) v: BTensor<2>,
+}
+
+/// The optional inputs of an [`attn_prep`] or [`query_prep`] call.
+#[derive(Default)]
+pub(crate) struct PrepExtras {
+    /// The `[q | k | v]` biases (`n_head * q_stride + 2 * n_kv * d`), added
+    /// to the rows first.
+    pub(crate) bias: Option<BTensor<1>>,
+    /// `[d]` per head, or the whole projection's with [`AttnPrep::full_norm`].
+    pub(crate) q_norm: Option<BTensor<1>>,
+    pub(crate) k_norm: Option<BTensor<1>>,
+    /// The RoPE rows `[1, 1, rows, n_dims / 2]`, cos and sin.
+    pub(crate) rope: Option<(BTensor<4>, BTensor<4>)>,
+    /// Per-row factor `[rows]` of the rotated query heads (Llama 4 query
+    /// scaling).
+    pub(crate) q_scale: Option<BTensor<1>>,
+}
+
+/// Widest head [`attn_prep`] takes (one unit per element).
 pub(crate) const MAX_PREP_DIM: usize = 1024;
+
+/// What the backend operations of [`attn_prep`] and [`query_prep`] take:
+/// the call and which optional inputs it has.
+#[derive(Clone, Debug)]
+pub(crate) struct PrepLaunch {
+    call: AttnPrep,
+    bias: bool,
+    q_norm: bool,
+    k_norm: bool,
+    rotate: bool,
+    q_scale: bool,
+}
 
 /// What the backend operation of [`PagedKernels`] takes: the call and the
 /// shapes the fusion layer needs to size the output.
@@ -394,36 +442,48 @@ fn paged_merge_kernel(
     }
 }
 
-/// The query and key heads of a few rows of one sequence ready for
-/// attention, in one launch: cube `(c, r)` with `c < n_head` is query head
-/// `c` of row `r`, cube `(n_head + j, r)` key and value head `j`, one unit
-/// per element (`units` a power of two at least `d`). A head's values come
-/// from the stacked projection row `r` of `y` (`y_width` values a row; query
-/// head `c` at `c * q_stride`, key head `j` at `k_at + j * d`, value head
-/// `j` at `v_at + j * d`); a query or key head is RMS-normed with its weight
-/// (when the layer has one) through a tree of fixed shape and rotated over
-/// its first `n_dims` elements (`neox`: element `i` with `i + n_dims / 2`;
-/// else `2i` with `2i + 1`) by row `r` of `cos`, `sin`. Query heads go to
-/// `q_out` `[rows, n_head, d]`; key and value heads into pool row `dest[r]`
-/// (`block * 16 + row`) of the pools `[n_blocks, n_kv, 16, d]`. A row's
-/// arithmetic does not depend on the others.
+/// The query and key heads of a few rows ready for attention, in one
+/// launch: cube `(c, r)` with `c < n_head` is query head `c` of row `r`,
+/// cube `(n_head + j, r)` key and value head `j` (a query-only launch has
+/// no such cubes), one unit per element (`units` a power of two at least
+/// `d`). A head's values come from row `r` of its projection (`yq`, `yk`,
+/// `yv`, rows `*_row` values apart: query head `c` at `q_at + c *
+/// q_stride`, key head `j` at `k_at + j * d`, value head `j` at `v_at + j *
+/// d`), plus the head's columns of the `[q | k | v]` `bias`; a query or key
+/// head is RMS-normed with its weight (when the layer has one; with
+/// `full_norm` the mean square is the whole row's, every cube adding the
+/// row in the same order) through a tree of fixed shape, rotated over its
+/// first `n_dims` elements (`neox`: element `i` with `i + n_dims / 2`; else
+/// `2i` with `2i + 1`) by row `r` of `cos`, `sin`, and a query head scaled
+/// by `q_scale[r]`; a value head is RMS-normed without a weight with
+/// `has_v_norm`. Query heads go to `q_out` `[rows, n_head, d]`; key and
+/// value heads into pool row `dest[r]` (`block * 16 + row`) of the pools
+/// `[n_blocks, n_kv, 16, d]`. A row's arithmetic does not depend on the
+/// others.
 #[cube(launch)]
 fn attn_prep_kernel(
-    y: &Tensor<f32>,
+    yq: &Tensor<f32>,
+    yk: &Tensor<f32>,
+    yv: &Tensor<f32>,
+    bias: &Tensor<f32>,
     q_norm: &Tensor<f32>,
     k_norm: &Tensor<f32>,
     cos: &Tensor<f32>,
     sin: &Tensor<f32>,
+    q_scale: &Tensor<f32>,
     q_out: &mut Tensor<f32>,
     pool_k: &mut Tensor<f32>,
     pool_v: &mut Tensor<f32>,
     dest: &Tensor<u32>,
     n_head: u32,
     n_kv: u32,
-    y_width: u32,
-    q_stride: u32,
+    q_row: u32,
+    k_row: u32,
+    v_row: u32,
+    q_at: u32,
     k_at: u32,
     v_at: u32,
+    q_stride: u32,
     eps: f32,
     #[comptime] d: usize,
     #[comptime] n_dims: usize,
@@ -431,6 +491,10 @@ fn attn_prep_kernel(
     #[comptime] rotate: bool,
     #[comptime] has_q_norm: bool,
     #[comptime] has_k_norm: bool,
+    #[comptime] full_norm: bool,
+    #[comptime] has_v_norm: bool,
+    #[comptime] has_bias: bool,
+    #[comptime] has_q_scale: bool,
     #[comptime] units: usize,
     #[comptime] steps: usize,
 ) {
@@ -439,7 +503,14 @@ fn attn_prep_kernel(
     let r = CUBE_POS_Y as usize;
     let u = UNIT_POS_X as usize;
     let nh = usize::cast_from(n_head);
-    let y0 = r * usize::cast_from(y_width);
+    let nkv = usize::cast_from(n_kv);
+    let qs = usize::cast_from(q_stride);
+    let q0 = r * usize::cast_from(q_row) + usize::cast_from(q_at);
+    let k0 = r * usize::cast_from(k_row) + usize::cast_from(k_at);
+    let v0 = r * usize::cast_from(v_row) + usize::cast_from(v_at);
+    // Where the key and value biases start among the `[q | k | v]` columns.
+    let kb = nh * qs;
+    let vb = kb + nkv * d;
     let rope0 = r * half;
     let is_q = c < nh;
     let j = if is_q { c - c } else { c - nh };
@@ -449,9 +520,15 @@ fn attn_prep_kernel(
     let mut x = zero;
     if u < d {
         if is_q {
-            x = y[y0 + c * usize::cast_from(q_stride) + u];
+            x = yq[q0 + c * qs + u];
+            if comptime![has_bias] {
+                x = x + bias[c * qs + u];
+            }
         } else {
-            x = y[y0 + usize::cast_from(k_at) + j * d + u];
+            x = yk[k0 + j * d + u];
+            if comptime![has_bias] {
+                x = x + bias[kb + j * d + u];
+            }
         }
     }
     // The head's RMS norm (a query or key head with a norm weight).
@@ -466,7 +543,36 @@ fn attn_prep_kernel(
         }
     }
     if comptime![has_q_norm || has_k_norm] {
-        red[u] = x * x;
+        let mut part = x * x;
+        let mut width = (u - u) + d;
+        if comptime![full_norm] {
+            // The whole row of the projection, every head of it.
+            width = nkv * d;
+            if is_q {
+                width = nh * d;
+            }
+            part = zero;
+            let iters = (width + units - 1usize) / units;
+            for k in 0..iters {
+                let i = u + k * units;
+                if i < width {
+                    let mut v = zero;
+                    if is_q {
+                        v += yq[q0 + i];
+                        if comptime![has_bias] {
+                            v = v + bias[i];
+                        }
+                    } else {
+                        v += yk[k0 + i];
+                        if comptime![has_bias] {
+                            v = v + bias[kb + i];
+                        }
+                    }
+                    part += v * v;
+                }
+            }
+        }
+        red[u] = part;
         sync_cube();
         let mut s = (u - u) + units / 2usize;
         for _ in 0..steps {
@@ -476,14 +582,26 @@ fn attn_prep_kernel(
             sync_cube();
             s = s / 2usize;
         }
-        let inv = 1.0f32 / (red[0] / f32::cast_from(d) + eps).sqrt();
+        let inv = 1.0f32 / (red[0] / f32::cast_from(width) + eps).sqrt();
         if normed && u < d {
-            if is_q {
-                x = x * inv * q_norm[u];
-            } else {
-                x = x * inv * k_norm[u];
+            let mut wi = u;
+            if comptime![full_norm] {
+                if is_q {
+                    wi = c * d + u;
+                } else {
+                    wi = j * d + u;
+                }
             }
+            let mut w = zero;
+            if is_q {
+                w += q_norm[wi];
+            } else {
+                w += k_norm[wi];
+            }
+            x = x * inv * w;
         }
+        // `red` is written again by the value norm.
+        sync_cube();
     }
     // The rotation, each element against its partner.
     if comptime![rotate] {
@@ -507,15 +625,42 @@ fn attn_prep_kernel(
             }
         }
     }
+    if comptime![has_q_scale] {
+        if is_q {
+            x = x * q_scale[r];
+        }
+    }
+    // The value head, normed without a weight.
+    let mut v = zero;
+    if u < d {
+        if c >= nh {
+            v = yv[v0 + j * d + u];
+            if comptime![has_bias] {
+                v = v + bias[vb + j * d + u];
+            }
+        }
+    }
+    if comptime![has_v_norm] {
+        red[u] = v * v;
+        sync_cube();
+        let mut s = (u - u) + units / 2usize;
+        for _ in 0..steps {
+            if u < s {
+                red[u] = red[u] + red[u + s];
+            }
+            sync_cube();
+            s = s / 2usize;
+        }
+        v = v * (1.0f32 / (red[0] / f32::cast_from(d) + eps).sqrt());
+    }
     if u < d {
         if is_q {
             q_out[(r * nh + c) * d + u] = x;
         } else {
             let slot = usize::cast_from(dest[r]);
-            let at =
-                ((slot / 16usize * usize::cast_from(n_kv) + j) * 16usize + slot % 16usize) * d + u;
+            let at = ((slot / 16usize * nkv + j) * 16usize + slot % 16usize) * d + u;
             pool_k[at] = x;
-            pool_v[at] = y[y0 + usize::cast_from(v_at) + j * d + u];
+            pool_v[at] = v;
         }
     }
 }
@@ -539,91 +684,182 @@ pub trait PagedKernels: burn::backend::Backend {
         call: PagedLaunch,
     ) -> FloatTensor<Self>;
 
-    /// A few rows' query heads, normed and rotated, `[rows, n_head, d]`,
-    /// and the pools with their key and value rows written into the pool
-    /// rows `dest` (in place when nothing else holds the pools); see
-    /// [`AttnPrep`].
-    #[fusion(meta = |_y, _q_norm, _k_norm, _cos, _sin, pool_k, pool_v, _dest, call| (
-        TensorSpec::new(Shape::new([call.rows, call.n_head, call.d]), pool_k.dtype),
+    /// The rows' query heads, normed and rotated, `[rows, n_head, d]`, and
+    /// the pools with their key and value rows written into the pool rows
+    /// `dest` (in place when nothing else holds the pools); see [`AttnPrep`]
+    /// (the optional inputs are any tensor where the launch has none).
+    #[fusion(meta = |_q, _k, _v, _bias, _q_norm, _k_norm, _cos, _sin, _q_scale, pool_k, pool_v, _dest, launch| (
+        TensorSpec::new(
+            Shape::new([launch.call.rows, launch.call.n_head, launch.call.d]),
+            pool_k.dtype,
+        ),
         pool_k.clone(),
         pool_v.clone(),
     ))]
     fn attn_prep(
-        y: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
         q_norm: FloatTensor<Self>,
         k_norm: FloatTensor<Self>,
         cos: FloatTensor<Self>,
         sin: FloatTensor<Self>,
+        q_scale: FloatTensor<Self>,
         pool_k: FloatTensor<Self>,
         pool_v: FloatTensor<Self>,
         dest: IntTensor<Self>,
-        call: AttnPrep,
+        launch: PrepLaunch,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    /// [`PagedKernels::attn_prep`]'s query heads alone, for a layer that
+    /// writes no K/V.
+    #[fusion(dtype = q, shape = Shape::new([launch.call.rows, launch.call.n_head, launch.call.d]))]
+    fn query_prep(
+        q: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        q_norm: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        q_scale: FloatTensor<Self>,
+        launch: PrepLaunch,
+    ) -> FloatTensor<Self>;
+}
+
+/// `x` as is when its rows are unit-stride (a whole tensor or a column
+/// range of a wider one), else a contiguous copy; and its row stride.
+fn rows_of(x: CubeTensor) -> (CubeTensor, usize) {
+    let strides = x.meta.strides();
+    if strides.len() == 2 && strides[1] == 1 {
+        let s = strides[0];
+        (x, s)
+    } else {
+        let x = into_contiguous(x);
+        let s = x.meta.shape()[1];
+        (x, s)
+    }
+}
+
+/// The launch of [`attn_prep_kernel`]: `kv_cubes` is `n_kv`, or 0 for a
+/// query-only launch (whose `k`, `v`, `k_norm`, pools and `dest` are never
+/// read).
+fn prep_launch(
+    [q, k, v]: [CubeTensor; 3],
+    [bias, q_norm, k_norm, cos, sin, q_scale]: [CubeTensor; 6],
+    pool_k: CubeTensor,
+    pool_v: CubeTensor,
+    dest: CubeTensor,
+    launch: &PrepLaunch,
+    kv_cubes: usize,
+) -> CubeTensor {
+    let call = &launch.call;
+    let (q, q_row) = rows_of(q);
+    let (k, k_row) = rows_of(k);
+    let (v, v_row) = rows_of(v);
+    let [bias, q_norm, k_norm, cos, sin, q_scale, dest] =
+        [bias, q_norm, k_norm, cos, sin, q_scale, dest].map(into_contiguous);
+    let q_out = f32_tensor(&q, Shape::new([call.rows, call.n_head, call.d]));
+    let units = call.d.next_power_of_two();
+    let client = q.client.clone();
+    attn_prep_kernel::launch(
+        &client,
+        CubeCount::Static((call.n_head + kv_cubes) as u32, call.rows as u32, 1),
+        CubeDim::new_1d(units as u32),
+        q.into_tensor_arg(),
+        k.into_tensor_arg(),
+        v.into_tensor_arg(),
+        bias.into_tensor_arg(),
+        q_norm.into_tensor_arg(),
+        k_norm.into_tensor_arg(),
+        cos.into_tensor_arg(),
+        sin.into_tensor_arg(),
+        q_scale.into_tensor_arg(),
+        q_out.clone().into_tensor_arg(),
+        pool_k.into_tensor_arg(),
+        pool_v.into_tensor_arg(),
+        dest.into_tensor_arg(),
+        call.n_head as u32,
+        call.n_kv as u32,
+        q_row as u32,
+        k_row as u32,
+        v_row as u32,
+        call.q_at as u32,
+        call.k_at as u32,
+        call.v_at as u32,
+        call.q_stride as u32,
+        call.eps,
+        call.d,
+        call.n_dims,
+        call.neox,
+        launch.rotate,
+        launch.q_norm,
+        launch.k_norm,
+        call.full_norm,
+        call.v_norm,
+        launch.bias,
+        launch.q_scale,
+        units,
+        units.trailing_zeros() as usize,
+    );
+    q_out
 }
 
 impl PagedKernels for CubeBackend {
     fn attn_prep(
-        y: CubeTensor,
+        q: CubeTensor,
+        k: CubeTensor,
+        v: CubeTensor,
+        bias: CubeTensor,
         q_norm: CubeTensor,
         k_norm: CubeTensor,
         cos: CubeTensor,
         sin: CubeTensor,
+        q_scale: CubeTensor,
         pool_k: CubeTensor,
         pool_v: CubeTensor,
         dest: CubeTensor,
-        call: AttnPrep,
+        launch: PrepLaunch,
     ) -> (CubeTensor, CubeTensor, CubeTensor) {
-        let y = into_contiguous(y);
-        let dest = into_contiguous(dest);
-        let y_width = y.shape().dims::<2>()[1];
-        let q_norm = into_contiguous(q_norm);
-        let k_norm = into_contiguous(k_norm);
-        let cos = into_contiguous(cos);
-        let sin = into_contiguous(sin);
-        // In place when nothing else holds a pool, else into a copy.
-        let pool_k = if pool_k.can_mut() {
-            pool_k
-        } else {
-            pool_k.copy()
-        };
-        let pool_v = if pool_v.can_mut() {
-            pool_v
-        } else {
-            pool_v.copy()
-        };
-        let q_out = f32_tensor(&y, Shape::new([call.rows, call.n_head, call.d]));
-        let units = call.d.next_power_of_two();
-        let client = y.client.clone();
-        attn_prep_kernel::launch(
-            &client,
-            CubeCount::Static((call.n_head + call.n_kv) as u32, call.rows as u32, 1),
-            CubeDim::new_1d(units as u32),
-            y.into_tensor_arg(),
-            q_norm.into_tensor_arg(),
-            k_norm.into_tensor_arg(),
-            cos.into_tensor_arg(),
-            sin.into_tensor_arg(),
-            q_out.clone().into_tensor_arg(),
-            pool_k.clone().into_tensor_arg(),
-            pool_v.clone().into_tensor_arg(),
-            dest.into_tensor_arg(),
-            call.n_head as u32,
-            call.n_kv as u32,
-            y_width as u32,
-            call.q_stride as u32,
-            call.k_at as u32,
-            call.v_at as u32,
-            call.eps,
-            call.d,
-            call.n_dims,
-            call.neox,
-            call.rotate,
-            call.q_norm,
-            call.k_norm,
-            units,
-            units.trailing_zeros() as usize,
+        // In place when nothing else holds a contiguous pool (the kernel
+        // writes row `dest[r]` at its contiguous offset), else into a copy.
+        let [pool_k, pool_v] = [pool_k, pool_v].map(|pool| {
+            let pool = into_contiguous(pool);
+            if pool.can_mut() { pool } else { pool.copy() }
+        });
+        let q_out = prep_launch(
+            [q, k, v],
+            [bias, q_norm, k_norm, cos, sin, q_scale],
+            pool_k.clone(),
+            pool_v.clone(),
+            dest,
+            &launch,
+            launch.call.n_kv,
         );
         (q_out, pool_k, pool_v)
+    }
+
+    fn query_prep(
+        q: CubeTensor,
+        bias: CubeTensor,
+        q_norm: CubeTensor,
+        cos: CubeTensor,
+        sin: CubeTensor,
+        q_scale: CubeTensor,
+        launch: PrepLaunch,
+    ) -> CubeTensor {
+        // Never written or read: one buffer each, since two writable
+        // bindings of one buffer may not share a launch.
+        let none = || f32_tensor(&q, Shape::new([1]));
+        let (pool_k, pool_v, dest) = (none(), none(), none());
+        prep_launch(
+            [q.clone(), q.clone(), q],
+            [bias, q_norm.clone(), q_norm, cos, sin, q_scale],
+            pool_k,
+            pool_v,
+            dest,
+            &launch,
+            0,
+        )
     }
 
     fn paged_attention_decode(
@@ -767,45 +1003,98 @@ pub(crate) fn decode(
     ))
 }
 
-/// [`PagedKernels::attn_prep`] on tensors: `y` `[rows, width]`, the norm
-/// weights `[d]` (any tensor when the call has none), the RoPE rows `[1, 1,
-/// rows, n_dims / 2]` (any tensor when it does not rotate), the pools and
-/// the pool row of every row, `dest` `[rows]`. Returns the query heads
-/// `[rows, n_head, d]` and the written pools.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the row, the weights, the RoPE rows and both pools are independent tensors"
-)]
+/// The checks and the launch description of a prep call over the rows of
+/// `q` `[rows, width]`, with the optional inputs of `extras` in launch order
+/// (`q` itself where the call has none: the launch takes any tensor there,
+/// and a view made for it would cost the host an operation of its own).
+fn prepare(
+    q: &BTensor<2>,
+    extras: PrepExtras,
+    call: &AttnPrep,
+) -> (
+    PrepLaunch,
+    [FloatTensor<Dispatch>; 4],
+    [FloatTensor<Dispatch>; 2],
+) {
+    assert!(
+        call.d <= MAX_PREP_DIM
+            && call.n_dims <= call.d
+            && (!call.full_norm || call.q_stride == call.d),
+        "head of {}",
+        call.d
+    );
+    let any = || q.clone().into_dispatch();
+    let launch = PrepLaunch {
+        call: call.clone(),
+        bias: extras.bias.is_some(),
+        q_norm: extras.q_norm.is_some(),
+        k_norm: extras.k_norm.is_some(),
+        rotate: extras.rope.is_some(),
+        q_scale: extras.q_scale.is_some(),
+    };
+    let (cos, sin) = match extras.rope {
+        Some((cos, sin)) => (cos.into_dispatch(), sin.into_dispatch()),
+        None => (any(), any()),
+    };
+    (
+        launch,
+        [
+            extras.bias.map_or_else(any, BTensor::into_dispatch),
+            extras.q_norm.map_or_else(any, BTensor::into_dispatch),
+            extras.k_norm.map_or_else(any, BTensor::into_dispatch),
+            extras.q_scale.map_or_else(any, BTensor::into_dispatch),
+        ],
+        [cos, sin],
+    )
+}
+
+/// [`PagedKernels::attn_prep`] on tensors: the projected rows `rows`
+/// (`[rows, width]` each), the optional inputs, the pools and the pool row
+/// of every row, `dest` `[rows]`. Returns the query heads `[rows, n_head,
+/// d]` and the written pools.
 pub(crate) fn attn_prep(
-    y: BTensor<2>,
-    q_norm: BTensor<1>,
-    k_norm: BTensor<1>,
-    cos: BTensor<4>,
-    sin: BTensor<4>,
+    rows: PrepInputs,
+    extras: PrepExtras,
     pool_k: BTensor<4>,
     pool_v: BTensor<4>,
     dest: BTensor<1, Int>,
     call: &AttnPrep,
 ) -> (BTensor<3>, BTensor<4>, BTensor<4>) {
-    assert!(
-        call.d <= MAX_PREP_DIM && call.n_dims <= call.d,
-        "head of {}",
-        call.d
-    );
+    let (launch, [bias, q_norm, k_norm, q_scale], [cos, sin]) = prepare(&rows.q, extras, call);
     let (q, k, v) = <Dispatch as PagedKernels>::attn_prep(
-        y.into_dispatch(),
-        q_norm.into_dispatch(),
-        k_norm.into_dispatch(),
-        cos.into_dispatch(),
-        sin.into_dispatch(),
+        rows.q.into_dispatch(),
+        rows.k.into_dispatch(),
+        rows.v.into_dispatch(),
+        bias,
+        q_norm,
+        k_norm,
+        cos,
+        sin,
+        q_scale,
         pool_k.into_dispatch(),
         pool_v.into_dispatch(),
         dest.into_dispatch(),
-        call.clone(),
+        launch,
     );
     (
         BTensor::from_dispatch(q),
         BTensor::from_dispatch(k),
         BTensor::from_dispatch(v),
     )
+}
+
+/// [`PagedKernels::query_prep`] on tensors: the query heads `[rows, n_head,
+/// d]` of the query rows `q` (`[rows, width]`) of a layer that writes no
+/// K/V (`k_norm` and the value norm are not read).
+pub(crate) fn query_prep(q: BTensor<2>, extras: PrepExtras, call: &AttnPrep) -> BTensor<3> {
+    let (launch, [bias, q_norm, _, q_scale], [cos, sin]) = prepare(&q, extras, call);
+    BTensor::from_dispatch(<Dispatch as PagedKernels>::query_prep(
+        q.into_dispatch(),
+        bias,
+        q_norm,
+        cos,
+        sin,
+        q_scale,
+        launch,
+    ))
 }

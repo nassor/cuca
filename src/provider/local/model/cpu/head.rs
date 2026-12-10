@@ -96,6 +96,7 @@
 //! `4 * S * n_embd` for a gated-residual head, which also keeps an index row
 //! of `2 * dim` floats per slot when its block attends sparsely).
 
+use super::super::mtp::{DraftPick, Proposal};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -487,7 +488,7 @@ impl Transformer {
         first: u32,
         len: usize,
         k: usize,
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<Vec<u32>, CucaError> {
         if len == 0 || hidden.len() != head.w.width {
             return Err(err("head draft: needs the hidden row of the last position"));
@@ -513,6 +514,10 @@ impl Transformer {
         let mut hidden = Cow::Borrowed(hidden);
         let mut token = first;
         for step in 0..k {
+            // A draft the engine would drop whatever it is is not run.
+            if step > 0 && !pick.more() {
+                break;
+            }
             let emb = self.embedding_rows(&[token])?;
             let (mut logits, next_hidden) = self
                 .head_step(
@@ -524,7 +529,9 @@ impl Transformer {
                     ranked.as_deref(),
                 )
                 .map_err(candle_err)?;
-            let Some(next) = pick(&mut logits) else { break };
+            let Some(next) = pick.pick(Proposal::Logits(&mut logits)) else {
+                break;
+            };
             token = next;
             drafts.push(token);
             hidden = Cow::Owned(next_hidden);

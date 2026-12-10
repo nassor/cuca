@@ -37,7 +37,7 @@ The names are the presets of [Choose a model](@/local/models.md). The GPU column
 | `gemma4-e2b-q8_0` | Passes | Not run | |
 | `gemma4-e4b-q4_0` | Passes | Not run | |
 | `gemma4-e4b-q8_0` | Known limit | Not run | can skip its reasoning block |
-| `gemma4-26b-a4b-q4_0` | Passes | Not supported | CPU only, resident or tiered experts; a GPU load fails |
+| `gemma4-26b-a4b-q4_0` | Passes | Not run | resident or tiered experts; the GPU path matches the CPU on a tiny model |
 | `gemma3-270m-q8_0` | Known limit | Matches CPU | fails on long prompts; no thinking or tools |
 | `gemma3-1b-q4_0` | Passes | Passes | no thinking or tools |
 | `qwen3-0.6b-q8_0` | Passes | Matches CPU | |

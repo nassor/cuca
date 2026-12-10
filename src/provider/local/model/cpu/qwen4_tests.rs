@@ -138,6 +138,7 @@ fn qwen4_batched_rows_equal_solo_rows() {
                     state: StateSlot(i),
                     want: Want::All,
                     hidden: Hidden::Residual,
+                    greedy: false,
                 })
                 .collect(),
             exact: true,
@@ -207,6 +208,7 @@ fn qwen4_snapshot_restores_at_a_block() {
                 state: StateSlot(0),
                 want: Want::None,
                 hidden: Hidden::None,
+                greedy: false,
             }],
             exact: true,
         };
@@ -235,6 +237,7 @@ fn qwen4_snapshot_restores_at_a_block() {
             state: StateSlot(1),
             want: Want::All,
             hidden: Hidden::None,
+            greedy: false,
         }],
         exact: true,
     };

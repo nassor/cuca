@@ -191,16 +191,22 @@ pub(crate) mod gated;
 pub(crate) mod gated_kernel;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod gpu;
+#[cfg(feature = "provider-local-gpu")]
+pub(crate) mod greedy_kernel;
 pub(crate) mod hc;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod hc_kernel;
 pub(crate) mod kvquant;
 pub(crate) mod layout;
+#[cfg(feature = "provider-local-gpu")]
+pub(crate) mod mla_kernel;
 pub(crate) mod moe;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod moe_kernel;
 pub(crate) mod mtp;
 pub(crate) mod ngram;
+#[cfg(feature = "provider-local-gpu")]
+pub(crate) mod norm_kernel;
 pub(crate) mod paged;
 #[cfg(feature = "provider-local-gpu")]
 pub(crate) mod paged_kernel;
@@ -280,6 +286,15 @@ pub(crate) struct SeqRows<'a> {
     pub(crate) want: Want,
     /// Which final-norm hidden rows it returns next to them.
     pub(crate) hidden: cpu::Hidden,
+    /// The caller reads only the greedy choice of each logits row (a greedy
+    /// request): a model may return [`Forward::picks`](cpu::Forward::picks)
+    /// instead of the logits. The GPU engine does, choosing on the device;
+    /// the others return the logits.
+    #[cfg_attr(
+        not(feature = "provider-local-gpu"),
+        expect(dead_code, reason = "only the GPU engine returns picks")
+    )]
+    pub(crate) greedy: bool,
 }
 
 /// One forward step over the rows of several sequences, see
@@ -313,6 +328,7 @@ impl<'a> Batch<'a> {
                 state: StateSlot(0),
                 want,
                 hidden,
+                greedy: false,
             }],
             exact,
         }
@@ -1202,6 +1218,21 @@ impl Model {
     /// Bytes of K/V data the block pools hold.
     pub(crate) fn kv_pool_bytes(&self) -> u64 {
         on_model!(self, m => m.kv_pool_bytes())
+    }
+
+    /// The ids `tokenizer.ggml.suppress_tokens` names: what a model that
+    /// returns greedy picks ([`SeqRows::greedy`]) excludes from them, as the
+    /// engine masks them in the logits it reads. The models that only
+    /// return logits ignore it.
+    pub(crate) fn set_suppressed(&mut self, ids: &[u32]) {
+        match self {
+            Model::Cpu(_) => {}
+            #[cfg(feature = "provider-local-gpu")]
+            Model::Gpu(m) => m.set_suppressed(ids),
+            #[cfg(feature = "provider-local-gpu")]
+            Model::Split(m) => m.set_suppressed(ids),
+            Model::Chain(m) => m.set_suppressed(ids),
+        }
     }
 }
 

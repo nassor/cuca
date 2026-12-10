@@ -72,7 +72,7 @@ Start from the memory you can spare. A model needs about its file size plus a K/
 | `gemma4-e2b-iq4_xs` | Gemma 4 E2B | 2.98 | 0.48 / 0.33 | yes | yes |
 | `gemma4-e4b-q4_0` | Gemma 4 E4B | 4.59 | 1.47 / 1.00 | yes | yes |
 | `gemma4-e4b-q8_0` | Gemma 4 E4B | 8.03 | 1.47 / 1.00 | yes | yes |
-| `gemma4-26b-a4b-q4_0` | Gemma 4 26B-A4B | 14.62 | 6.18 / CPU only | yes | yes |
+| `gemma4-26b-a4b-q4_0` | Gemma 4 26B-A4B | 14.62 | 6.18 / about 4.3 (estimate) | yes | yes |
 | `gemma3-270m-q8_0` | Gemma 3 270M | 0.29 | 0.45 / 0.30 | no | no |
 | `gemma3-1b-q4_0` | Gemma 3 1B | 0.72 | 0.65 / 0.43 | no | no |
 | `qwen3-0.6b-q8_0` | Qwen 3 0.6B | 0.64 | 3.76 / 2.82 | yes | yes |
@@ -105,7 +105,7 @@ The number after `q` is the bits per weight. This is quantization: Q4_0 keeps ea
 
 Notes that change what you do:
 
-- `gemma4-26b-a4b-q4_0` runs on the CPU only. The GPU engine rejects it. Its experts can stay in RAM (resident) or be tiered.
+- `gemma4-26b-a4b-q4_0` runs on the CPU or on one GPU, not split across `shards`. Its experts can stay resident or be tiered. Its GPU K/V size is computed from its layout, not measured.
 - `mistral-small-4-119b-q4_0` is two files, 39.92 GB and 27.79 GB. They download together and open as one model, see [Model files and downloads](@/local/model-sources.md). Resident it needs 67.7 GB of RAM plus 0.76 GB of K/V cache. Tiered experts need less.
 - `qwen3.5-0.8b-q8_0` has a draft head inside its file, so `drafter "in-trunk"` works with it. See [Speculative decoding](@/local/drafting.md).
 - The `qwen4-35b-a3b-*` presets are two files each: the model, then an 11.52 GB n-gram embedding table that every quant shares. They also have a draft head, so `drafter "in-trunk"` works with them, on the CPU or on a GPU; `draft_vocab "qwen4"` makes its draft steps cheaper. The DFlash 2 drafter `RadixArk/Qwen4-35B-A3B-Dflash2` pairs with them too (see [Speculative decoding](@/local/drafting.md)). On a GPU they take no `gpu_layers` split, no layer stages and no K/V transfer.
@@ -121,15 +121,15 @@ What was run on which model is on [Support status and known limits](@/local/veri
 A drafter is a small model that guesses the next few tokens so the main model can check them in one pass. This is speculative decoding. A drafter is used through `drafter`, never as `source`.
 
 - `gemma4-e2b-mtp-f16` (0.17 GB) drafts for the Gemma 4 E2B presets.
-- `muse-glimmer-30b-dflash-q4_0` (1.45 GB) drafts for `muse-glimmer-30b-q4_0`, on the CPU only.
+- `muse-glimmer-30b-dflash-q4_0` (1.45 GB) drafts for `muse-glimmer-30b-q4_0`, on the CPU or on a GPU that holds the whole model.
 
 ## Supported architectures
 
-The architecture is the model's design, stored in the file as `general.architecture`. The loader picks the forward pass from it. Every main-model architecture runs on the CPU and on a GPU, except the Gemma 4 mixture of experts (26B-A4B), which is CPU only.
+The architecture is the model's design, stored in the file as `general.architecture`. The loader picks the forward pass from it. Every main-model architecture runs on the CPU and on a GPU.
 
 | Architecture | Models | Notes |
 |---|---|---|
-| `gemma4` | Gemma 4 (E2B, E4B, 26B-A4B) | 26B-A4B is a mixture of experts, CPU only |
+| `gemma4` | Gemma 4 (E2B, E4B, 26B-A4B) | 26B-A4B is a mixture of experts, not split over several GPUs |
 | `gemma3` | Gemma 3 (270M, 1B) | |
 | `llama` | Llama-style models, such as DeepSeek-R1-Distill-Llama and Mistral-style models | |
 | `qwen2` | DeepSeek-R1-Distill-Qwen and other Qwen 2.5 models | |
@@ -149,7 +149,7 @@ The architecture is the model's design, stored in the file as `general.architect
 | `mistral4` | Mistral Small 4 (119B) | mixture of experts, not split over several GPUs |
 | `deepseek41` | DeepSeek-V4.1 Flash | mixture of experts, no preset, not split over several GPUs; see [Run DeepSeek-V4.1](@/local/deepseek-v41.md) |
 | `gemma4-assistant` | the Gemma 4 drafter | through `drafter` only |
-| `mistral4-eagle` | the Mistral Small 4 drafter | through `drafter` only, CPU only |
+| `mistral4-eagle` | the Mistral Small 4 drafter | through `drafter` only |
 
 A file with another architecture fails the load with an error that names it and lists the supported ones:
 

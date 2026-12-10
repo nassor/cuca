@@ -405,35 +405,89 @@ fn take_block_draft(a_j: f64, e_prev: f64, t_j: f64, t_next: f64, f: f64) -> boo
     a_j * (t_j + f) > e_prev * (t_next - t_j)
 }
 
+/// Per-round decay of a [`Rate`]'s sums, applied to both modes at every
+/// recorded round: a mode's estimate is about its last twenty rounds, and
+/// the history of a mode that has not run for a while fades, so a probe of
+/// it measures the text as it is now.
+const RATE_DECAY: f64 = 0.95;
+
+/// Decayed sums of the tokens one mode advanced and the seconds it took:
+/// its throughput is their ratio, the tokens per second of the recent
+/// rounds taken together, not an average of per-round ratios (a rejected
+/// round of a drafter that wins on average weighs as one round of its
+/// seconds, not as a collapse of the average).
+#[derive(Debug, Clone, Copy, Default)]
+struct Rate {
+    tokens: f64,
+    secs: f64,
+    /// Rounds recorded, the first (a warm-up: kernel compilation, autotune)
+    /// excluded.
+    n: u32,
+    skipped: bool,
+}
+
+impl Rate {
+    /// Tokens per second (0 before any round).
+    fn value(&self) -> f64 {
+        if self.secs > 0.0 {
+            self.tokens / self.secs
+        } else {
+            0.0
+        }
+    }
+
+    fn age(&mut self) {
+        self.tokens *= RATE_DECAY;
+        self.secs *= RATE_DECAY;
+    }
+
+    fn add(&mut self, tokens: usize, secs: f64) {
+        if !self.skipped {
+            self.skipped = true;
+            return;
+        }
+        self.tokens += tokens as f64;
+        self.secs += secs;
+        self.n += 1;
+    }
+}
+
 /// Decides, round by round, whether to draft: speculation runs only while its
-/// measured throughput (tokens per second of a draft-plus-verify round,
-/// acceptance and device costs included) is at least `MARGIN` (2 %) above
-/// that of plain decoding, so the worst case is plain decoding plus the cost
-/// of occasional probes.
+/// measured throughput (the [`Rate`] of draft-plus-verify rounds, acceptance
+/// and device costs included) is at least `MARGIN` (2 %) above that of plain
+/// decoding, so the worst case is plain decoding plus the cost of occasional
+/// probes.
 ///
 /// It measures plain decoding first (two rounds after a discarded warm-up),
-/// then speculation. While plain decoding is faster it re-probes with two
-/// speculative rounds after `probe_every` plain rounds, doubling the interval
-/// (up to `MAX_PROBE_EVERY`) after every failed probe, so a text that never
-/// benefits costs about `2 / probe_every` of the speculative round cost; while
-/// speculation is faster it refreshes the plain estimate with two plain rounds
-/// every `REFRESH_EVERY` rounds.
+/// then speculation. While plain decoding is faster it re-probes with
+/// `PROBE_ROUNDS` speculative rounds after `probe_every` plain rounds,
+/// doubling the interval after every failed probe up to `MAX_PROBE_EVERY`,
+/// so a text that never benefits costs about `PROBE_ROUNDS /
+/// MAX_PROBE_EVERY` of the speculative round cost; while speculation is
+/// faster it refreshes the plain estimate with two plain rounds every
+/// `REFRESH_EVERY` rounds. State: two [`Rate`]s and four counters per
+/// concurrency class.
 #[derive(Debug, Clone, Default)]
 struct Governor {
-    plain: Ema,
-    spec: Ema,
+    plain: Rate,
+    spec: Rate,
     /// Rounds left in a forced probe or refresh, and the mode it forces.
     forced: u32,
     forced_spec: bool,
     /// Rounds since the last probe (plain mode) or refresh (speculative mode).
     since: u32,
     probe_every: u32,
+    /// Test-only: every round drafts once `forced` is spent.
+    #[cfg(test)]
+    always: bool,
 }
 
 impl Governor {
     const MIN_SAMPLES: u32 = 2;
-    const PROBE_EVERY: u32 = 32;
-    const MAX_PROBE_EVERY: u32 = 512;
+    const PROBE_EVERY: u32 = 16;
+    const MAX_PROBE_EVERY: u32 = 256;
+    /// Rounds of one probe: enough that one rejected round does not decide it.
+    const PROBE_ROUNDS: u32 = 3;
     const REFRESH_EVERY: u32 = 64;
     /// Speculation must beat plain decoding by this factor to stay on.
     const MARGIN: f64 = 1.02;
@@ -447,6 +501,10 @@ impl Governor {
             self.forced -= 1;
             return self.forced_spec;
         }
+        #[cfg(test)]
+        if self.always {
+            return true;
+        }
         if self.plain.n < Self::MIN_SAMPLES + u32::from(!self.plain.skipped) {
             return false;
         }
@@ -455,7 +513,7 @@ impl Governor {
         }
         let interval = self.probe_every.max(Self::PROBE_EVERY);
         self.since += 1;
-        if self.spec.value >= self.plain.value * Self::MARGIN {
+        if self.spec.value() >= self.plain.value() * Self::MARGIN {
             if self.since >= Self::REFRESH_EVERY {
                 self.since = 0;
                 self.forced = 1;
@@ -466,7 +524,7 @@ impl Governor {
             true
         } else if self.since >= interval {
             self.since = 0;
-            self.forced = 1;
+            self.forced = Self::PROBE_ROUNDS - 1;
             self.forced_spec = true;
             true
         } else {
@@ -476,30 +534,36 @@ impl Governor {
 
     /// Record a finished round: `tokens` advanced in `secs`.
     fn record(&mut self, spec: bool, tokens: usize, secs: f64) {
+        #[cfg(test)]
+        if self.always {
+            return;
+        }
         if secs <= 0.0 {
             return;
         }
-        let tps = tokens as f64 / secs;
-        let was_probe = spec && self.spec.value < self.plain.value * Self::MARGIN;
+        let was_probe = spec && self.spec.value() < self.plain.value() * Self::MARGIN;
+        // A round more than `OUTLIER` times slower than plain decoding is a
+        // first-shape compile (GPU autotune, shader build), not a cost the
+        // next rounds will pay: keep it out of the estimate.
+        if spec
+            && self.plain.n >= Self::MIN_SAMPLES
+            && self.spec.n < Self::MIN_SAMPLES
+            && tokens as f64 / secs * Self::OUTLIER < self.plain.value()
+        {
+            return;
+        }
+        self.plain.age();
+        self.spec.age();
         if spec {
-            // A round more than `OUTLIER` times slower than plain decoding is
-            // a first-shape compile (GPU autotune, shader build), not a cost
-            // the next rounds will pay: keep it out of the estimate.
-            if self.plain.n >= Self::MIN_SAMPLES
-                && tps * Self::OUTLIER < self.plain.value
-                && self.spec.n < Self::MIN_SAMPLES
-            {
-                return;
-            }
-            self.spec.record(tps);
+            self.spec.add(tokens, secs);
         } else {
-            self.plain.record(tps);
+            self.plain.add(tokens, secs);
         }
         // A probe that fails doubles the interval before the next one.
         if was_probe
             && self.forced == 0
             && self.spec.n >= Self::MIN_SAMPLES
-            && self.spec.value < self.plain.value * Self::MARGIN
+            && self.spec.value() < self.plain.value() * Self::MARGIN
         {
             self.probe_every =
                 (self.probe_every.max(Self::PROBE_EVERY) * 2).min(Self::MAX_PROBE_EVERY);
@@ -509,21 +573,12 @@ impl Governor {
 
 #[cfg(test)]
 impl Governor {
-    /// A governor that keeps speculating (as if speculation measured far
-    /// faster than plain decoding), so tests exercise the drafting path
-    /// whatever the tiny model's timings.
+    /// A governor that keeps speculating whatever it measures, so tests
+    /// exercise the drafting path whatever the tiny model's timings (after
+    /// the rounds `forced` sets, when a test sets them).
     fn always_speculating() -> Self {
         Self {
-            plain: Ema {
-                value: 1.0,
-                n: Self::MIN_SAMPLES,
-                skipped: true,
-            },
-            spec: Ema {
-                value: f64::MAX,
-                n: Self::MIN_SAMPLES,
-                skipped: true,
-            },
+            always: true,
             ..Self::default()
         }
     }
@@ -648,19 +703,12 @@ impl Engine {
         let hp = super::model::read_hparams(&content)?;
         let context_length = super::resolve_context_length(config.context_length, hp.n_ctx_train);
         // A separate drafter file is indexed before the model loads: its
-        // architecture says which drafter to open, and an EAGLE drafter runs
-        // on the CPU only.
+        // architecture says which drafter to open.
         let file_drafter = match drafter {
             Some(ResolvedDrafter::File(dp)) => Some(open_gguf(dp, &config.shard_dirs)?),
             _ => None,
         };
         let file_arch = file_drafter.as_ref().map_or("", architecture_of);
-        if file_arch == Arch::Mistral4Eagle.name() && config.device != LocalDevice::Cpu {
-            return Err(CucaError::Config(format!(
-                "the EAGLE drafter runs on the CPU only, not on {:?}",
-                config.device
-            )));
-        }
         stage::check_stages(&hp, config, file_arch)?;
         if hp.behavior.gated_residual
             && config.device != LocalDevice::Cpu
@@ -735,11 +783,11 @@ impl Engine {
                 &config.engram,
             )?,
         };
-        // Only the in-trunk head and a DFlash 2 drafter rank a draft
-        // vocabulary.
+        // Only the in-trunk head, a DFlash 2 drafter and the Gemma 4
+        // assistant on a GPU rank a draft vocabulary.
         let ranks_none = |what: &str| {
             Err(CucaError::Config(format!(
-                "draft_vocab {:?} needs a drafter that ranks a vocabulary (the in-trunk head or a DFlash 2 drafter), not {what}",
+                "draft_vocab {:?} needs a drafter that ranks a vocabulary (the in-trunk head, a DFlash 2 drafter or the Gemma 4 assistant on a GPU), not {what}",
                 config.draft_vocab
             )))
         };
@@ -762,9 +810,13 @@ impl Engine {
                         context_length,
                         &config.draft_vocab,
                     ),
-                    _ if !default_vocab => ranks_none("this drafter file"),
-                    a if a == Arch::Mistral4Eagle.name() => Drafter::open_eagle(dc, &model),
-                    _ => Drafter::open(dc, &model, context_length),
+                    a if a == Arch::Mistral4Eagle.name() => {
+                        if !default_vocab {
+                            return ranks_none("the EAGLE drafter");
+                        }
+                        Drafter::open_eagle(dc, &model)
+                    }
+                    _ => Drafter::open(dc, &model, context_length, &config.draft_vocab),
                 },
                 (ResolvedDrafter::File(dp), None) => Err(local_err(format!(
                     "the drafter file `{}` was not indexed",
@@ -830,7 +882,7 @@ impl Engine {
         reason = "the engine's parts; a struct would only rename them"
     )]
     fn new(
-        model: Model,
+        mut model: Model,
         tokenizer: Arc<Tokenizer>,
         format: ChatFormat,
         sampling: Sampling,
@@ -840,6 +892,8 @@ impl Engine {
         draft_tokens: usize,
         stats: Arc<DraftCounters>,
     ) -> Self {
+        // A model that picks greedy tokens itself masks what the host would.
+        model.set_suppressed(tokenizer.suppressed_tokens());
         let pools = KvPools::new(model.kv_layout());
         let serving = Arc::<ServingCounters>::default();
         serving
@@ -1495,7 +1549,15 @@ pub(crate) mod testing {
     ) -> Engine {
         let mut e = chain_engine(file, context_length, links, 0.0, None, 1);
         let content = gguf::Content::open(&drafter.path).unwrap();
-        e.set_drafter(Drafter::open(&content, &e.model, context_length).unwrap());
+        e.set_drafter(
+            Drafter::open(
+                &content,
+                &e.model,
+                context_length,
+                &super::super::DraftVocab::Prefix,
+            )
+            .unwrap(),
+        );
         e.draft_tokens = draft_tokens;
         e.force_speculation();
         e
@@ -1656,7 +1718,15 @@ pub(crate) mod testing {
             None,
         );
         let content = gguf::Content::open(&drafter.path).unwrap();
-        e.set_drafter(Drafter::open(&content, &e.model, context_length).unwrap());
+        e.set_drafter(
+            Drafter::open(
+                &content,
+                &e.model,
+                context_length,
+                &super::super::DraftVocab::Prefix,
+            )
+            .unwrap(),
+        );
         e.draft_tokens = draft_tokens;
         e
     }
@@ -2369,6 +2439,69 @@ mod tests {
         assert!(spec_late > 800, "{spec_late}");
     }
 
+    /// Speculative rounds of a drafter that wins on average, `cost` seconds
+    /// each, yielding 2 tokens three times in four and 1 otherwise (a
+    /// rejected draft), in a fixed pseudo-random order; `bad` rounds yield 1
+    /// token whatever the draw. Plain rounds cost 1 s per token. Returns,
+    /// per round, whether it drafted, and the tokens per second of the run.
+    fn noisy(rounds: usize, cost: f64, bad: std::ops::Range<usize>) -> (Vec<bool>, f64) {
+        let mut g = Governor::default();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let (mut tokens, mut secs) = (0usize, 0.0f64);
+        let spec = (0..rounds)
+            .map(|round| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let accepted = !state.is_multiple_of(4) && !bad.contains(&round);
+                let spec = g.want_spec();
+                let (t, s) = if spec {
+                    (1 + usize::from(accepted), cost)
+                } else {
+                    (1, 1.0)
+                };
+                g.record(spec, t, s);
+                tokens += t;
+                secs += s;
+                spec
+            })
+            .collect();
+        (spec, tokens as f64 / secs)
+    }
+
+    /// 1.75 tokens per 1.5 s round (1.17x): rejected rounds come in runs of
+    /// a few, and speculation stays on through them.
+    #[test]
+    fn governor_keeps_a_noisy_winner_on() {
+        let (spec, speed) = noisy(2000, 1.5, 0..0);
+        let on = spec[100..].iter().filter(|&&s| s).count();
+        assert!(on > 1800, "{on} of 1900 rounds drafted");
+        assert!(speed > 1.12, "{speed}");
+    }
+
+    /// 1.75 tokens per 1.9 s round (0.92x) loses on average however lucky
+    /// a stretch is: speculation is off but for the probes and the lucky
+    /// probes' short runs, which cost about 1 % of plain decoding.
+    #[test]
+    fn governor_turns_a_noisy_loser_off() {
+        let (spec, speed) = noisy(3000, 1.9, 0..0);
+        let on = spec[200..].iter().filter(|&&s| s).count();
+        assert!(on < 280, "{on} of 2800 rounds drafted");
+        assert!(speed > 0.985, "{speed}");
+    }
+
+    /// Twenty rejected rounds in a row turn a winner off, and a probe a
+    /// bounded number of rounds later turns it back on.
+    #[test]
+    fn governor_recovers_after_a_bad_stretch() {
+        let (spec, _) = noisy(1200, 1.5, 300..320);
+        let after = spec[400..].iter().filter(|&&s| s).count();
+        assert!(
+            after > 720,
+            "{after} of 800 rounds drafted after the stretch"
+        );
+    }
+
     /// The verification-cost table answers every row count: flat before any
     /// measurement, from the one measured count, then interpolated between
     /// and extrapolated beyond the measured counts (never downward).
@@ -2829,6 +2962,94 @@ mod tests {
         );
     }
 
+    /// The GPU of `local { model { device ... } }` in cuca-test.kdl; `None`
+    /// (with a `SKIP` line) without one.
+    #[cfg(feature = "provider-local-gpu")]
+    fn test_gpu() -> Option<LocalDevice> {
+        let device = crate::test_config::get()
+            .local_devices()
+            .and_then(|d| d.first().copied())
+            .filter(|d| *d != LocalDevice::Cpu);
+        if device.is_none() {
+            println!(
+                "SKIP: set `local {{ model {{ device ... }} }}` in cuca-test.kdl to a GPU device"
+            );
+        }
+        device
+    }
+
+    /// A greedy engine over `model` loaded whole on the GPU `device`, with
+    /// `ctx` positions.
+    #[cfg(feature = "provider-local-gpu")]
+    fn gpu_engine(
+        model: &crate::provider::local::model::tiny::TinyModel,
+        ctx: usize,
+        device: LocalDevice,
+    ) -> Engine {
+        use crate::provider::local::model::gpu::GpuTransformer;
+        let content = gguf::Content::open(&model.path).unwrap();
+        let (sizing, step) = testing::tiny_sizing(ctx, 1, None, None);
+        let gpu = GpuTransformer::load_placed(
+            &content,
+            ctx,
+            device,
+            &[],
+            &super::super::ExpertPlacement::Resident,
+            &sizing,
+            &super::super::EngramCache::default(),
+        )
+        .unwrap();
+        testing::engine_over(Model::Gpu(gpu), ctx, 0.0, None, sizing, step)
+    }
+
+    /// Greedy output of `model` on the GPU `device` (`ctx` positions, at most
+    /// `max` new tokens) with the drafter `open` makes for an engine, `k`
+    /// drafts per round for each `k` of `ks`, equals plain greedy output on
+    /// the same GPU over three prompts: the same tokens, usage and cached
+    /// ids. `check` sees every speculative engine after its reply. Returns
+    /// the drafts proposed.
+    #[cfg(feature = "provider-local-gpu")]
+    fn gpu_speculation_equals_plain(
+        model: &crate::provider::local::model::tiny::TinyModel,
+        ctx: usize,
+        device: LocalDevice,
+        max: Option<u32>,
+        ks: &[usize],
+        open: &dyn Fn(&Engine) -> Drafter,
+        check: &dyn Fn(&Engine, &str),
+    ) -> u64 {
+        let prompts: [&[u32]; 3] = [&PROMPT, &[2, 9, 9, 9, 10], &[2, 13, 12, 11, 10, 9, 13]];
+        let mut drafted = 0;
+        for &k in ks {
+            for prompt in prompts {
+                let mut plain = gpu_engine(model, ctx, device);
+                let mut spec = gpu_engine(model, ctx, device);
+                let drafter = open(&spec);
+                spec.set_drafter(drafter);
+                spec.draft_tokens = k;
+                spec.force_speculation();
+                let expected = run(&mut plain, prompt, max);
+                let got = run(&mut spec, prompt, max);
+                let what = format!("k {k}, prompt {prompt:?}");
+                assert_same_reply(&got, &expected, &what);
+                assert_eq!(spec.last_ids, plain.last_ids, "{what}");
+                check(&spec, &what);
+                drafted += spec.stats.snapshot().drafted;
+            }
+        }
+        drafted
+    }
+
+    /// The committed pairs of the GPU in-trunk head of `e`, the deferred
+    /// rows included.
+    #[cfg(feature = "provider-local-gpu")]
+    fn gpu_head_len(e: &Engine) -> usize {
+        match e.drafters.as_slice() {
+            [d @ Drafter::GpuInTrunk(head, _), ..] => head.len() + d.pending(),
+            _ => panic!("the engine has no GPU in-trunk head"),
+        }
+    }
+
     /// `qwen4exp` on a GPU (the device of `local { model { device ... } }` in
     /// cuca-test.kdl; skipped without one): the in-trunk head runs on the
     /// GPU, observes the residual rows the GPU returns, and the GPU rolls a
@@ -2840,71 +3061,136 @@ mod tests {
     #[test]
     fn qwen4_gpu_in_trunk_head_equals_plain_greedy() {
         use super::super::DraftVocab;
-        use crate::provider::local::model::gpu::GpuTransformer;
         use crate::provider::local::model::tiny::{TinyQwen4, VOCAB, write_qwen4};
-        let Some(device) = crate::test_config::get()
-            .local_devices()
-            .and_then(|d| d.first().copied())
-            .filter(|d| *d != LocalDevice::Cpu)
-        else {
-            println!(
-                "SKIP: set `local {{ model {{ device ... }} }}` in cuca-test.kdl to a GPU device"
-            );
+        let Some(device) = test_gpu() else {
             return;
         };
         let model = write_qwen4(&TinyQwen4::default());
         let content = gguf::Content::open(&model.path).unwrap();
-        let ctx = 96;
-        let load = || {
-            let (sizing, step) = testing::tiny_sizing(ctx, 1, None, None);
-            let gpu = GpuTransformer::load_placed(
-                &content,
-                ctx,
-                device,
-                &[],
-                &super::super::ExpertPlacement::Resident,
-                &sizing,
-                &super::super::EngramCache::default(),
-            )
-            .unwrap();
-            testing::engine_over(Model::Gpu(gpu), ctx, 0.0, None, sizing, step)
-        };
         let path = std::env::temp_dir().join(format!(
             "cuca-engine-draft-vocab-{}.txt",
             std::process::id()
         ));
         std::fs::write(&path, format!("# n_vocab={VOCAB}\n2 9 10 11 12\n8 13 14\n")).unwrap();
-        let prompts: [&[u32]; 3] = [&PROMPT, &[2, 9, 9, 9, 10], &[2, 13, 12, 11, 10, 9, 13]];
         let mut drafted = 0;
         for vocab in [DraftVocab::Prefix, DraftVocab::File(path.clone())] {
-            for k in [1usize, 3, 8] {
-                for prompt in prompts {
-                    let mut plain = load();
-                    let mut spec = load();
-                    spec.set_drafter(
-                        Drafter::open_in_trunk(&content, &spec.model, &vocab).unwrap(),
-                    );
-                    spec.draft_tokens = k;
-                    spec.force_speculation();
-                    let expected = run(&mut plain, prompt, Some(60));
-                    let got = run(&mut spec, prompt, Some(60));
-                    let what = format!("{vocab:?} k {k}, prompt {prompt:?}");
-                    assert_same_reply(&got, &expected, &what);
-                    assert_eq!(spec.last_ids, plain.last_ids, "{what}");
-                    let held = match spec.drafters.as_slice() {
-                        [d @ Drafter::GpuInTrunk(head, _), ..] => head.len() + d.pending(),
-                        _ => panic!("the engine has no GPU in-trunk head"),
-                    };
-                    assert_eq!(held, spec.last_ids.len() - 1, "{what}");
-                    drafted += spec.stats.snapshot().drafted;
-                }
-            }
+            drafted += gpu_speculation_equals_plain(
+                &model,
+                96,
+                device,
+                Some(60),
+                &[1, 3, 8],
+                &|e| Drafter::open_in_trunk(&content, &e.model, &vocab).unwrap(),
+                &|e, what| assert_eq!(gpu_head_len(e), e.last_ids.len() - 1, "{vocab:?} {what}"),
+            );
         }
         std::fs::remove_file(&path).unwrap();
         // The tiny head is noise that the trunk rarely agrees with: most
         // rounds roll back to their first row (the rollback to every row of
         // a call is `gpu_qwen4_rolls_back_inside_a_verification_call`).
         assert!(drafted > 0, "the head proposed tokens");
+    }
+
+    /// The Qwen 3.5 in-trunk head on a GPU, for a dense `qwen35` file and a
+    /// `qwen35moe` one (whose mixture-of-experts head runs on a GPU only):
+    /// the head observes the final-norm rows the GPU returns, greedy output
+    /// equals the GPU's own plain greedy output for every draft length, and
+    /// the head stays one pair behind the trunk's cache.
+    #[cfg(feature = "provider-local-gpu")]
+    #[test]
+    fn qwen35_gpu_in_trunk_head_equals_plain_greedy() {
+        use super::super::DraftVocab;
+        use crate::provider::local::model::tiny::TinyMoe;
+        let Some(device) = test_gpu() else {
+            return;
+        };
+        let moe = TinyQwen35 {
+            moe: Some(TinyMoe {
+                n_expert: 8,
+                n_used: 2,
+                ff: 64,
+                shared_ff: 32,
+            }),
+            ..TinyQwen35::default()
+        };
+        let mut drafted = 0;
+        for model in [write_qwen35(&TinyQwen35::default()), write_qwen35(&moe)] {
+            let content = gguf::Content::open(&model.path).unwrap();
+            drafted += gpu_speculation_equals_plain(
+                &model,
+                32,
+                device,
+                None,
+                &[1, 2, 4, 8],
+                &|e| Drafter::open_in_trunk(&content, &e.model, &DraftVocab::Prefix).unwrap(),
+                &|e, what| assert_eq!(gpu_head_len(e), e.last_ids.len() - 1, "{what}"),
+            );
+        }
+        assert!(drafted > 0, "the head proposed tokens");
+    }
+
+    /// The Gemma 4 assistant on a GPU (its input and hidden rows on the
+    /// device, its steps ranking the rows `draft_vocab` selects): greedy
+    /// output equals the GPU's own plain greedy output for every draft
+    /// length, with the default draft vocabulary and with a list.
+    #[cfg(feature = "provider-local-gpu")]
+    #[test]
+    fn gpu_assistant_equals_plain_greedy() {
+        use super::super::DraftVocab;
+        use crate::provider::local::model::tiny::VOCAB;
+        let Some(device) = test_gpu() else {
+            return;
+        };
+        let model = write_tiny_model();
+        let drafter = write_tiny_drafter();
+        let content = gguf::Content::open(&drafter.path).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "cuca-engine-assistant-vocab-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("# n_vocab={VOCAB}\n2 9 10 11 12\n8 13 14\n")).unwrap();
+        let mut drafted = 0;
+        for vocab in [DraftVocab::Prefix, DraftVocab::File(path.clone())] {
+            drafted += gpu_speculation_equals_plain(
+                &model,
+                32,
+                device,
+                None,
+                &[1, 2, 4, 8],
+                &|e| Drafter::open(&content, &e.model, 32, &vocab).unwrap(),
+                &|_, _| {},
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(drafted > 0, "the drafter proposed tokens");
+    }
+
+    /// The EAGLE drafter on the GPU of its `mistral4` target: greedy output
+    /// equals plain decoding on the same GPU for every draft length, while
+    /// the drafter holds every position the trunk caches.
+    #[cfg(feature = "provider-local-gpu")]
+    #[test]
+    fn gpu_eagle_equals_plain_greedy() {
+        let Some(device) = test_gpu() else {
+            return;
+        };
+        let (model, eagle) = (mistral4(32), eagle());
+        let content = gguf::Content::open(&eagle.path).unwrap();
+        let drafted = gpu_speculation_equals_plain(
+            &model,
+            32,
+            device,
+            None,
+            &[1, 2, 4, 8],
+            &|e| Drafter::open_eagle(&content, &e.model).unwrap(),
+            &|e, what| match e.drafters.as_slice() {
+                [d @ Drafter::GpuEagle(head, _), ..] => {
+                    assert_eq!(head.len() + d.pending(), e.last_ids.len() - 1, "{what}");
+                }
+                _ => panic!("the engine has no GPU EAGLE drafter"),
+            },
+        );
+        assert!(drafted > 0, "the drafter proposed tokens");
     }
 
     /// A DFlash 2 drafter (convolutions and a candidate selector) on a
@@ -2958,6 +3244,16 @@ mod tests {
         assert!(drafted > 0, "the drafter proposed tokens");
     }
 
+    /// The positions the GPU DFlash drafter of `e` holds up to, the deferred
+    /// rows included.
+    #[cfg(feature = "provider-local-gpu")]
+    fn gpu_dflash_held(e: &Engine) -> usize {
+        match e.drafters.as_slice() {
+            [d @ Drafter::GpuDflash(net, _), ..] => net.held().1 + d.pending(),
+            _ => panic!("the engine has no GPU DFlash drafter"),
+        }
+    }
+
     /// The DFlash 2 drafter on a GPU target (the device of `local { model {
     /// device ... } }` in cuca-test.kdl; skipped without one): greedy output
     /// equals the GPU's own plain greedy output for every draft length, with
@@ -2967,16 +3263,8 @@ mod tests {
     #[test]
     fn qwen4_gpu_dflash2_drafter_equals_plain_greedy() {
         use super::super::DraftVocab;
-        use crate::provider::local::model::gpu::GpuTransformer;
         use crate::provider::local::model::tiny::{TinyDflash2, TinyQwen4, VOCAB, write_qwen4};
-        let Some(device) = crate::test_config::get()
-            .local_devices()
-            .and_then(|d| d.first().copied())
-            .filter(|d| *d != LocalDevice::Cpu)
-        else {
-            println!(
-                "SKIP: set `local {{ model {{ device ... }} }}` in cuca-test.kdl to a GPU device"
-            );
+        let Some(device) = test_gpu() else {
             return;
         };
         let model = write_qwen4(&TinyQwen4::default());
@@ -2991,52 +3279,72 @@ mod tests {
         });
         let content = gguf::Content::open(&drafter.path).unwrap();
         let ctx = 96;
-        let load = || {
-            let (sizing, step) = testing::tiny_sizing(ctx, 1, None, None);
-            let gpu = GpuTransformer::load_placed(
-                &trunk,
-                ctx,
-                device,
-                &[],
-                &super::super::ExpertPlacement::Resident,
-                &sizing,
-                &super::super::EngramCache::default(),
-            )
-            .unwrap();
-            testing::engine_over(Model::Gpu(gpu), ctx, 0.0, None, sizing, step)
-        };
         let path = std::env::temp_dir().join(format!(
             "cuca-engine-gpu-dflash2-vocab-{}.txt",
             std::process::id()
         ));
         std::fs::write(&path, format!("# n_vocab={VOCAB}\n2 9 10 11 12\n8 13 14\n")).unwrap();
-        let prompts: [&[u32]; 3] = [&PROMPT, &[2, 9, 9, 9, 10], &[2, 13, 12, 11, 10, 9, 13]];
         let mut drafted = 0;
         for vocab in [DraftVocab::Prefix, DraftVocab::File(path.clone())] {
-            for k in [1usize, 3, 7] {
-                for prompt in prompts {
-                    let mut plain = load();
-                    let mut spec = load();
-                    spec.set_drafter(
-                        Drafter::open_dflash(&content, &trunk, &spec.model, ctx, &vocab).unwrap(),
-                    );
-                    spec.draft_tokens = k;
-                    spec.force_speculation();
-                    let expected = run(&mut plain, prompt, Some(60));
-                    let got = run(&mut spec, prompt, Some(60));
-                    let what = format!("{vocab:?} k {k}, prompt {prompt:?}");
-                    assert_same_reply(&got, &expected, &what);
-                    assert_eq!(spec.last_ids, plain.last_ids, "{what}");
-                    let held = match spec.drafters.as_slice() {
-                        [d @ Drafter::GpuDflash(net, _), ..] => net.held().1 + d.pending(),
-                        _ => panic!("the engine has no GPU DFlash drafter"),
-                    };
-                    assert_eq!(held, spec.last_ids.len(), "{what}");
-                    drafted += spec.stats.snapshot().drafted;
-                }
-            }
+            drafted += gpu_speculation_equals_plain(
+                &model,
+                ctx,
+                device,
+                Some(60),
+                &[1, 3, 7],
+                &|e| Drafter::open_dflash(&content, &trunk, &e.model, ctx, &vocab).unwrap(),
+                &|e, what| assert_eq!(gpu_dflash_held(e), e.last_ids.len(), "{vocab:?} {what}"),
+            );
         }
         std::fs::remove_file(&path).unwrap();
+        assert!(drafted > 0, "the drafter proposed tokens");
+    }
+
+    /// A plain DFlash drafter on a GPU target: greedy output equals the
+    /// GPU's own plain greedy output for blocks that attend both ways (over
+    /// a window, over the whole context) and a causal one, at every draft
+    /// length up to the block's, while the drafter holds every position the
+    /// trunk caches.
+    #[cfg(feature = "provider-local-gpu")]
+    #[test]
+    fn gpu_dflash_drafter_equals_plain_greedy() {
+        use super::super::DraftVocab;
+        let Some(device) = test_gpu() else {
+            return;
+        };
+        let model = muse_target(32);
+        let trunk = gguf::Content::open(&model.path).unwrap();
+        let mut drafted = 0;
+        for spec in [
+            TinyDflash {
+                block: 5,
+                ..TinyDflash::default()
+            },
+            TinyDflash {
+                window: None,
+                ..TinyDflash::default()
+            },
+            TinyDflash {
+                block_causal: true,
+                window: Some(4),
+                ..TinyDflash::default()
+            },
+        ] {
+            let drafter = write_tiny_dflash(&spec);
+            let content = gguf::Content::open(&drafter.path).unwrap();
+            drafted += gpu_speculation_equals_plain(
+                &model,
+                32,
+                device,
+                None,
+                &[1, 2, spec.block - 1],
+                &|e| {
+                    Drafter::open_dflash(&content, &trunk, &e.model, 32, &DraftVocab::Prefix)
+                        .unwrap()
+                },
+                &|e, what| assert_eq!(gpu_dflash_held(e), e.last_ids.len(), "{what}"),
+            );
+        }
         assert!(drafted > 0, "the drafter proposed tokens");
     }
 
@@ -3542,8 +3850,8 @@ mod tests {
     }
 
     /// The engine recognises an EAGLE file by its architecture, keeps one
-    /// drafter cache per sequence with it, pairs it with a `mistral4` target
-    /// only, and refuses a GPU before loading anything.
+    /// drafter cache per sequence with it and pairs it with a `mistral4`
+    /// target only.
     #[test]
     fn the_eagle_drafter_serves_mistral4_sequences_on_the_cpu() {
         use crate::provider::local::model::mtp::Drafter;
@@ -3575,27 +3883,6 @@ mod tests {
             .to_string();
         assert!(
             e.contains("pairs with a `mistral4` model, not `gemma4`"),
-            "{e}"
-        );
-
-        // A GPU fails before the target is read any further.
-        let gpu = LocalModelConfig {
-            device: LocalDevice::Vulkan(super::super::GpuAdapter::Default),
-            ..LocalModelConfig::default()
-        };
-        let result = Engine::open(
-            &model.path,
-            Some(&ResolvedDrafter::File(eagle.path.clone())),
-            Arc::default(),
-            &gpu,
-            None,
-        );
-        let e = match result {
-            Err(e) => e,
-            Ok(_) => panic!("opened an EAGLE drafter on a GPU"),
-        };
-        assert!(
-            matches!(&e, CucaError::Config(m) if m.contains("EAGLE drafter runs on the CPU only")),
             "{e}"
         );
     }
@@ -5805,6 +6092,7 @@ mod tests {
                 state: StateSlot(0),
                 want,
                 hidden: Hidden::None,
+                greedy: false,
             }],
             exact: true,
         };

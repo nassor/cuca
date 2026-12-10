@@ -86,10 +86,16 @@ fn dflash_drafter_matches_the_transformers_reference() {
 
         let mut got: Vec<f32> = Vec::new();
         let drafts = net
-            .draft(&target, anchor, seq.len(), block - 1, &mut |l| {
-                got.extend_from_slice(l);
-                Some(argmax(l))
-            })
+            .draft(
+                &target,
+                anchor,
+                seq.len(),
+                block - 1,
+                &mut |l: &mut [f32]| {
+                    got.extend_from_slice(l);
+                    Some(argmax(l))
+                },
+            )
             .unwrap();
         let at = r * per_round + block * hidden;
         let want = &reference[at..at + (block - 1) * vocab];

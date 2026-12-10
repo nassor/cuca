@@ -9,6 +9,7 @@
 //! `dspine.blk.*.write.weight`), and runs a 1-row `exact_sender` refinement
 //! walk over the top-`head_topk` target head candidates of each step.
 
+use super::super::mtp::{DraftPick, Proposal};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use candle_core::{Device, Tensor};
@@ -324,7 +325,7 @@ impl DspineBridge {
         stash: &Stash,
         first: u32,
         k: usize,
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<Vec<u32>, CucaError> {
         let h = self.n_embd;
         let r = self.spec.rank;
@@ -426,7 +427,7 @@ impl DspineBridge {
             for (&id, &sc) in cand_ids.iter().zip(&scores) {
                 masked[id as usize] = sc;
             }
-            let chosen = pick(&mut masked[..vocab]);
+            let chosen = pick.pick(Proposal::Logits(&mut masked[..vocab]));
             for &id in cand_ids {
                 masked[id as usize] = f32::NEG_INFINITY;
             }
@@ -612,7 +613,7 @@ mod tests {
 
         // Greedy chain against serial_table.
         let got_greedy = net
-            .draft(&target, first, len, k, &mut |l| Some(greedy(l)))
+            .draft(&target, first, len, k, &mut |l: &mut [f32]| Some(greedy(l)))
             .unwrap();
         let mut want_greedy = Vec::new();
         let mut j = 0usize;
@@ -636,7 +637,7 @@ mod tests {
         let mut scratch_b = Scratch::default();
         let mut dists_a = Vec::new();
         let got_stoch = net
-            .draft(&target, first, len, k, &mut |l| {
+            .draft(&target, first, len, k, &mut |l: &mut [f32]| {
                 let d = Dist::warp(l, 0.7, 4, 0.9, &mut scratch_a);
                 let tok = d.draw(&mut rng_a);
                 dists_a.push(d);

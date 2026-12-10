@@ -171,27 +171,37 @@
 //! Measured on Gemma 4 E2B Q4_0 with the E2B assistant at the default
 //! `draft_tokens` 5 (128-token replies, quiet development machine, speed
 //! against plain decoding on the same device): CPU 1.32x on a code prompt,
-//! 1.31x on a list, 1.01x on prose. On Vulkan (RX 9070 XT) the same prompts
-//! gave 0.97x, 0.97x and 1.00x; that run predates the fused dense kernels
-//! and was not repeated. Drafting is off by default; it pays on the CPU.
+//! 1.31x on a list, 1.01x on prose. On a Radeon AI PRO R9700 (Vulkan,
+//! plain decoding 191 tok/s) the three prompts gave 0.95x at one draft
+//! (77 % of drafts accepted), 0.90x at three and 0.92x at five: an assistant
+//! step costs about 1 ms and a verification pass of two rows 5.6 to 7 ms
+//! against 5 ms for one, so the governor keeps drafting mostly off. On a GPU
+//! the assistant's input and hidden rows stay on the device and its float
+//! head is held as Q8_0, as on the CPU. A step ranks every token id (a
+//! `draft_vocab` list narrows it on a GPU; Gemma's ids are not numbered by
+//! frequency, so the default prefix does not apply). Drafting is off by
+//! default; it pays on the CPU.
 //!
-//! `DrafterSource::InTrunk` drafts with the prediction head embedded in a
-//! Qwen 3.5 `*-MTP` file (for example `unsloth/Qwen3.5-0.8B-MTP-GGUF`): no
-//! second file, CPU only. The head is one gated-attention block with its own
-//! K/V cache over every position (4 KB per position, 21.7 MB of weights for
-//! the 0.8B model), fed the trunk's final-norm hidden row of the last position
-//! and the next token; a chain of drafts feeds the head's own normed output
-//! back. The target verifies and rolls back exactly as above (a hybrid model
-//! rolls back at most 16 drafts, one verification call), so greedy output
-//! equals plain decoding bit for bit. Measured on Qwen3.5-0.8B Q8_0 (128-token
-//! replies, quiet CPU, plain decoding 55 tok/s): at the default five drafts
-//! per round a code prompt 1.59x, a list 1.40x, creative prose 0.98x (its
-//! text is hard to predict, so the governor keeps drafting mostly off), the
-//! three together 1.26x (67 % of drafted tokens accepted); at three drafts
-//! 1.86x, 1.37x, 0.99x and 1.32x. A draft step costs about 1 ms against a
-//! 19-22 ms trunk step because it ranks only the first 65,536 of the 248,320
-//! token ids: 5x cheaper than the whole vocabulary for 4 % fewer accepted
-//! tokens per round.
+//! `DrafterSource::InTrunk` drafts with the prediction head embedded in a Qwen
+//! 3.5 `*-MTP` file (for example `unsloth/Qwen3.5-0.8B-MTP-GGUF`): no second
+//! file, on the CPU or the model's GPU (a `qwen35moe` head, whose block has
+//! experts, on a GPU only). The head is one gated-attention block with its own
+//! K/V cache over every position (4 KB per position, 21.7 MB of weights for the
+//! 0.8B model), fed the trunk's final-norm hidden row of the last position and
+//! the next token; a chain of drafts feeds the head's own normed output back.
+//! The target verifies and rolls back exactly as above (a hybrid model rolls
+//! back at most 16 drafts, one verification call), so greedy output equals
+//! plain decoding bit for bit. Measured on Qwen3.5-0.8B Q8_0 (128-token
+//! replies, quiet CPU, plain decoding 55 tok/s): at the default five drafts per
+//! round a code prompt 1.59x, a list 1.40x, creative prose 0.98x (its text is
+//! hard to predict, so the governor keeps drafting mostly off), the three
+//! together 1.26x (67 % of drafted tokens accepted); at three drafts 1.86x,
+//! 1.37x, 0.99x and 1.32x. A draft step costs about 1 ms against a 19-22 ms
+//! trunk step because it ranks only the first 65,536 of the 248,320 token ids:
+//! 5x cheaper than the whole vocabulary for 4 % fewer accepted tokens per
+//! round. On a Radeon AI PRO R9700 (Vulkan, plain decoding 328 tok/s) the head
+//! steps cost 0.6 to 1.0 ms on the GPU and the three prompts gave 1.02x at
+//! three drafts (code 1.17x, 87 % accepted).
 //!
 //! A Qwen 4 file (`qwen4exp`) carries an in-trunk head with experts and
 //! gated sites; it drafts on the model's device, the CPU or a GPU, from the
@@ -225,23 +235,23 @@
 //! (`ggml-org/Muse-Glimmer-30B-GGUF`'s `dflash-*.gguf`), or a
 //! `MuseGlimmerAssistantModel`, `DFlashDraftModel`, or `DSpineDraftModel`
 //! checkpoint as a [`ModelSource::Checkpoint`], which the converter writes in
-//! the same layout minus the target's vocabulary) proposes a whole block in
-//! one pass instead of chaining one pass per token. It reads the residual
-//! stream of chosen target layers (five layers on Muse Glimmer and Qwen 3
-//! DSpine) at every accepted position, keeps its own K/V of those features
-//! (a ring over the sliding window or full context), runs transformer layers
-//! over a block of `1 + draft_tokens` rows (the pending token and mask tokens,
-//! bidirectional for plain DFlash and block-causal with `window_left = w - 1`
-//! when `dflash.block_causal` is set), and ranks the block's rows with the
-//! target's own LM head. For `DSpineDraftModel`, a learned code bridge runs
-//! after every draft layer and an online 1-row `exact_sender` tail scores
-//! the top `head_topk` target head candidates per step against the target's
-//! quantized `lm_head`. Its cost is flat per round, not per draft: the
-//! engine's cost model prices it that way (`take_block_draft`), and the
-//! governor measures whole rounds as before. Greedy output equals plain
-//! decoding bit for bit and sampling keeps the target's distribution, as for
-//! every drafter. CPU only (the target's per-layer features come from the CPU
-//! forward pass); like the in-trunk head and EAGLE, each state slot keeps a
+//! the same layout minus the target's vocabulary) proposes a whole block in one
+//! pass instead of chaining one pass per token. It reads the residual stream of
+//! chosen target layers (five layers on Muse Glimmer and Qwen 3 DSpine) at
+//! every accepted position, keeps its own K/V of those features (a ring over
+//! the sliding window or full context), runs transformer layers over a block of
+//! `1 + draft_tokens` rows (the pending token and mask tokens, bidirectional
+//! for plain DFlash and block-causal with `window_left = w - 1` when
+//! `dflash.block_causal` is set), and ranks the block's rows with the target's
+//! own LM head. For `DSpineDraftModel`, a learned code bridge runs after every
+//! draft layer and an online 1-row `exact_sender` tail scores the top
+//! `head_topk` target head candidates per step against the target's quantized
+//! `lm_head`. Its cost is flat per round, not per draft: the engine's cost
+//! model prices it that way (`take_block_draft`), and the governor measures
+//! whole rounds as before. Greedy output equals plain decoding bit for bit and
+//! sampling keeps the target's distribution, as for every drafter. DFlash and
+//! DFlash 2 run on the CPU or on a GPU that holds the whole target, DSpine on
+//! the CPU only; like the in-trunk head and EAGLE, each state slot keeps a
 //! prefix-matched cache over the drafter's shared weights. Published numbers
 //! for the method (not measured here): average accepted length 4.35 to 7.84
 //! tokens on Qwen3-4B at blocks of 16 (the DFlash paper, arXiv 2602.06036,
@@ -2896,7 +2906,7 @@ fn validate_batching(batching: &BatchingConfig) -> Result<(), CucaError> {
 fn validate_drafter(config: &LocalModelConfig) -> Result<(), CucaError> {
     if config.draft_vocab != DraftVocab::Prefix && config.drafter.is_none() {
         return Err(invalid(format!(
-            "draft_vocab {:?} needs a drafter that ranks a vocabulary (`drafter \"in-trunk\"` or a DFlash 2 drafter)",
+            "draft_vocab {:?} needs a drafter that ranks a vocabulary (`drafter \"in-trunk\"`, a DFlash 2 drafter or the Gemma 4 assistant on a GPU)",
             config.draft_vocab
         )));
     }

@@ -51,13 +51,13 @@ use std::time::Instant;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
 use super::{
-    Engine, Job, Msg, local_err, saturating_u32, saturating_u64, spec_class, take_block_draft,
-    take_draft,
+    CostModel, Engine, Job, Msg, local_err, saturating_u32, saturating_u64, spec_class,
+    take_block_draft, take_draft,
 };
 use crate::client::ResponseMetadataHandle;
 use crate::error::CucaError;
 use crate::provider::local::model::cpu::{Forward, Hidden};
-use crate::provider::local::model::mtp::Drafter;
+use crate::provider::local::model::mtp::{DraftPick, Drafter, Proposal};
 use crate::provider::local::model::paged::{BLOCK_SIZE, BlockKey, SeqBlocks, block_keys};
 use crate::provider::local::model::{Batch, RecurrentSnapshot, SeqRows, StateSlot, StepHint, Want};
 use crate::provider::local::output::OutputParser;
@@ -193,8 +193,10 @@ pub(super) struct Sequence {
     /// row it came from (a drafter's start).
     logits: Vec<f32>,
     hidden: Option<Vec<f32>>,
-    /// The token a rejected speculative draft was resampled to: the next
-    /// token, taken instead of sampling the verified logits.
+    /// The next token when it is already chosen, taken instead of sampling
+    /// `logits`: the greedy pick the model computed in place of the logits
+    /// ([`Forward::picks`]), or the token a rejected speculative draft was
+    /// resampled to.
     forced: Option<u32>,
     /// Output the consumer has not taken yet.
     pending: VecDeque<Item>,
@@ -369,6 +371,9 @@ struct Plan {
     tokens: Vec<u32>,
     want: Want,
     hidden: Hidden,
+    /// The sequence decodes greedily: the pass may return the greedy pick of
+    /// each logits row instead of the row ([`SeqRows::greedy`]).
+    greedy: bool,
     kind: Kind,
 }
 
@@ -1133,6 +1138,7 @@ impl Engine {
                             state: StateSlot(seq.slot.unwrap_or(0)),
                             want: p.want,
                             hidden: p.hidden,
+                            greedy: p.greedy,
                         }
                     })
                     .collect(),
@@ -1268,6 +1274,7 @@ impl Engine {
             start: pos,
             tokens,
             want: if last { Want::Last } else { Want::None },
+            greedy: self.running[i].temperature <= 0.0,
             hidden: if let Some(rows) = features {
                 rows
             } else if observes {
@@ -1389,6 +1396,7 @@ impl Engine {
             } else {
                 Want::Last
             },
+            greedy: self.running[i].temperature <= 0.0,
             hidden: if let Some(rows) = features {
                 rows
             } else if tap {
@@ -1427,62 +1435,34 @@ impl Engine {
         let spent = caught_up.elapsed();
         ctx.started = ctx.started.checked_add(spent).unwrap_or(ctx.started);
         let reproducible = seq.reproducible();
-        let greedy_mode = seq.temperature <= 0.0;
         let (temperature, top_k, top_p) = (seq.temperature, seq.top_k, seq.top_p);
         let shared_rng = &mut self.rng;
         let rng = seq.seeded.as_mut().unwrap_or(shared_rng);
         // Draft `j` is kept while its predicted acceptance (the drafter's
         // chained confidence, calibrated) makes the round's expected tokens
         // per second rise (`take_draft`); `k` is the cap.
-        let adaptive = !reproducible;
         let cost = &self.cost[ctx.class];
-        let block = drafter.block();
-        let kappa = cost.calibration();
-        let step_secs = cost.draft_secs();
-        let mut chained = 1.0f64;
-        let mut expected = 1.0f64;
-        let mut draft_steps = 0usize;
         let Round {
             q_dists, predicted, ..
         } = &mut *round;
-        let scratch = &mut seq.scratch;
-        let suppressed = self.tokenizer.suppressed_tokens();
-        let mut pick = |l: &mut [f32]| -> Option<u32> {
-            mask_suppressed(l, suppressed);
-            draft_steps += 1;
-            let j = draft_steps;
-            let (d, q) = if greedy_mode {
-                greedy_with_prob(l)
-            } else {
-                let dist = Dist::warp(l, temperature, top_k, top_p, scratch);
-                let d = dist.draw(rng);
-                let q = dist.prob(d);
-                q_dists.push(dist);
-                (d, q)
-            };
-            chained *= f64::from(q);
-            // The first draft of a speculative round is always verified: the
-            // governor already decided that the round drafts, and its
-            // acceptance keeps the calibration live.
-            if adaptive {
-                let a = if block {
-                    cost.block_acceptance(j)
-                } else {
-                    (kappa * chained).min(1.0)
-                };
-                let (t_j, t_next) = (cost.verify_secs(j), cost.verify_secs(j + 1));
-                let keep = if block {
-                    take_block_draft(a, expected, t_j, t_next, step_secs)
-                } else {
-                    take_draft(a, expected, j, t_j, t_next, step_secs)
-                };
-                if j > 1 && !keep {
-                    return None;
-                }
-                expected += a;
-            }
-            *predicted += chained;
-            Some(d)
+        let mut chooser = Chooser {
+            greedy: seq.temperature <= 0.0,
+            adaptive: !reproducible,
+            block: drafter.block(),
+            cost,
+            kappa: cost.calibration(),
+            step_secs: cost.draft_secs(),
+            chained: 1.0,
+            expected: 1.0,
+            steps: 0,
+            q_dists,
+            predicted,
+            scratch: &mut seq.scratch,
+            suppressed: self.tokenizer.suppressed_tokens(),
+            temperature,
+            top_k,
+            top_p,
+            rng,
         };
         let draft_start = Instant::now();
         let drafted = drafter.draft(
@@ -1492,8 +1472,9 @@ impl Engine {
             id,
             seq.ids.len(),
             k,
-            &mut pick,
+            &mut chooser,
         )?;
+        let (block, draft_steps) = (chooser.block, chooser.steps);
         tokens.extend_from_slice(&drafted);
         round.draft_secs = draft_start.elapsed().as_secs_f64();
         // A block drafter runs one pass however many drafts `pick` took, and
@@ -1508,7 +1489,11 @@ impl Engine {
 
     /// Record what a prefill chunk computed.
     fn apply_prefill(&mut self, i: usize, pos: usize, tokens: &[u32], last: bool, out: Forward) {
-        let Forward { logits, hidden } = out;
+        let Forward {
+            logits,
+            hidden,
+            picks,
+        } = out;
         let observes = self.observes();
         let share = self.batching.prefix_cache;
         let end = pos + tokens.len();
@@ -1547,13 +1532,24 @@ impl Engine {
         if !last {
             return;
         }
-        let Some(mut logits) = logits else {
-            self.fail(i, local_err("prefill produced no logits"));
-            return;
-        };
-        mask_suppressed(&mut logits, self.tokenizer.suppressed_tokens());
         let seq = &mut self.running[i];
-        seq.logits = logits;
+        // The greedy pick the model chose on the device, or the logits row
+        // the next plan samples from.
+        match (picks.as_deref(), logits) {
+            (Some(&[pick]), _) => {
+                seq.forced = Some(pick);
+                seq.logits = Vec::new();
+            }
+            (None, Some(mut logits)) => {
+                mask_suppressed(&mut logits, self.tokenizer.suppressed_tokens());
+                seq.logits = logits;
+            }
+            _ => {
+                self.fail(i, local_err("prefill produced no logits"));
+                return;
+            }
+        }
+        let seq = &mut self.running[i];
         // Only the last row seeds the first draft.
         seq.hidden = hidden.map(|h| {
             if observes {
@@ -1580,24 +1576,35 @@ impl Engine {
         ctx: &mut StepCtx,
     ) {
         let applying = Instant::now();
-        let Forward { logits, hidden } = out;
+        let Forward {
+            logits,
+            hidden,
+            picks,
+        } = out;
         let observes = self.observes();
         let share = self.batching.prefix_cache;
-        let Some(mut rows) = logits else {
+        let greedy_mode = self.running[i].temperature <= 0.0;
+        // The greedy picks the model chose on the device (one per batch
+        // token), or the logits rows: `Want::Last` returned one row,
+        // `Want::All` one per batch token.
+        let mut rows = logits.unwrap_or_default();
+        let vocab = rows.len() / batch.len();
+        let answered = match &picks {
+            Some(p) => greedy_mode && p.len() == batch.len(),
+            None => vocab > 0 && rows.len() == vocab * batch.len(),
+        };
+        if !answered {
             self.fail(i, local_err("decode step produced no logits"));
             return;
-        };
+        }
         let drafts = &batch[1..];
-        // `Want::Last` returned one row, `Want::All` one per batch token.
-        let vocab = rows.len() / batch.len();
         let suppressed = self.tokenizer.suppressed_tokens();
-        if !suppressed.is_empty() {
+        if picks.is_none() && !suppressed.is_empty() {
             for row in rows.chunks_exact_mut(vocab) {
                 mask_suppressed(row, suppressed);
             }
         }
         let seq = &mut self.running[i];
-        let greedy_mode = seq.temperature <= 0.0;
         let (temperature, top_k, top_p) = (seq.temperature, seq.top_k, seq.top_p);
         let shared_rng = &mut self.rng;
         let rng = seq.seeded.as_mut().unwrap_or(shared_rng);
@@ -1605,10 +1612,13 @@ impl Engine {
         // Accept the longest agreeing prefix of the drafts.
         let mut accepted = 0usize;
         for (j, &d) in drafts.iter().enumerate() {
-            let row = &mut rows[j * vocab..(j + 1) * vocab];
             let agrees = if greedy_mode {
-                greedy(row) == d
+                match &picks {
+                    Some(p) => p[j] == d,
+                    None => greedy(&rows[j * vocab..(j + 1) * vocab]) == d,
+                }
             } else {
+                let row = &mut rows[j * vocab..(j + 1) * vocab];
                 let p = Dist::warp(row, temperature, top_k, top_p, &mut seq.scratch);
                 let q = &round.q_dists[j];
                 let ratio = p.prob(d) / q.prob(d);
@@ -1707,10 +1717,19 @@ impl Engine {
         }
         let seq = &mut self.running[i];
         // The verified row after the last kept token seeds the next round:
-        // moved to the front of its buffer, not copied into a new one.
-        rows.copy_within(cached * vocab..(cached + 1) * vocab, 0);
-        rows.truncate(vocab);
-        seq.logits = rows;
+        // its greedy pick, or the row moved to the front of its buffer, not
+        // copied into a new one.
+        match &picks {
+            Some(p) => {
+                seq.forced = Some(p[cached]);
+                seq.logits = Vec::new();
+            }
+            None => {
+                rows.copy_within(cached * vocab..(cached + 1) * vocab, 0);
+                rows.truncate(vocab);
+                seq.logits = rows;
+            }
+        }
         seq.hidden = hidden.map(|mut h| {
             let n = h.len() / batch.len();
             h.copy_within(cached * n..(cached + 1) * n, 0);
@@ -1738,6 +1757,112 @@ impl Engine {
         if ended {
             self.running[i].phase = Phase::Ended { failed: false };
         }
+    }
+}
+
+/// The engine's choice over one draft chain ([`DraftPick`]): each step's
+/// token (greedy, or drawn from the warped distribution whose `q` the
+/// verification needs), and whether a draft is worth verifying: draft `j` is
+/// kept while its predicted acceptance raises the round's expected tokens
+/// per second ([`take_draft`], [`take_block_draft`] for a block drafter),
+/// the first always (the governor already decided that the round drafts,
+/// and its acceptance keeps the calibration live).
+struct Chooser<'a> {
+    /// The request decodes greedily: a step may hand over its greedy
+    /// choice ([`Proposal::Greedy`]).
+    greedy: bool,
+    /// The draft length follows the cost model (not a seeded run, which
+    /// drafts the cap so it draws the same random numbers).
+    adaptive: bool,
+    block: bool,
+    cost: &'a CostModel,
+    kappa: f64,
+    step_secs: f64,
+    /// The product of the kept drafts' probabilities, and the round's
+    /// expected tokens with them (`1 + a_1 + ...`).
+    chained: f64,
+    expected: f64,
+    /// Steps the drafter ran (a dropped last one included).
+    steps: usize,
+    q_dists: &'a mut Vec<Dist>,
+    predicted: &'a mut f64,
+    scratch: &'a mut Scratch,
+    suppressed: &'a [u32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rng: &'a mut SplitMix64,
+}
+
+impl Chooser<'_> {
+    /// The predicted acceptance of draft `j` after drafts of chained
+    /// probability `chained`.
+    fn acceptance(&self, j: usize, chained: f64) -> f64 {
+        if self.block {
+            self.cost.block_acceptance(j)
+        } else {
+            (self.kappa * chained).min(1.0)
+        }
+    }
+
+    /// Whether draft `j` of predicted acceptance `a` is worth its row.
+    fn keeps(&self, j: usize, a: f64) -> bool {
+        let (t_j, t_next) = (self.cost.verify_secs(j), self.cost.verify_secs(j + 1));
+        if self.block {
+            take_block_draft(a, self.expected, t_j, t_next, self.step_secs)
+        } else {
+            take_draft(a, self.expected, j, t_j, t_next, self.step_secs)
+        }
+    }
+}
+
+impl DraftPick for Chooser<'_> {
+    fn greedy(&self) -> bool {
+        self.greedy
+    }
+
+    fn suppressed(&self) -> &[u32] {
+        self.suppressed
+    }
+
+    fn pick(&mut self, proposal: Proposal<'_>) -> Option<u32> {
+        self.steps += 1;
+        let j = self.steps;
+        let (d, q) = match proposal {
+            Proposal::Greedy { id, prob } => (id, prob),
+            Proposal::Logits(l) => {
+                mask_suppressed(l, self.suppressed);
+                if self.greedy {
+                    greedy_with_prob(l)
+                } else {
+                    let dist =
+                        Dist::warp(l, self.temperature, self.top_k, self.top_p, self.scratch);
+                    let d = dist.draw(self.rng);
+                    let q = dist.prob(d);
+                    self.q_dists.push(dist);
+                    (d, q)
+                }
+            }
+        };
+        let chained = self.chained * f64::from(q);
+        if self.adaptive {
+            let a = self.acceptance(j, chained);
+            if j > 1 && !self.keeps(j, a) {
+                return None;
+            }
+            self.expected += a;
+        }
+        self.chained = chained;
+        *self.predicted += chained;
+        Some(d)
+    }
+
+    /// The next draft's acceptance is at most what it would be with
+    /// probability 1 (`take_draft` grows with it), so a draft that this
+    /// bound would not keep is not drafted.
+    fn more(&self) -> bool {
+        let j = self.steps + 1;
+        !self.adaptive || self.keeps(j, self.acceptance(j, self.chained))
     }
 }
 
@@ -2282,7 +2407,15 @@ mod tests {
 
         let mut spec = engine_sized(&gemma, 32, 0.0, None, 2, kv_tokens);
         let content = gguf::Content::open(&assistant.path).unwrap();
-        spec.set_drafter(Drafter::open(&content, &spec.model, 32).unwrap());
+        spec.set_drafter(
+            Drafter::open(
+                &content,
+                &spec.model,
+                32,
+                &crate::provider::local::DraftVocab::Prefix,
+            )
+            .unwrap(),
+        );
         spec.draft_tokens = 4;
         spec.force_speculation();
         let (spec_replies, spec_preemptions) = run_pair(&mut spec);

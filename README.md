@@ -131,6 +131,33 @@ balance {
 
 The same `cuca run --config cuca.kdl` starts it. A file with both sections runs the server and the balancer in one process, and the balancer then routes to the local models as well as to the listed servers. The [Balancer page](https://nassor.github.io/cuca/server/balancer/) covers the policies, health checks and retries.
 
+## Benchmarks
+
+Measured on 2026-12-09 on one machine: AMD Radeon AI PRO R9700 (32 GB), Ryzen 9 9900X, 64 GB of RAM, Linux 7.0, Vulkan through Mesa 26.0.8 RADV. cuca runs `examples/local_model` with greedy decoding (`--temperature 0`), a request for up to 300 tokens on one short prompt after a warm-up request, and reports tokens/s after the first token, median of 3 runs. llama.cpp (commit `4e79b86`, Vulkan) runs `llama-bench -ngl 99 -p 512 -n 128 -r 3` on the same files; its tg128 is shown.
+
+| Model | File | cuca tokens/s | llama.cpp tokens/s |
+|---|---|---:|---:|
+| Qwen4-35B-A3B | UD-Q4_K_M | 97.7 | 91.1 |
+| Qwen3 0.6B | Q8_0 | 407.3 | 458.2 |
+| Qwen3 1.7B | Q8_0 | 199.1 | 237.4 |
+| Qwen3.5 0.8B | Q8_0 | 361.4 | 316.6 |
+| Gemma 3 1B | Q4_0 | 373.2 | 329.1 |
+| Gemma 4 E2B | Q4_0 | 175.8 | 193.8 |
+| OLMo 2 1B | Q4_0 | 443.8 | 425.9 |
+| OLMoE 1B-7B | Q4_0 | 417.1 | 463.4 |
+| Granite 3.3 2B | Q4_0 | 252.1 | 219.4 |
+| SmolLM3 3B | Q4_0 | 211.4 | 217.8 |
+| Ministral 3 3B | Q4_0 | 216.0 | 174.1 |
+| Phi-4-mini | Q4_0 | 188.8 | 183.5 |
+
+Qwen4-35B-A3B on the same card:
+
+- Decode on ROCm 7.15 (`rocm:0`): 96.9 tokens/s, the same method.
+- Prefill: llama.cpp pp512 is 2,887 tokens/s. No cuca figure: the example's time to first token includes kernel compilation for a long prompt.
+- Speculative decoding (`tests/provider_local_mtp.rs`, 3 prompts of 128 tokens, output identical to plain greedy): the in-trunk head with `draft_vocab "qwen4"` gives 125.7 tokens/s at 3 draft tokens and 135.1 at 4, against 99.7 plain (1.26x, 1.36x); the DFlash 2 drafter at 5 gives 114.5 against 97.9 (1.17x).
+
+These are single-machine figures, and runs of one model spread by about 10 %. Replies end at the model's end of turn (33 to 258 tokens) while tg128 always generates 128 tokens, so the columns measure related but not identical work. cuca is slower on Qwen3 0.6B and 1.7B, Gemma 4 E2B and OLMoE. The [GPU page](https://nassor.github.io/cuca/local/gpu/) has the details.
+
 ## Quick start
 
 This streams a reply from a model served by llama.cpp through the client. Prerequisites: Rust 1.100 or newer, a checkout of this repository, and `llama-server` from llama.cpp with a Gemma 4 E4B GGUF file. About 15 minutes end to end. Every `cargo` command below runs the same on Linux, macOS and Windows (PowerShell).

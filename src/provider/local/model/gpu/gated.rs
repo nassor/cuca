@@ -755,7 +755,7 @@ impl Weights {
         Ok(())
     }
 
-    /// The attention `[t, n_head, d]` of the pass's queries `q [1, n_head, t,
+    /// The attention `[t, n_head, d]` of the pass's queries `q [t, n_head,
     /// d]` of layer `il` over the selected positions of each sequence, or
     /// `None` when every row of the pass is dense (the caller runs the
     /// engine's attention). `h` is the layer's input; `pool_k` and `pool_v`
@@ -782,7 +782,7 @@ impl Weights {
         il: usize,
         ix: &GIndexer,
         h: Tensor<2>,
-        q: &Tensor<4>,
+        q: &Tensor<3>,
         pool_k: &Tensor<4>,
         pool_v: &Tensor<4>,
         pass: &Pass,
@@ -799,6 +799,8 @@ impl Weights {
         let hp = &self.hp;
         let lspec = &hp.layers[il];
         let (nh, d) = (lspec.n_head, lspec.head_dim);
+        // The query heads `[1, n_head, t, d]` the gathered attention reads.
+        let q = q.clone().reshape([1, pass.t, nh, d]).swap_dims(1, 2);
         let (heads, dim, ratio) = (spec.heads, spec.dim, spec.ratio);
         let layout = Self::qsa_layout(pass)?;
         let ig =

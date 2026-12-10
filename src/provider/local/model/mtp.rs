@@ -38,7 +38,9 @@
 //! multiple of 32 are requantized to Q8_0 at load; the others stay as they
 //! are. Its K/V is the target's cache, shared by reference. A separate
 //! drafter file runs on the CPU or on one GPU device,
-//! not together with `gpu_layers` ([`Drafter::open`]).
+//! not together with `gpu_layers` ([`Drafter::open`]). A step ranks the
+//! whole vocabulary; on a GPU a `DraftVocab` list narrows it to the list's
+//! rows, and the step's input and hidden rows stay on the device.
 //!
 //! # In-trunk head (`DrafterSource::InTrunk`)
 //!
@@ -54,10 +56,11 @@
 //! except that the logits it hands to `pick` cover the token ids the head
 //! ranks (`DraftVocab`: by default a 65,536-id prefix; with a list, every id
 //! of the vocabulary with `-inf` outside the list's rows; an index is
-//! always a token id). A Qwen 3.5 head runs on the CPU; the gated-residual
-//! head of `qwen4exp` runs on the device of its trunk, the CPU or a GPU
-//! ([`Drafter::GpuInTrunk`]). The head only proposes: verification keeps
-//! the output equal to plain decoding whatever the head computes.
+//! always a token id). The head runs on the device of its trunk, the CPU or
+//! a GPU ([`Drafter::GpuInTrunk`]); the head of a `qwen35moe` file (a
+//! mixture-of-experts block) runs on a GPU only. The head only proposes:
+//! verification keeps the output equal to plain decoding whatever the head
+//! computes.
 //!
 //! The cache stays consistent with the trunk by one rule: the head holds a
 //! pair `(h[j], t[j + 1])` only while both its hidden row and its token are
@@ -75,9 +78,11 @@
 //! Like the in-trunk head it keeps a K/V cache of its own over every trunk
 //! position, is fed by [`Drafter::observe`] with the trunk's final-norm
 //! hidden rows, follows [`Drafter::truncate`] and [`Drafter::reset`] by the
-//! same pair rule, runs on the CPU only, and forks per state slot
-//! ([`Drafter::fork`]: the weights are shared, each fork has a cache of its
-//! own), so every running sequence has a drafter.
+//! same pair rule, runs on the CPU or on the GPU of a target whole on one
+//! device ([`Drafter::GpuEagle`], [`GpuEagle`]: its layers through the
+//! target's latent-attention kernels over a paged cache of its own), and
+//! forks per state slot ([`Drafter::fork`]: the weights are shared, each
+//! fork has a cache of its own), so every running sequence has a drafter.
 //! See [`super::cpu::EagleHead`] for the semantics (embedding first, then the
 //! hidden row; RoPE position of the hidden row), the cost of committing a
 //! pair, and the memory.
@@ -93,10 +98,10 @@
 //! number of drafts kept ([`Drafter::block`]: the engine's cost model prices
 //! it per round). The same truncate, reset and observe rules keep its
 //! context cache consistent with the trunk's. A DFlash 2 drafter
-//! ([`super::dflash2`]) adds convolutions and a candidate selector, ranks
-//! the draft vocabulary the in-trunk head ranks, and runs on the CPU or on
-//! the target's GPU ([`Drafter::GpuDflash`]); the other block drafters run
-//! on the CPU only.
+//! ([`super::dflash2`]) adds convolutions and a candidate selector and ranks
+//! the draft vocabulary the in-trunk head ranks. Both run on the CPU or on
+//! the target's GPU ([`Drafter::GpuDflash`]); the DSpine and DSpark block
+//! drafters run on the CPU only.
 //!
 //! # Lazy upkeep
 //!
@@ -123,11 +128,73 @@ use super::cpu::dflash::DflashNet;
 use super::cpu::dspark::DsparkNet;
 use super::cpu::{EagleHead, Hidden, NextnHead, Transformer};
 #[cfg(feature = "provider-local-gpu")]
-use super::gpu::{GpuDflash, GpuDrafter, GpuNextnHead};
+use super::gpu::{GpuDflash, GpuDrafter, GpuEagle, GpuNextnHead};
 use super::paged::BlockTable;
 use super::{Model, candle_err, err, prefill_chunk};
 use crate::error::CucaError;
 use crate::provider::local::DraftVocab;
+
+/// What one draft step hands the engine's choice ([`DraftPick::pick`]).
+pub(crate) enum Proposal<'a> {
+    /// The step's logits, one entry per token id (`-inf` outside the ids
+    /// the drafter ranks); the engine may change them in place.
+    Logits(&'a mut [f32]),
+    /// The step's greedy choice and its probability under a softmax at
+    /// temperature 1 over the ranked ids, computed where the logits are
+    /// (a GPU drafter reads back these two values instead of the logits):
+    /// what [`greedy_with_prob`](crate::provider::local::sampler::greedy_with_prob)
+    /// gives on the logits with the suppressed ids masked, the probability
+    /// up to float rounding. Only when [`DraftPick::greedy`] says so.
+    #[cfg_attr(
+        not(feature = "provider-local-gpu"),
+        expect(dead_code, reason = "only the GPU drafters choose on the device")
+    )]
+    Greedy { id: u32, prob: f32 },
+}
+
+/// The engine's side of a draft chain ([`Drafter::draft`]): it chooses each
+/// step's token and says when the chain should end.
+pub(crate) trait DraftPick {
+    /// Whether a step may hand over [`Proposal::Greedy`] instead of its
+    /// logits: the engine decodes greedily and needs no distribution.
+    #[cfg_attr(
+        not(feature = "provider-local-gpu"),
+        expect(dead_code, reason = "only the GPU drafters choose on the device")
+    )]
+    fn greedy(&self) -> bool {
+        false
+    }
+
+    /// The suppressed ids (`tokenizer.ggml.suppress_tokens`) a
+    /// [`Proposal::Greedy`] excludes.
+    #[cfg_attr(
+        not(feature = "provider-local-gpu"),
+        expect(dead_code, reason = "only the GPU drafters choose on the device")
+    )]
+    fn suppressed(&self) -> &[u32] {
+        &[]
+    }
+
+    /// The token of one step, or `None` to drop it and end the chain.
+    fn pick(&mut self, proposal: Proposal<'_>) -> Option<u32>;
+
+    /// After a kept draft: whether the next one could still be kept, asked
+    /// before a drafter that runs a pass per draft computes it, so a step
+    /// whose draft would be dropped whatever it proposes is not run.
+    fn more(&self) -> bool {
+        true
+    }
+}
+
+/// A closure over the logits picks: a greedy proposal is taken as it is.
+impl<F: FnMut(&mut [f32]) -> Option<u32> + ?Sized> DraftPick for F {
+    fn pick(&mut self, proposal: Proposal<'_>) -> Option<u32> {
+        match proposal {
+            Proposal::Logits(logits) => self(logits),
+            Proposal::Greedy { id, .. } => Some(id),
+        }
+    }
+}
 
 /// Most positions a lazy drafter holds unobserved ([`Lag`]).
 const LAG_ROWS: usize = 1024;
@@ -273,17 +340,20 @@ pub(crate) enum Drafter {
     Gpu(GpuDrafter),
     /// The prediction head embedded in the target's own file, on the CPU.
     InTrunk(NextnHead, Lag),
-    /// The prediction head of a gated-residual target (`qwen4exp`) on the
+    /// The prediction head embedded in the target's own file, on the
     /// target's GPU.
     #[cfg(feature = "provider-local-gpu")]
     GpuInTrunk(GpuNextnHead, Lag),
     /// The EAGLE drafter of a Mistral Small 4 model, a separate file with a
-    /// K/V cache of its own (CPU only).
+    /// K/V cache of its own, on the CPU.
     Eagle(EagleHead, Lag),
+    /// The EAGLE drafter on the target's GPU.
+    #[cfg(feature = "provider-local-gpu")]
+    GpuEagle(GpuEagle, Lag),
     /// A DFlash block drafter in its own file, driven by the target's
     /// per-layer features, on the CPU.
     Dflash(DflashNet, Lag),
-    /// A DFlash 2 block drafter on the target's GPU.
+    /// A DFlash or DFlash 2 block drafter on the target's GPU.
     #[cfg(feature = "provider-local-gpu")]
     GpuDflash(GpuDflash, Lag),
     /// A DSpark block drafter (DeepSeek-V4.1) in its own file, driven by the
@@ -292,16 +362,21 @@ pub(crate) enum Drafter {
 }
 
 impl Drafter {
-    /// Load the drafter at `path` (index `content`) for `target`.
+    /// Load the drafter at `path` (index `content`) for `target`; its steps
+    /// rank the whole vocabulary, or on a GPU the token ids a list `vocab`
+    /// names.
     ///
     /// # Errors
     ///
     /// [`CucaError::Provider`] when `target` is not a Gemma 4 model, the
-    /// hidden widths or vocabularies differ, or the file is not a drafter.
+    /// hidden widths or vocabularies differ, or the file is not a drafter;
+    /// [`CucaError::Config`] for a list on the CPU (the drafter ranks the
+    /// whole vocabulary there) or one that does not fit.
     pub(crate) fn open(
         content: &gguf::Content,
         target: &Model,
         context_length: usize,
+        vocab: &DraftVocab,
     ) -> Result<Self, CucaError> {
         if target.arch() != Arch::Gemma4 {
             return Err(err(format!(
@@ -310,6 +385,11 @@ impl Drafter {
             )));
         }
         if let Some(target) = target.local_cpu() {
+            if !matches!(vocab, DraftVocab::Prefix | DraftVocab::Full) {
+                return Err(CucaError::Config(format!(
+                    "draft_vocab {vocab:?}: on the CPU the Gemma 4 assistant ranks the whole vocabulary"
+                )));
+            }
             let net = Transformer::load_drafter(content, context_length)?;
             if net.n_embd_out() != target.n_embd() {
                 return Err(err(format!(
@@ -338,6 +418,7 @@ impl Drafter {
                 content,
                 target,
                 context_length,
+                vocab,
             )?));
         }
         Err(CucaError::Config(
@@ -394,16 +475,15 @@ impl Drafter {
     }
 
     /// The prediction head embedded in `target`'s own file (`content` is its
-    /// index), ranking the token ids `vocab` selects in its draft steps. A
-    /// gated-residual head (`qwen4exp`) runs on the target's GPU; any other
-    /// runs on the CPU.
+    /// index), ranking the token ids `vocab` selects in its draft steps, on
+    /// the target's device (the CPU, or a GPU that runs the whole model).
     ///
     /// # Errors
     ///
     /// [`CucaError::Provider`] when the file has no prediction block or lacks
-    /// one of the block's tensors, or a head other than a gated-residual one
-    /// is asked for on a GPU; [`CucaError::Config`] for a draft vocabulary
-    /// that does not fit the model.
+    /// one of the block's tensors; [`CucaError::Config`] for a draft
+    /// vocabulary that does not fit the model, or a mixture-of-experts head
+    /// on the CPU.
     pub(crate) fn open_in_trunk(
         content: &gguf::Content,
         target: &Model,
@@ -429,14 +509,21 @@ impl Drafter {
     /// # Errors
     ///
     /// [`CucaError::Provider`] when `target` is not a `mistral4` model on the
-    /// CPU, the file is not an EAGLE drafter, or it was trained for another
-    /// model (see [`Transformer::load_eagle`]).
+    /// CPU or on one GPU, the file is not an EAGLE drafter, or it was trained
+    /// for another model (see [`Transformer::load_eagle`]).
     pub(crate) fn open_eagle(content: &gguf::Content, target: &Model) -> Result<Self, CucaError> {
         if target.arch() != Arch::Mistral4 {
             return Err(err(format!(
                 "the `mistral4-eagle` drafter pairs with a `mistral4` model, not `{}`",
                 target.arch().name()
             )));
+        }
+        #[cfg(feature = "provider-local-gpu")]
+        if let Model::Gpu(gpu) = target {
+            return Ok(Self::GpuEagle(
+                gpu.load_eagle(content)?,
+                Lag::new(gpu.context_length()),
+            ));
         }
         let cpu = Self::head_target(target, "the EAGLE drafter", false)?;
         Ok(Self::Eagle(
@@ -446,16 +533,17 @@ impl Drafter {
     }
 
     /// The DFlash block drafter in `content` for `target`, whose own file
-    /// is `trunk`; a DFlash 2 drafter ranks `vocab` in its drafts and runs on
-    /// the target's device, the others run on the CPU.
+    /// is `trunk`, on the target's device (the CPU, or a GPU that runs the
+    /// whole model; DSpine on the CPU only); a DFlash 2 drafter ranks `vocab`
+    /// in its drafts.
     ///
     /// # Errors
     ///
     /// [`CucaError::Provider`] when the file is not a DFlash drafter this
-    /// target can feed (see [`DflashNet::open`](super::cpu::dflash::DflashNet)),
-    /// or a drafter other than DFlash 2 meets a GPU target;
+    /// target can feed (see [`DflashNet::open`](super::cpu::dflash::DflashNet));
     /// [`CucaError::Config`] for `vocab` other than the default with a
-    /// drafter that ranks none, or a list that does not fit.
+    /// drafter that ranks none, a list that does not fit, or a DSpine drafter
+    /// on a GPU.
     pub(crate) fn open_dflash(
         content: &gguf::Content,
         trunk: &gguf::Content,
@@ -505,7 +593,7 @@ impl Drafter {
         match self {
             Self::InTrunk(..) | Self::Eagle(..) | Self::Dflash(..) | Self::Dspark(..) => true,
             #[cfg(feature = "provider-local-gpu")]
-            Self::GpuInTrunk(..) | Self::GpuDflash(..) => true,
+            Self::GpuInTrunk(..) | Self::GpuDflash(..) | Self::GpuEagle(..) => true,
             Self::Cpu { .. } => false,
             #[cfg(feature = "provider-local-gpu")]
             Self::Gpu(_) => false,
@@ -527,6 +615,8 @@ impl Drafter {
             #[cfg(feature = "provider-local-gpu")]
             Self::GpuInTrunk(head, lag) => Ok(Self::GpuInTrunk(head.fork()?, lag.fresh())),
             Self::Eagle(head, lag) => Ok(Self::Eagle(head.fork()?, lag.fresh())),
+            #[cfg(feature = "provider-local-gpu")]
+            Self::GpuEagle(head, lag) => Ok(Self::GpuEagle(head.fork()?, lag.fresh())),
             Self::Dflash(net, lag) => Ok(Self::Dflash(net.fork()?, lag.fresh())),
             #[cfg(feature = "provider-local-gpu")]
             Self::GpuDflash(net, lag) => Ok(Self::GpuDflash(net.fork()?, lag.fresh())),
@@ -550,7 +640,9 @@ impl Drafter {
             | Self::Dflash(_, lag)
             | Self::Dspark(_, lag) => Some(lag),
             #[cfg(feature = "provider-local-gpu")]
-            Self::GpuInTrunk(_, lag) | Self::GpuDflash(_, lag) => Some(lag),
+            Self::GpuInTrunk(_, lag) | Self::GpuDflash(_, lag) | Self::GpuEagle(_, lag) => {
+                Some(lag)
+            }
             _ => None,
         }
     }
@@ -564,7 +656,9 @@ impl Drafter {
             | Self::Dflash(_, lag)
             | Self::Dspark(_, lag) => Some(lag),
             #[cfg(feature = "provider-local-gpu")]
-            Self::GpuInTrunk(_, lag) | Self::GpuDflash(_, lag) => Some(lag),
+            Self::GpuInTrunk(_, lag) | Self::GpuDflash(_, lag) | Self::GpuEagle(_, lag) => {
+                Some(lag)
+            }
             _ => None,
         }
     }
@@ -751,6 +845,11 @@ impl Drafter {
                 None => Err(err("the drafter and its target run on different devices")),
             },
             #[cfg(feature = "provider-local-gpu")]
+            (Self::GpuEagle(head, _), _) => match target.local_gpu() {
+                Some(target) => target.eagle_observe(head, pos, tokens, hidden),
+                None => Err(err("the drafter and its target run on different devices")),
+            },
+            #[cfg(feature = "provider-local-gpu")]
             (Self::GpuDflash(net, _), _) => {
                 if hidden.len() != tokens.len() * net.feature_width() {
                     return Err(err(format!(
@@ -785,7 +884,7 @@ impl Drafter {
             Self::Dspark(net, _) => Some(Hidden::Layers(net.features())),
             Self::InTrunk(head, _) => head.features(),
             #[cfg(feature = "provider-local-gpu")]
-            Self::GpuInTrunk(..) => Some(Hidden::Residual),
+            Self::GpuInTrunk(head, _) => head.features(),
             _ => None,
         }
     }
@@ -821,6 +920,11 @@ impl Drafter {
                 lag.trim_from(shared);
                 head.truncate(shared);
             }
+            #[cfg(feature = "provider-local-gpu")]
+            Self::GpuEagle(head, lag) => {
+                lag.trim_from(shared);
+                head.truncate(shared);
+            }
             Self::Dflash(net, lag) => {
                 lag.trim_from(shared);
                 net.truncate(shared);
@@ -851,8 +955,11 @@ impl Drafter {
     ///
     /// `hidden` is the target's final-norm hidden state at its last cached
     /// position, `len` the number of cached positions (`first` sits at
-    /// position `len` and is not cached). Each step's logits go to `pick`,
-    /// which chooses the token or ends the chain with `None`; the returned
+    /// position `len` and is not cached). Each step's proposal goes to
+    /// `pick` ([`DraftPick::pick`]: the logits, or on a GPU the greedy
+    /// choice and its probability when `pick` takes them), which chooses the
+    /// token or ends the chain with `None`; a drafter that runs a pass per
+    /// draft asks [`DraftPick::more`] before the next one. The returned
     /// drafts are the tokens `pick` accepted, at most `k`. A drafter that
     /// defers its upkeep ([`Drafter::defer`]) proposes from whatever cache it
     /// holds: [`Drafter::catch_up`] first.
@@ -873,7 +980,7 @@ impl Drafter {
         first: u32,
         len: usize,
         k: usize,
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<Vec<u32>, CucaError> {
         #[cfg(test)]
         if let Some(lag) = self.lag_ref() {
@@ -889,11 +996,18 @@ impl Drafter {
                 let mut drafts = Vec::with_capacity(k);
                 let mut hidden = hidden.to_vec();
                 let mut token = first;
-                for _ in 0..k {
+                for step in 0..k {
+                    // A draft the engine would drop whatever it is is not
+                    // run.
+                    if step > 0 && !pick.more() {
+                        break;
+                    }
                     let mut input = target.embedding_row(token)?;
                     input.extend_from_slice(&hidden);
                     let (mut logits, next_hidden) = net.draft(&ext, len, &input, len)?;
-                    let Some(next) = pick(&mut logits) else { break };
+                    let Some(next) = pick.pick(Proposal::Logits(&mut logits)) else {
+                        break;
+                    };
                     token = next;
                     drafts.push(token);
                     hidden = next_hidden;
@@ -944,6 +1058,13 @@ impl Drafter {
                     return Err(err("the drafter and its target run on different devices"));
                 };
                 target.dflash_draft(net, first, len, k, pick)
+            }
+            #[cfg(feature = "provider-local-gpu")]
+            (Self::GpuEagle(head, _), _) => {
+                let Some(target) = target.local_gpu() else {
+                    return Err(err("the drafter and its target run on different devices"));
+                };
+                target.eagle_draft(head, hidden, first, len, k, pick)
             }
         }
     }

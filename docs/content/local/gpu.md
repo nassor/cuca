@@ -64,7 +64,7 @@ gpu adapter: vulkan:0 = discrete #0: AMD Radeon AI PRO R9700
 
 The text after `=` says what the index counted. `vulkan:0` is the first discrete adapter in the order the graphics API lists them, `vulkan:integrated:0` the first integrated one, and plain `vulkan` the adapter wgpu prefers (`default adapter`; `default adapter, CPU` when no card stands behind it, as with the llvmpipe software rasterizer). The graphics backend does not report the type of a default adapter, so only a numbered index says discrete or integrated. `cuda:1` and `rocm:1` are the driver's device 1. `cuca run` prints the line with the rest of its log, a library user installs a `tracing` subscriber, and `LocalModel::gpus()` returns the same as `GpuInfo` values. The server's `model ready` line lists the adapters, and the [stats snapshot](@/server/stats-and-metrics.md) carries the names in `models[].memory.device_name`.
 
-The first request is slow. The GPU compiles and tunes its kernels (small GPU programs) the first time the model sees each new input shape. Later requests are fast.
+The first request is slow. The GPU compiles and tunes its kernels (small GPU programs) the first time the model sees each new input shape, the first decode steps included (more than a second on Qwen4-35B-A3B). Later requests are fast. On a GPU the example therefore sends a short warm-up request first and prints a `warm-up:` line, so its `timing:` line measures steady decoding.
 
 ### 4. Use it from Rust
 
@@ -107,11 +107,12 @@ Other load errors are on [Limits and errors](@/local/limits-and-errors.md).
 
 ## What runs on the GPU
 
-- Every supported model architecture runs on the GPU, except the Gemma 4 mixture of experts (26B-A4B). It runs on the CPU only, and a GPU load of it fails with a `CucaError::Provider`.
-- The Gemma 4 assistant drafter, the in-trunk head of a Qwen 4 file and the DFlash 2 drafter of Qwen4-35B-A3B run on the GPU. The in-trunk head of a Qwen 3.5 file, EAGLE, DFlash, DSpine and DSpark are CPU only. See [Speculative decoding](@/local/drafting.md).
+- Every supported model architecture runs on the GPU. The Gemma 4 mixture of experts (26B-A4B) runs on one GPU, with resident, tiered or host experts, but does not split across `shards`.
+- The Gemma 4 assistant drafter, the in-trunk head of a Qwen 3.5 or Qwen 4 file, the EAGLE drafter of Mistral Small 4, and the DFlash and DFlash 2 drafters run on the GPU (all but the assistant when the whole model is on one GPU). DSpine and DSpark are CPU only. See [Speculative decoding](@/local/drafting.md).
 - A model larger than the card splits between the GPU and the CPU. See [Fit a large model](@/local/placement.md).
 - DeepSeek-V4.1 on a GPU has its own steps and limits: see [Run DeepSeek-V4.1](@/local/deepseek-v41.md).
 - Qwen 4 (`qwen4exp`) runs whole on one GPU: no `gpu_layers` split between the CPU and the GPU, no layer stages and no K/V transfer, each refused with a `CucaError::Config`. Its in-trunk head drafts on the same GPU.
+- A greedy request (temperature 0) picks its tokens on the GPU: only the chosen id of each step comes back, not a row of the whole vocabulary. The pick is the host's: the lowest token id among the largest logits, the suppressed tokens excluded.
 - The GPU keeps activations in f32, so its logits differ slightly from the CPU's. A batch of rows equals single-token steps only to float rounding, so a speculative greedy run on a GPU can differ from plain decoding where two choices are that close. A verification pass (up to 17 rows) runs most of its work through the same kernels as single-token steps, so such differences are rare there.
 - A prompt chunk of more than 64 tokens multiplies most quantized weights on the card's matrix cores (cooperative matrices on Vulkan, WMMA on ROCm): f16 inputs, f32 sums. Each product then rounds its inputs to f16, about 0.05 % per value, so a long prompt's logits differ from reading it token by token by more than f32 rounding. A card without f16 matrix cores runs the same products in f32.
 

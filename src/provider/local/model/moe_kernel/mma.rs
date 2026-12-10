@@ -14,9 +14,10 @@
 //!    product is multiplied back, exactly); the cube reads it as vectors of
 //!    [`AV`] values;
 //! 2. each thread decodes a 32-value run of the weight's file blocks (a whole
-//!    Q8_0, Q4_0, Q4_1, IQ4_NL or MXFP4 block, or one sub-block of a Q4_K,
-//!    Q5_K, Q6_K or IQ4_XS super-block, with the decoders' own f32
-//!    expressions; [`supports`] lists the formats) into a transposed tile,
+//!    Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL or MXFP4 block, or one 32-value
+//!    run of a Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K or IQ4_XS super-block, with
+//!    the decoders' own f32 expressions; [`supports`] lists the formats)
+//!    into a transposed tile,
 //!    the threads of consecutive rows reading consecutive words of the
 //!    block-major layout;
 //! 3. the cube's planes multiply the tiles in 16x16x16 steps on the device's
@@ -66,7 +67,7 @@ use burn_cubecl::{CubeBackend, tensor::CubeTensor};
 use half::f16;
 
 use super::super::gpu::f32_tensor;
-use super::native::{block_elems_of, byte_of, code, k4_scale_min, kv4, sext8};
+use super::native::{block_elems_of, byte_of, code, k4_scale_min, kv4, rbyte, rhalf, rword, sext8};
 use super::{
     DenseCall, ExpertFormat, MoeCall, byte_at, glu, half_at, half_to_f32, mxfp4_scaled, mxfp4_value,
 };
@@ -102,19 +103,25 @@ const UP: u32 = 1;
 const DOWN: u32 = 2;
 
 /// Whether the matrix-core kernels decode `format`: the 32-value legacy
-/// blocks and the super-blocks with 32-value sub-blocks of plain scales.
+/// blocks and the super-blocks whose 32-value runs read their own scales
+/// (no grid lookups).
 /// f32 weights (routers) keep their exact product.
 pub(crate) fn supports(format: ExpertFormat) -> bool {
     matches!(
         format,
         ExpertFormat::Q4_0
             | ExpertFormat::Q4_1
+            | ExpertFormat::Q5_0
+            | ExpertFormat::Q5_1
             | ExpertFormat::Q8_0
             | ExpertFormat::Iq4Nl
             | ExpertFormat::Mxfp4
+            | ExpertFormat::Q2K
+            | ExpertFormat::Q3K
             | ExpertFormat::Q4K
             | ExpertFormat::Q5K
             | ExpertFormat::Q6K
+            | ExpertFormat::Q8K
             | ExpertFormat::Iq4Xs
     )
 }
@@ -124,7 +131,13 @@ pub(crate) fn supports(format: ExpertFormat) -> bool {
 /// Words of a run of the decoder loops of `format` (each word yields a fixed
 /// set of the run's 32 values).
 const fn run_words(format: u32) -> usize {
-    if format == code::Q8_0 || format == code::Q4_K || format == code::Q5_K || format == code::Q6_K
+    if format == code::Q8_0
+        || format == code::Q2_K
+        || format == code::Q3_K
+        || format == code::Q4_K
+        || format == code::Q5_K
+        || format == code::Q6_K
+        || format == code::Q8_K
     {
         8
     } else {
@@ -247,6 +260,111 @@ fn decode_run<F: Float>(
                     dst[at + (4usize * wd + k) * step] =
                         F::cast_from(dl * f32::cast_from(nib + (bit << 4u32)) - ml);
                 }
+            }
+        }
+    } else if comptime![format == code::Q5_0 || format == code::Q5_1] {
+        // `d` (and Q5_1's `m`), 32 high bits, then 16 bytes of nibbles:
+        // byte `j` is element `j` low and element `j + 16` high.
+        let i0 = base + block;
+        let d = half_to_f32(rhalf(pool, i0, nblk, 0usize));
+        let mut m = d - d;
+        let mut qs = 2usize;
+        if comptime![format == code::Q5_1] {
+            m = half_to_f32(rhalf(pool, i0, nblk, 2usize));
+            qs = 4usize;
+        }
+        let qh = rword(pool, i0, nblk, qs);
+        #[unroll]
+        for wi in 0..per {
+            let w = w0 + wi;
+            #[unroll]
+            for k in 0..4usize {
+                let j = 4usize * w + k;
+                let q = rbyte(pool, i0, nblk, qs + 4usize + j);
+                let ju = u32::cast_from(j);
+                let lo = (q & 0xFu32) | (((qh >> ju) << 4u32) & 0x10u32);
+                let hi = (q >> 4u32) | ((qh >> (ju + 12u32)) & 0x10u32);
+                let mut v0 = (f32::cast_from(lo) - 16.0f32) * d;
+                let mut v1 = (f32::cast_from(hi) - 16.0f32) * d;
+                if comptime![format == code::Q5_1] {
+                    v0 = f32::cast_from(lo) * d + m;
+                    v1 = f32::cast_from(hi) * d + m;
+                }
+                dst[at + j * step] = F::cast_from(v0);
+                dst[at + (j + 16usize) * step] = F::cast_from(v1);
+            }
+        }
+    } else if comptime![format == code::Q2_K] {
+        // Sub-block `sub` is the 2-bit plane `sub % 4` of the 32 bytes of
+        // half `sub / 4`; each 16 values have their own scale and minimum.
+        let i0 = base + block;
+        let dm = pool[i0 + 20usize * nblk];
+        let d = half_to_f32(dm & 0xFFFFu32);
+        let dmin = half_to_f32(dm >> 16u32);
+        let n = sub / 4usize;
+        let j = sub % 4usize;
+        let shift = 2u32 * u32::cast_from(j);
+        #[unroll]
+        for wi in 0..per {
+            let w = w0 + wi;
+            let si = 8usize * n + 2usize * j + w / 4usize;
+            let sb = byte_of(pool[i0 + (si / 4usize) * nblk], si % 4usize);
+            let dl = d * f32::cast_from(sb & 0xFu32);
+            let ml = dmin * f32::cast_from(sb >> 4u32);
+            let q = pool[i0 + (4usize + 8usize * n + w) * nblk];
+            #[unroll]
+            for k in 0..4usize {
+                dst[at + (4usize * w + k) * step] =
+                    F::cast_from(dl * f32::cast_from((byte_of(q, k) >> shift) & 3u32) - ml);
+            }
+        }
+    } else if comptime![format == code::Q3_K] {
+        // Sub-block `sub` is the 2-bit plane `sub % 4` of the 32 bytes of
+        // half `sub / 4` with its high bit; 6-bit scales per 16 values.
+        let i0 = base + block;
+        let d = half_to_f32(pool[i0 + 27usize * nblk] & 0xFFFFu32);
+        let sw0 = pool[i0 + 24usize * nblk];
+        let sw1 = pool[i0 + 25usize * nblk];
+        let tmp = pool[i0 + 26usize * nblk];
+        let n = sub / 4usize;
+        let j = sub % 4usize;
+        let shift = 2u32 * u32::cast_from(j);
+        let hshift = u32::cast_from(4usize * n + j);
+        #[unroll]
+        for wi in 0..per {
+            let w = w0 + wi;
+            let si = 8usize * n + 2usize * j + w / 4usize;
+            let mut aw =
+                ((sw1 >> 4u32) & 0x0F0F_0F0Fu32) | (((tmp >> 6u32) & 0x0303_0303u32) << 4u32);
+            if si < 4usize {
+                aw = (sw0 & 0x0F0F_0F0Fu32) | ((tmp & 0x0303_0303u32) << 4u32);
+            } else if si < 8usize {
+                aw = (sw1 & 0x0F0F_0F0Fu32) | (((tmp >> 2u32) & 0x0303_0303u32) << 4u32);
+            } else if si < 12usize {
+                aw = ((sw0 >> 4u32) & 0x0F0F_0F0Fu32) | (((tmp >> 4u32) & 0x0303_0303u32) << 4u32);
+            }
+            let dl = d * (f32::cast_from(byte_of(aw, si % 4usize)) - 32.0f32);
+            let q = pool[i0 + (8usize + 8usize * n + w) * nblk];
+            let h = pool[i0 + w * nblk];
+            #[unroll]
+            for k in 0..4usize {
+                let q2 = (byte_of(q, k) >> shift) & 3u32;
+                let hm = (byte_of(h, k) >> hshift) & 1u32;
+                dst[at + (4usize * w + k) * step] =
+                    F::cast_from(dl * (f32::cast_from(q2) - 4.0f32 * f32::cast_from(1u32 - hm)));
+            }
+        }
+    } else if comptime![format == code::Q8_K] {
+        // An f32 `d`, then 256 signed bytes.
+        let i0 = base + block;
+        let d = f32::reinterpret(pool[i0]);
+        #[unroll]
+        for wi in 0..per {
+            let w = w0 + wi;
+            let word = pool[i0 + (1usize + 8usize * sub + w) * nblk];
+            #[unroll]
+            for k in 0..4usize {
+                dst[at + (4usize * w + k) * step] = F::cast_from(d * sext8(byte_of(word, k)));
             }
         }
     } else if comptime![format == code::Q6_K] {

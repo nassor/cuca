@@ -99,6 +99,7 @@
 //! block; the oracle test compares both (a reference block of 16 rows and a
 //! shorter one).
 
+use super::super::mtp::{DraftPick, Proposal};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::provider::local::gguf::{self, Value};
@@ -161,6 +162,12 @@ impl Geometry {
     /// Whether layer `il` attends causally across the block rows.
     pub(crate) fn causal(&self, il: usize) -> bool {
         self.block_causal || (self.swa_causal && self.windows[il].is_some())
+    }
+
+    /// Whether the drafter carries the DSpine code bridge.
+    #[cfg(feature = "provider-local-gpu")]
+    pub(crate) fn is_dspine(&self) -> bool {
+        self.dspine.is_some()
     }
 }
 
@@ -820,7 +827,7 @@ impl DflashNet {
         first: u32,
         len: usize,
         k: usize,
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<Vec<u32>, CucaError> {
         let k = k.min(self.w.geo.block_size - 1);
         if k == 0 || len == 0 || self.hi != len || self.lo >= self.hi {
@@ -865,7 +872,9 @@ impl DflashNet {
         let vocab = logits.len() / k;
         let mut drafts = Vec::with_capacity(k);
         for row in logits.chunks_exact_mut(vocab) {
-            let Some(token) = pick(row) else { break };
+            let Some(token) = pick.pick(Proposal::Logits(row)) else {
+                break;
+            };
             drafts.push(token);
         }
         Ok(drafts)
@@ -886,7 +895,7 @@ impl DflashNet {
         first: u32,
         len: usize,
         k: usize,
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<Vec<u32>, CucaError> {
         let mut ranking = self.ranking()?;
         let (cands, h) =
@@ -1197,7 +1206,7 @@ mod tests {
         k: usize,
     ) -> Vec<Vec<f32>> {
         let mut rows = Vec::new();
-        net.draft(target, first, len, k, &mut |l| {
+        net.draft(target, first, len, k, &mut |l: &mut [f32]| {
             rows.push(l.to_vec());
             Some(0)
         })
@@ -1629,7 +1638,8 @@ mod tests {
         // Without the rows up to the pending token there is nothing to draft
         // from.
         let none = |net: &DflashNet, len: usize, k: usize| {
-            net.draft(&target, 7, len, k, &mut |_| Some(0)).unwrap()
+            net.draft(&target, 7, len, k, &mut |_: &mut [f32]| Some(0))
+                .unwrap()
         };
         assert!(none(&net, 29, 3).is_empty(), "one row short");
         assert!(none(&net, 31, 3).is_empty(), "one row ahead");
@@ -1640,7 +1650,7 @@ mod tests {
         // `pick` ends the chain.
         let mut calls = 0;
         let drafts = net
-            .draft(&target, 7, 30, 5, &mut |_| {
+            .draft(&target, 7, 30, 5, &mut |_: &mut [f32]| {
                 calls += 1;
                 (calls < 3).then_some(4)
             })

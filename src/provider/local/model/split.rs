@@ -553,6 +553,12 @@ mod model {
             self.n_layer - self.first
         }
 
+        /// The suppressed ids, for the GPU half, which holds the LM head
+        /// ([`Model::set_suppressed`](super::Model::set_suppressed)).
+        pub(crate) fn set_suppressed(&mut self, ids: &[u32]) {
+            self.back.set_suppressed(ids);
+        }
+
         /// Layers in all.
         pub(crate) fn n_layer(&self) -> usize {
             self.n_layer
@@ -1023,6 +1029,7 @@ mod tests {
                 state: StateSlot(0),
                 want: Want::Last,
                 hidden: Hidden::None,
+                greedy: false,
             }],
             exact: true,
         };
@@ -1115,6 +1122,7 @@ mod tests {
                         state: StateSlot(i),
                         want,
                         hidden,
+                        greedy: false,
                     })
                     .collect(),
                 exact,

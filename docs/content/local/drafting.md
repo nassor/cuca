@@ -131,10 +131,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Each drafter works with one family of target. Use the pair in the same bullet.
 
-- Gemma 4 assistant: set `drafter` to `gemma4-e2b-mtp-f16` (for Gemma 4 E2B) or `ggml-org/gemma-4-12B-it-GGUF:501d13dba70e3c02b1b12c78fd9e6b08ad413960:mtp-gemma-4-12B-it-Q4_0.gguf` (for Gemma 4 12B). Runs on the CPU or a GPU.
-- In-trunk head: set `drafter` to `"in-trunk"`. Target: a dense Qwen 3.5 `*-MTP` file, such as the preset `qwen3.5-0.8b-q8_0` (CPU only), or a Qwen 4 file (`qwen4exp`, such as `qwen4-35b-a3b-q4_k_m`), whose head has a mixture-of-experts FFN and runs on the CPU or on the model's GPU. `draft_vocab` picks what its draft steps rank (see [Draft vocabulary](#draft-vocabulary)).
-- EAGLE: set `drafter` to the checkpoint `mistralai/Mistral-Small-4-119B-2603-eagle:9a8ea22dca0161ff7af7879f4a0000f65314797d`. Target: Mistral Small 4. CPU only.
-- DFlash: set `drafter` to the preset `muse-glimmer-30b-dflash-q4_0`, or a `DFlashDraftModel` checkpoint such as `meta-models/Muse-Glimmer-30B-assistant:c676cce91658f9568aaf264a416211e2782735b7` (Muse Glimmer 30B), `z-lab/gemma4-12B-it-DFlash:541d351de6dc9cd698fc348612bd5cdf03c636d0` (Gemma 4 12B) or `z-lab/gemma-4-26B-A4B-it-DFlash:77d4202772dfe50b2396ec7bac9cfffc7b9e7057` (Gemma 4 26B-A4B). CPU only.
+- Gemma 4 assistant: set `drafter` to `gemma4-e2b-mtp-f16` (for Gemma 4 E2B) or `ggml-org/gemma-4-12B-it-GGUF:501d13dba70e3c02b1b12c78fd9e6b08ad413960:mtp-gemma-4-12B-it-Q4_0.gguf` (for Gemma 4 12B). Runs on the CPU or a GPU. A step ranks every token id; on a GPU a `draft_vocab` list narrows it to the list's rows.
+- In-trunk head: set `drafter` to `"in-trunk"`. Target: a Qwen 3.5 `*-MTP` file, such as the preset `qwen3.5-0.8b-q8_0`, or a Qwen 4 file (`qwen4exp`, such as `qwen4-35b-a3b-q4_k_m`), whose head has a mixture-of-experts FFN. The head runs on the CPU or on the model's GPU; the head of a `qwen35moe` file (a mixture-of-experts FFN, as in Qwen3.6-35B-A3B) runs on a GPU only. `draft_vocab` picks what its draft steps rank (see [Draft vocabulary](#draft-vocabulary)).
+- EAGLE: set `drafter` to the checkpoint `mistralai/Mistral-Small-4-119B-2603-eagle:9a8ea22dca0161ff7af7879f4a0000f65314797d`. Target: Mistral Small 4. CPU, or a GPU that holds the whole model.
+- DFlash: set `drafter` to the preset `muse-glimmer-30b-dflash-q4_0`, or a `DFlashDraftModel` checkpoint such as `meta-models/Muse-Glimmer-30B-assistant:c676cce91658f9568aaf264a416211e2782735b7` (Muse Glimmer 30B), `z-lab/gemma4-12B-it-DFlash:541d351de6dc9cd698fc348612bd5cdf03c636d0` (Gemma 4 12B) or `z-lab/gemma-4-26B-A4B-it-DFlash:77d4202772dfe50b2396ec7bac9cfffc7b9e7057` (Gemma 4 26B-A4B). Runs on the CPU or on the model's GPU.
 - DFlash 2: set `drafter` to `RadixArk/Qwen4-35B-A3B-Dflash2:162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`. Target: Qwen4-35B-A3B, such as `qwen4-35b-a3b-q4_k_m`. Runs on the CPU or on the model's GPU. `draft_vocab` picks what its candidate head ranks (see [Draft vocabulary](#draft-vocabulary)).
 - DSpine: set `drafter` to a `DSpineDraftModel` checkpoint such as `tencent/Qwen3-8B-DSpine-b16:3b1e69d0354f9281fd6d9e3ca0cbf39c8185db63` (paired with `qwen3-8b-q4_k_m`) or `tencent/Qwen3.8-27B-DSpine-b16:260a6c23070ca873ff1a5f33b7119ac3f6a245ee` (paired with a Qwen 3.8 27B checkpoint). CPU only.
 - DSpark: set `drafter` to the target's own checkpoint, `deepseek-ai/DeepSeek-V4.1-Flash-1017:<revision>`. Target: DeepSeek-V4.1. CPU only.
@@ -149,7 +149,7 @@ A checkpoint source is `repo:revision`, a Hugging Face safetensors checkpoint. T
 - DSpine adds block-causal attention (causal sliding windows on sliding layers, full context on full layers or when `use_sliding_window` is false), a learned post-layer code bridge (`dspine.codebook.weight` stored at Q8_0 for quantized files and F16 under `f16`), and online 1-row `exact_sender` refinement over the top `head_topk` head candidates per drafted step using indexed rows of the target `lm_head`.
 - Any `tokenizer.ggml.suppress_tokens` list from the target GGUF or checkpoint `generation_config.json` masks suppressed token IDs across plain decoding, verification, DFlash and DSpine candidate proposals.
 - DSpark is a block drafter like DFlash, with stages of the DeepSeek-V4.1 kind. Its converted file is 7.91 GB at the default precision.
-- The Qwen head, EAGLE, DFlash, DSpine and DSpark follow every position of their sequence, so each request slot keeps a cache of its own over the drafter's shared weights, and the cache memory above is multiplied by `batching.max_sequences`. A new request takes the free slot whose cache shares the longest prefix with its prompt.
+- The in-trunk heads, EAGLE, DFlash, DSpine and DSpark follow every position of their sequence, so each request slot keeps a cache of its own over the drafter's shared weights, and the cache memory above is multiplied by `batching.max_sequences`. A new request takes the free slot whose cache shares the longest prefix with its prompt.
 
 ## Layer stages
 
@@ -169,7 +169,7 @@ A model whose first layers run on workers (see [Layer stages](@/server/model-ser
 
 ## Draft vocabulary
 
-An in-trunk head scores its proposals with the model's own output head, one row per token id, which on Qwen 4 is 248,320 rows per draft step. A DFlash 2 drafter ranks its candidates with the same output head. A draft is only a proposal: the model checks every one with its whole output head, so what a draft step ranks never changes greedy output, and sampling keeps the model's distribution. It changes how much a draft step costs against how often the model accepts it. `draft_vocab` chooses:
+An in-trunk head scores its proposals with the model's own output head, one row per token id, which on Qwen 4 is 248,320 rows per draft step. A DFlash 2 drafter ranks its candidates with the same output head. The Gemma 4 assistant scores with its own output head, and on a GPU a list narrows it too; it ignores `"prefix"` and ranks every id, because Gemma's tokenizer does not number frequent pieces first (on Gemma 4 E2B the prefix cut the share of accepted drafts from 75% to 45%). A draft is only a proposal: the model checks every one with its whole output head, so what a draft step ranks never changes greedy output, and sampling keeps the model's distribution. It changes how much a draft step costs against how often the model accepts it. `draft_vocab` chooses:
 
 - `"prefix"` (the default): the first 65,536 token ids. Byte-level tokenizers number frequent pieces first, so this holds most text; special tokens beyond it are never proposed.
 - `"full"`: every token id.
@@ -187,7 +187,9 @@ On Qwen4-35B-A3B on a GPU, a `"qwen4"` draft step ranks about 40,800 rows agains
 
 ## The governor
 
-Drafting costs work, so an engine-side governor drafts only while it is measurably faster than plain decoding. It measures plain decoding first and then speculative rounds, keeps drafting while speculation is at least 1.02 times as fast, and remembers its state across requests. While plain decoding wins, it tests drafting again from time to time, and waits longer after each failed test.
+Drafting costs work, so an engine-side governor drafts only while it is measurably faster than plain decoding. It measures plain decoding first and then speculative rounds, keeps drafting while speculation is at least 1.02 times as fast, and remembers its state across requests. Each mode's speed is the tokens of its recent rounds over their seconds (about the last twenty rounds), so a single rejected draft does not turn drafting off. While plain decoding wins, it tests drafting again with three rounds from time to time, waiting longer after each failed test, at most 256 rounds.
+
+Within a round, each draft must pay for its verification row: the engine stops the chain at the first draft whose predicted acceptance does not, and it does not run a draft step whose draft could not pay even if the drafter were certain of it. With greedy decoding a GPU drafter chooses its tokens on the card and reads back only each step's token and probability.
 
 ## Errors when a pair does not fit
 
@@ -201,13 +203,14 @@ A drafter is built for one target. A wrong pair fails the load. The messages and
 - ``the dflash drafter reads the hidden rows of several layers of the target, and a stage call returns none of a worker's: it cannot be combined with `remote_stage` ``: DFlash and DSpark do not pair with layer stages. Run the model on one machine, or without a drafter.
 - ``<drafter> cannot be combined with `remote_stage` here: a stage of this chain holds recurrent or compressor state and keeps no verification record, so a rejected draft cannot be rolled back on it``: a worker answered that it cannot roll a verification pass back (a worker of an older version). Update the worker, run without a drafter, or run on one machine.
 - ``<drafter> starts from a token's embedding, which the last stage of this chain does not hold``: the coordinator could not load the token embedding table for the drafter.
-- `... runs on the CPU only ...` for EAGLE, DFlash, DSpark or the in-trunk head of a Qwen 3.5 file: these drafters cannot run on a GPU. Set `device "cpu"`, and drop `gpu_layers` and `shards`. A DFlash 2 drafter runs on the CPU or on a GPU that holds the whole model, so with `gpu_layers` it says the same.
-- `the DFlash and DSpine drafters run on the CPU only: on a GPU only DFlash 2 runs`: a DFlash or DSpine drafter with a GPU model. Set `device "cpu"`.
-- `the DFlash 2 drafter needs the whole model on one device`: DFlash 2 on a GPU with `shards`. Drop `shards`, or set `device "cpu"`.
-- `draft_vocab ... needs a drafter that ranks a vocabulary (the in-trunk head or a DFlash 2 drafter), not <drafter>`: `draft_vocab` applies to `drafter "in-trunk"` and to DFlash 2 only. Remove it, or use one of those drafters.
+- `... runs on the CPU only ...` for DSpark: this drafter cannot run on a GPU. Set `device "cpu"`, and drop `gpu_layers` and `shards`. The in-trunk head, EAGLE and the DFlash drafters run on the CPU or on a GPU that holds the whole model, so with `gpu_layers` they say the same.
+- `the DSpine drafter runs on the CPU only`: a DSpine drafter with a GPU model. Set `device "cpu"`.
+- `the DFlash drafter needs the whole model on one device`, `the EAGLE drafter needs the whole model on one device` or `the in-trunk head needs the whole model on one device`: one of them on a GPU with `shards`. Drop `shards`, or set `device "cpu"`.
+- `draft_vocab ... needs a drafter that ranks a vocabulary (the in-trunk head, a DFlash 2 drafter or the Gemma 4 assistant on a GPU), not <drafter>`: `draft_vocab` applies to `drafter "in-trunk"`, to DFlash 2 and, as a list, to the Gemma 4 assistant on a GPU. Remove it, or use one of those drafters.
+- `draft_vocab ...: on the CPU the Gemma 4 assistant ranks the whole vocabulary`: a list with the assistant on the CPU. Remove it, or run on a GPU.
 - `... is for a vocabulary of N token ids, the model has M`, or `... lies outside the vocabulary`: the `draft_vocab` list was made for another model. Use `"prefix"` or a list made for this model.
 - ``this `<arch>` file has no in-trunk multi-token-prediction head (...); use a separate drafter file instead``: the model file has no built-in head. Use a Qwen 3.5 `*-MTP` file, a Qwen 4 file, or a separate drafter.
-- ``the in-trunk multi-token-prediction head of `qwen35moe` has a mixture-of-experts FFN, which the head does not support; run without a drafter``: Qwen3.6-35B-A3B has a head that is not supported. Run without a drafter.
+- ``the in-trunk multi-token-prediction head of `qwen35moe` has a mixture-of-experts FFN, which the head does not support; run without a drafter``: the head of a `qwen35moe` file (Qwen3.6-35B-A3B) on the CPU. Run the model on a GPU, or without a drafter.
 - `draft_tokens must be in 1..=16, got N`: `draft_tokens` is out of range. Set it from 1 to 16.
 
 DFlash and DSpark also fail to load when their width differs from the target's, when they read a layer the target does not have, or when their mask token is outside the target's vocabulary. Use the pair from the list above.
@@ -227,12 +230,12 @@ Speedup is speculative tokens per second divided by plain tokens per second, for
 | Muse Glimmer 30B Q4_0, DFlash (plain 3.4 tokens/s) | 3 | 1.76x | 1.69x | 1.13x |
 | Mistral Small 4 Q4_0, EAGLE (plain 11.2 tokens/s) | 2 | 1.0x | 1.0x | 1.0x |
 
-On a GPU, with the same prompts and method (each prompt run twice, the second timed; speedup against plain decoding on the same GPU), Qwen4-35B-A3B UD-Q4_K_M on a Radeon AI PRO R9700, plain decoding at 94 to 99 tokens per second. Each cell gives the aggregate speedup over the three prompts, then the code prompt's, then the share of drafted tokens accepted. With its in-trunk head:
+On a GPU, with the same prompts and method (each prompt run twice, the second timed; speedup against plain decoding on the same GPU), Qwen4-35B-A3B UD-Q4_K_M on a Radeon AI PRO R9700, plain decoding at 94 to 100 tokens per second. Each cell gives the aggregate speedup over the three prompts, then the code prompt's, then the share of drafted tokens accepted. With its in-trunk head:
 
 | Backend, `draft_vocab` | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|
 | Vulkan, `"prefix"` | 1.14x (code 1.32x), 84% | 1.10x (1.22x), 80% | 1.11x (1.41x), 80% | 1.05x (1.13x), 79% |
-| Vulkan, `"qwen4"` | 1.19x (1.32x), 83% | 1.10x (1.37x), 86% | 1.12x (1.51x), 79% | 1.17x (1.52x), 77% |
+| Vulkan, `"qwen4"` | 1.16x (1.34x), 81% | 1.09x (1.38x), 86% | 1.08x (1.33x), 82% | 1.15x (1.44x), 81% |
 | ROCm, `"prefix"` | 1.08x (1.28x), 78% | 1.11x (1.40x), 75% | 1.13x (1.34x), 69% | 1.11x (1.48x), 71% |
 | ROCm, `"qwen4"` | 1.16x (1.30x), 75% | 1.10x (1.41x), 77% | 1.04x (1.42x), 71% | 1.00x (1.50x), 68% |
 
@@ -241,7 +244,7 @@ With the DFlash 2 drafter `RadixArk/Qwen4-35B-A3B-Dflash2`:
 | Backend, `draft_vocab` | 3 | 5 | 7 |
 |---|---|---|---|
 | Vulkan, `"prefix"` | 1.11x (code 1.30x), 77% | 1.03x (1.10x), 70% | 1.10x (1.44x), 62% |
-| Vulkan, `"qwen4"` | 1.10x (1.32x), 72% | 1.13x (1.57x), 72% | 1.08x (1.28x), 72% |
+| Vulkan, `"qwen4"` | 0.99x (1.36x), 74% | 1.12x (1.58x), 73% | 1.11x (1.58x), 67% |
 | ROCm, `"prefix"` | 1.09x (1.53x), 68% | 1.09x (1.29x), 58% | 1.17x (1.50x), 58% |
 | ROCm, `"qwen4"` | 1.00x (1.58x), 75% | 1.16x (1.77x), 59% | 1.20x (1.70x), 58% |
 
@@ -253,4 +256,4 @@ The replies equaled plain greedy decoding in every run. The list ran at 0.89x to
 - On Qwen 3 8B Q4_K_M, DSpine (`tencent/Qwen3-8B-DSpine-b16`) reached 1.36x aggregate at 3 drafts (68.2% acceptance) and 2.02x on code at 15 drafts (1.18x aggregate, 52.7% acceptance).
 - A longer draft is not always faster. DFlash on Muse Glimmer gave 1.47x over all three prompts at 3 and at 7 drafts, and 1.15x at 15, because verifying a long block costs more.
 - DSpark with DeepSeek-V4.1 gave the same output as plain decoding and no speedup in the one run made: both runs are limited by reading experts from disk.
-- The Gemma 4 pair on a GPU ran at about 1.0x.
+- On a GPU the small models decode fast enough that drafting gains little. Same prompts, Radeon AI PRO R9700 on Vulkan: Qwen 3.5 0.8B Q8_0 with its in-trunk head (plain 324 tokens/s) gave 1.04x aggregate at 3 drafts (code 1.28x, 76% accepted) and 1.02x at 5 (code 1.13x, 76%); a head step took 0.6 to 1.0 ms on the GPU against 1.8 to 2.0 ms on the CPU. Gemma 4 E2B Q4_0 with its assistant (plain 182 to 194 tokens/s) gave 1.05x at 1 draft (68% accepted), 0.98x at 3 (68%) and 1.00x at 5 (63%): an assistant step takes about 1.05 ms and a verification pass of 2 rows about 7 ms, against 5 ms for one row, so the governor keeps drafting mostly off.

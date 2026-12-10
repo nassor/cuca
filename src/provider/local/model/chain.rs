@@ -778,6 +778,12 @@ impl ChainModel {
         &self.local
     }
 
+    /// The suppressed ids, for the local stage, which holds the LM head
+    /// ([`Model::set_suppressed`]).
+    pub(crate) fn set_suppressed(&mut self, ids: &[u32]) {
+        self.local.set_suppressed(ids);
+    }
+
     /// K/V rows do not move between the nodes of a chain.
     ///
     /// # Errors

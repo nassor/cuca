@@ -14,7 +14,11 @@
 //! mixtures of experts, embedding / residual / logit scales, a final logit
 //! soft-cap, tied or separate output head, and the Gemma 4 extras (shared
 //! K/V layers, per-layer embeddings, weightless value norm, per-layer output
-//! scale). GELU is the tanh approximation, as in candle.
+//! scale, and the mixture of experts with a dense FFN beside the routed
+//! experts, [`GpuDual`], whose full-attention layers read their keys as
+//! their values). GELU is the tanh approximation, as in candle. A Gemma 4
+//! layer's per-layer input gate `gelu(inp_gate . x) * ple` is one launch
+//! ([`fused::GroupedMode::Mul`]).
 //!
 //! # Weights
 //!
@@ -47,12 +51,24 @@
 //!   same f32 values in the dense kernels' layout ([`mk::DenseLayout::f32`]),
 //!   so a decode step multiplies them with the matrix-vector kernel; a
 //!   router carries its layer's shared-expert gate vector as one more row.
-//! - Projections of one input whose tensors share a dtype are stacked into
-//!   one device weight at load, the rows of one after the other's: a split
-//!   attention's `q`, `k` and `v` without biases ([`QkvWeights::Stacked`]),
-//!   a delta-net layer's `[q | k | v | z | beta | alpha]` ([`DeltaIn`]) and a
-//!   shared expert's gate and up. A decode step runs one matrix-vector
-//!   launch for them and splits the output columns with views.
+//! - Projections of one input are stacked into one device weight at load,
+//!   the rows of one after the other's: a split attention's `q`, `k`, `v`
+//!   and `attn_gate` ([`QkvWeights::Stacked`], the `[q | k | v]` biases as
+//!   one row), a latent-attention layer's `q_a` and `kv_a`
+//!   ([`MlaWeights::qkv_a`]), a compressed-attention layer's projections of
+//!   its normed input (`deepseek41`), a delta-net layer's `[q | k | v | z |
+//!   beta | alpha]` ([`DeltaWeights::input`]) and a shared expert's gate and
+//!   up. A decode step runs one matrix-vector launch for them and splits the
+//!   output columns with views. A dense FFN's gate and up rows (two tensors, or Phi 3's merged
+//!   `ffn_up`) are interleaved instead, gate row `i` at row `2 i` and up row
+//!   `i` at `2 i + 1` ([`GateUp::Interleaved`]): up to [`GEMV_ROWS`] rows
+//!   take one launch for both products and `act(gate) * up`
+//!   ([`fused::glu_gemv`]), whose threads read one run of rows each, as the
+//!   dense kernel's do. Tensors of different dtypes stack too, a part per
+//!   dtype, where the product of up to four parts is one launch
+//!   ([`mk::dense_gemv_parts`]): a llama.cpp K-quant mix's `[q | k | v]`
+//!   with a Q6_K `v`, a delta-net layer's `[q | k | v | z]` and `[beta |
+//!   alpha]` (f32 words for a float one).
 //! - Q8_1 and I8, the dtypes the kernels do not read, are
 //!   dequantized on the host row by row and requantized to Q8_0
 //!   ([`quantize_q8_0`]), then packed like a native Q8_0 weight, so they cost
@@ -93,18 +109,24 @@
 //!   its rows block by block with `slice_assign` into the pool, after taking
 //!   the layer's tensors out of the cache so the write is in place, and
 //!   attention views are dropped before the next write, so no write copies a
-//!   pool. The rows of a decode step or a verification call (up to
-//!   [`MAX_VERIFY_ROWS`](super::cpu::MAX_VERIFY_ROWS)) of one sequence of a
-//!   layer with stacked projections write their key and value rows in the
-//!   launch that also norms and rotates their query and key heads
-//!   ([`paged_kernel::attn_prep`]), in place as well. Such rows (a decode
-//!   step, a verification call, every drafter layer) read the blocks in place
-//!   with the CubeCL kernel of [`paged_kernel`] (an online softmax over the
-//!   visible keys), each row as a decode step at its position would, and a
-//!   step whose sequences are all single rows does it for all of them in one
-//!   launch per layer; more rows (prefill) gather the visible blocks of the
-//!   table into one contiguous view and run burn's matmul attention with the
-//!   mask.
+//!   pool. When every sequence of a pass has at most
+//!   [`MAX_VERIFY_ROWS`](super::cpu::MAX_VERIFY_ROWS) rows (a decode step,
+//!   batched or not, or a verification call), a layer writes their key and
+//!   value rows in the launch that also adds the Q/K/V biases, norms
+//!   (per head, or over the whole projection for `olmo2`/`olmoe`) and
+//!   rotates their query and key heads, norms the value heads (Gemma 4) and
+//!   scales the queries (Llama 4 scaling) ([`paged_kernel::attn_prep`],
+//!   [`Weights::prep_qkv`]), in place as well, whether its projections are
+//!   stacked, fused in the file or separate weights of different dtypes; a
+//!   layer that writes no K/V (a shared-K/V layer, a drafter's) readies its
+//!   query heads the same way for any rows ([`paged_kernel::query_prep`]).
+//!   Such rows (a decode step, a verification call, every drafter layer)
+//!   read the blocks in place with the CubeCL kernel of [`paged_kernel`] (an
+//!   online softmax over the visible keys), each row as a decode step at its
+//!   position would, and a step whose sequences are all single rows does it
+//!   for all of them in one launch per layer; more rows (prefill) gather the
+//!   visible blocks of the table into one contiguous view and run burn's
+//!   matmul attention with the mask.
 //!   The engine owns the allocation of blocks and the tables; this module
 //!   only checks that every block a pass touches is present.
 //! - A hybrid model keeps one recurrent state per sequence slot
@@ -145,6 +167,19 @@
 //! the sequence's own slot. A sequence's rows equal what a pass over that
 //! sequence alone computes up to float rounding (the matmul kernels differ
 //! by row count).
+//!
+//! # Residual stream
+//!
+//! A plain layer (one without gated residual sites or hyper-connection
+//! streams) adds a sub-block's output to the residual stream and norms the
+//! result for the next sub-block in one launch ([`nk::add_norm`]): the
+//! output projection's bias, the post-norm and the residual scale of the
+//! branch, the layer's output scale, then the pre-FFN norm or, after the
+//! FFN, the next layer's pre-attention norm when that layer runs on this
+//! device ([`Weights::attn_tail`], [`Weights::ffn_tail`]). A layer whose
+//! input no earlier launch normed (the first of a load) norms it with the
+//! same kernel ([`Weights::attn_input`]), so a stream normed either way is
+//! the same bits, and a row's result does not depend on the batch.
 //!
 //! # MoE
 //!
@@ -232,9 +267,16 @@
 //!
 //! A `mistral4` layer ([`Weights::mla`]) caches one `[latent | rotary key]`
 //! row per position in a pool `[blocks, 1, 16, kv_lora + rot]` with no value
-//! pool, absorbs `k_b` into the query with one batched matmul, runs the paged
-//! decode kernel (key width 320, value width 256, the pool passed as both) or
-//! the gather path, and applies `v_b` to the attended latent.
+//! pool. One product computes `[q_a | kv_a]`; one launch norms the `q_a`
+//! rows and writes each new position's cached row (latent normed, key
+//! rotated) into its pool row ([`mla_kernel::mla_prep`], a row tensor for
+//! the block writes of a prefill); after the `q_b` product one launch
+//! absorbs `k_b` into each query head and rotates its rotary part
+//! ([`mla_kernel::mla_query`]); the paged decode kernel (key width 320,
+//! value width 256, the pool passed as both) or the gather path attends;
+//! and one launch applies each head's `v_b` to its attended latent
+//! ([`mla_kernel::mla_out`]). The EAGLE drafter's layers run the same code
+//! ([`GpuEagle`], see [`eagle`]).
 //!
 //! # Layer offload
 //!
@@ -249,30 +291,39 @@
 //!
 //! [`GpuTransformer::forward_ext`] returns the final-norm hidden rows next to
 //! the logits, and [`GpuDrafter`] drafts tokens from a Gemma 4
-//! multi-token-prediction drafter exactly as the CPU `mtp::Drafter` does: the
+//! multi-token-prediction drafter as the CPU `mtp::Drafter` does: the
 //! drafter's layers attend to the target's K/V cache, which they reach through
 //! clones of its tensor handles taken for the length of one `draft` call (a
 //! handle held across a target forward would turn its in-place cache writes
-//! into whole-cache copies).
+//! into whole-cache copies). A step's input row (the drafted token's
+//! embedding, dequantized on the device from a tied LM head) and the hidden
+//! row it hands to the next step stay on the device, and its logits come
+//! from the drafter's own head ([`draft_rows`]: every row, or a
+//! `draft_vocab` list's), so a step reads back those logits only.
 //!
-//! The in-trunk head of a gated-residual model (`qwen4exp`) runs here too
-//! ([`GpuNextnHead`], see [`head`]): [`Hidden::Residual`] returns the stream
-//! entering the head site for every row of a call, the head keeps a cache of
-//! its own, and a hybrid model rolls a rejected draft back through the verify
-//! record of the call ([`GpuTransformer::rewind`]), so
-//! [`GpuTransformer::rollback_rows`] is
-//! [`MAX_VERIFY_ROWS`](super::cpu::MAX_VERIFY_ROWS) as on the CPU.
+//! The in-trunk head of a Qwen 3.5 file (`qwen35`, `qwen35moe`) or a
+//! gated-residual model (`qwen4exp`) runs here too ([`GpuNextnHead`], see
+//! [`head`]): it reads the final-norm rows, or for `qwen4exp`
+//! [`Hidden::Residual`], the stream entering the head site, for every row of
+//! a call; it keeps a cache of its own, and a hybrid model rolls a rejected
+//! draft back through the verify record of the call
+//! ([`GpuTransformer::rewind`]), so [`GpuTransformer::rollback_rows`] is
+//! [`MAX_VERIFY_ROWS`](super::cpu::MAX_VERIFY_ROWS) as on the CPU. So do
+//! the DFlash block drafters, plain and DFlash 2 ([`GpuDflash`], see
+//! [`dflash`]), from [`Hidden::Layers`], and the EAGLE drafter of a
+//! `mistral4` model ([`GpuEagle`]), from the final-norm rows. The DSpine
+//! and DSpark block drafters run on the CPU only.
 //!
 //! The GPU does not keep every batched pass bit-equal to single-token steps
 //! (`exact` is ignored). The rows of a verification call (up to
 //! `MAX_VERIFY_ROWS` of one sequence) take the decode step's kernels where
-//! they shape the result most: the matrix-vector products, the gated sites,
-//! the recurrence, the experts, the K/V writes and the attention compute
-//! each row as its decode step would. Burn operations whose reduction
-//! follows the call's shape remain (the n-gram term's norms, a sparse
-//! layer's pooled keys and selected attention), so a speculative greedy run
-//! can still differ from plain greedy where two logits are within float
-//! rounding.
+//! they shape the result most: the matrix-vector products, the norms and
+//! residual adds, the gated sites, the recurrence, the experts, the K/V
+//! writes and the attention compute each row as its decode step would.
+//! Burn operations whose reduction follows the call's shape remain (the
+//! n-gram term's norms, a sparse layer's pooled keys and selected
+//! attention), so a speculative greedy run can still differ from plain
+//! greedy where two logits are within float rounding.
 //!
 //! # Tensor parallelism
 //!
@@ -310,18 +361,18 @@
 //!   same blocks and block tables ([`GpuTransformer::kv_pool_bytes`] sums
 //!   them: a KV head that is replicated, because the model has fewer KV
 //!   heads than shards, is stored on every shard that serves it).
-//! - A layer: every shard runs [`Weights::mixer`] (pre-norm, the
-//!   projections of its heads, RoPE, K/V writes, paged attention and the
+//! - A layer: every shard runs [`Weights::mixer`] (the projections of its
+//!   heads over the normed input, RoPE, K/V writes, paged attention and the
 //!   output projection's matmul, no bias), the partial `[t, n_embd]`
 //!   outputs are summed ([`tp::Collective::all_reduce_sum`]), every shard
-//!   runs [`Weights::attn_tail`] (bias, post-norm, residual add) and
-//!   [`Weights::ffn_half`] (pre-norm, its slice of the FFN or MoE), a second
+//!   runs [`Weights::attn_tail`] (bias, post-norm, residual add, pre-FFN
+//!   norm) and [`Weights::ffn_half`] (its slice of the FFN or MoE), a second
 //!   reduction, and [`Weights::ffn_tail`] (post-norm, residual add, the
-//!   per-layer-embedding block, the output scale). On one device
-//!   [`Weights::layer`] runs the same functions in the same order and
-//!   nothing is reduced. The residual stream is replicated: the
-//!   embedding rows go to every shard, and the final norm and the LM head
-//!   run on shard 0's copy.
+//!   per-layer-embedding block, the output scale, the next layer's
+//!   pre-norm). On one device [`Weights::layer`] runs the same functions in
+//!   the same order and nothing is reduced. The residual stream is
+//!   replicated: the embedding rows go to every shard, and the final norm
+//!   and the LM head run on shard 0's copy.
 //! - The sum is host-staged (every part read back, added in f32 in shard
 //!   order, uploaded to every device) except for distinct CUDA devices on
 //!   Linux, which use NCCL through burn's `all_reduce`. Two sharded loads
@@ -355,6 +406,7 @@ compile_error!(
     "provider-local-gpu copies GGUF little-endian f16 scales into burn's native-endian layout"
 );
 
+use super::mtp::DraftPick;
 use std::collections::HashMap;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::ops::Range;
@@ -372,9 +424,12 @@ use super::cpu::{CpuExpert, Forward, Hidden, HostExperts, open_expert_store};
 use super::csa::Gating;
 use super::delta_kernel;
 use super::engram::{self, RowSource};
+use super::greedy_kernel;
 use super::layout::{Ffn, LayerLayout, Qkv, ffn_norm_part, name, tensor_info};
+use super::mla_kernel;
 use super::moe::Routing;
 use super::moe_kernel::{self as mk, MoeCall, SlotLayout, fused};
+use super::norm_kernel as nk;
 #[cfg(test)]
 use super::paged::Solo;
 use super::paged::{BLOCK_SIZE, BlockTable, KvLayout, NO_BLOCK, Sizing};
@@ -391,16 +446,20 @@ use super::transfer::{DeltaRows, MISMATCH, PoolRows, entries, group_rows};
 use super::{Batch, Want, attention_mask, build_rope_tables, check_context, err, read_hparams};
 use crate::error::CucaError;
 use crate::provider::local::{
-    EngramCache, ExpertHeat, ExpertPlacement, ExpertTiers, GpuInfo, LocalDevice, device_unavailable,
+    DraftVocab, EngramCache, ExpertHeat, ExpertPlacement, ExpertTiers, GpuInfo, LocalDevice,
+    device_unavailable,
 };
 
 mod dflash;
 mod draft_rows;
+mod eagle;
 mod gated;
 mod head;
 mod hyper;
 
 pub(crate) use dflash::GpuDflash;
+use draft_rows::{DraftScorer, DraftState};
+pub(crate) use eagle::GpuEagle;
 pub(crate) use head::GpuNextnHead;
 
 /// The burn device for `device`, opened now so that a missing adapter or
@@ -930,6 +989,53 @@ impl WeightReader<'_> {
         )
     }
 
+    /// [`WeightReader::matrix`], with a float matrix (F32, F16, BF16)
+    /// quantized to Q8_0 on the host ([`quantize_q8_0`]): what a drafter,
+    /// which only proposes, holds its float LM head as, a quarter of the f32
+    /// bytes, as the CPU drafter does. `cols` must be whole 32-element
+    /// blocks for a float matrix.
+    fn matrix_q8_0(
+        &mut self,
+        tensor_name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Weight, CucaError> {
+        let dtype = self.read(tensor_name, &[rows, cols])?;
+        if !matches!(
+            dtype,
+            GgufType::Ggml(GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
+        ) || !cols.is_multiple_of(32)
+        {
+            return upload_matrix_with(
+                tensor_name,
+                dtype,
+                &self.buf,
+                rows,
+                cols,
+                self.device,
+                self.tables(),
+                MAX_WEIGHT_CHUNK_BYTES,
+            );
+        }
+        let row_bytes = self.buf.len() / rows.max(1);
+        let mut values = vec![0f32; cols];
+        let mut q8 = Vec::with_capacity(rows * cols / 32 * 34);
+        for row in self.buf.chunks_exact(row_bytes.max(1)) {
+            dequant_row(dtype, row, 1.0, &mut values)?;
+            quantize_q8_0(&values, &mut q8);
+        }
+        upload_matrix_with(
+            tensor_name,
+            GgmlDType::Q8_0,
+            &q8,
+            rows,
+            cols,
+            self.device,
+            self.tables(),
+            MAX_WEIGHT_CHUNK_BYTES,
+        )
+    }
+
     /// The rows `ids` of the `[rows, cols]` matmul weight `tensor_name`, in
     /// that order, as one weight in the file's dtype (a draft head's rows of
     /// the LM head). Rows `0..n` are read alone; any other set reads the
@@ -986,15 +1092,14 @@ impl WeightReader<'_> {
         )
     }
 
-    /// The `[rows_i, cols]` matrices `parts` (tensor name, rows) as one
-    /// weight, their rows one after the other, when they share one dtype
-    /// (`None` otherwise): one matrix-vector launch where there were one per
-    /// matrix. A caller splits the output columns back with `narrow`.
-    fn stacked(
+    /// The bytes of the `[rows_i, cols]` matrices `parts` (tensor name,
+    /// rows), their rows one after the other, when they share one dtype
+    /// (`None` otherwise).
+    fn stacked_bytes(
         &mut self,
         parts: &[(&str, usize)],
         cols: usize,
-    ) -> Result<Option<Weight>, CucaError> {
+    ) -> Result<Option<(GgufType, Vec<u8>)>, CucaError> {
         let mut dtype = None;
         for (tensor_name, _) in parts {
             let found = tensor_info(self.content, tensor_name)?.dtype;
@@ -1011,6 +1116,21 @@ impl WeightReader<'_> {
             self.read(tensor_name, &[*rows, cols])?;
             bytes.extend_from_slice(&self.buf);
         }
+        Ok(Some((dtype, bytes)))
+    }
+
+    /// The `[rows_i, cols]` matrices `parts` (tensor name, rows) as one
+    /// weight, their rows one after the other, when they share one dtype
+    /// (`None` otherwise): one matrix-vector launch where there were one per
+    /// matrix. A caller splits the output columns back with `narrow`.
+    fn stacked(
+        &mut self,
+        parts: &[(&str, usize)],
+        cols: usize,
+    ) -> Result<Option<Weight>, CucaError> {
+        let Some((dtype, bytes)) = self.stacked_bytes(parts, cols)? else {
+            return Ok(None);
+        };
         let rows = parts.iter().map(|(_, rows)| rows).sum();
         let names: Vec<&str> = parts.iter().map(|(n, _)| *n).collect();
         upload_matrix_with(
@@ -1018,6 +1138,53 @@ impl WeightReader<'_> {
             dtype,
             &bytes,
             rows,
+            cols,
+            self.device,
+            self.tables(),
+            MAX_WEIGHT_CHUNK_BYTES,
+        )
+        .map(Some)
+    }
+
+    /// A dense FFN's gate and up projections, `[ff, cols]` each (`parts`:
+    /// the two tensors, or one `[2 ff, cols]` tensor of the gate rows then
+    /// the up rows), as one weight whose rows alternate, gate row `i` at row
+    /// `2 i` and up row `i` at `2 i + 1` ([`fused::glu_gemv`]: the threads of
+    /// a wavefront read one run of rows), when they share one dtype (`None`
+    /// otherwise).
+    fn interleaved(
+        &mut self,
+        parts: &[(&str, usize)],
+        ff: usize,
+        cols: usize,
+    ) -> Result<Option<Weight>, CucaError> {
+        let Some((dtype, bytes)) = self.stacked_bytes(parts, cols)? else {
+            return Ok(None);
+        };
+        let names: Vec<&str> = parts.iter().map(|(n, _)| *n).collect();
+        let name = names.join("+");
+        let (block, size) = block_geometry(dtype, &name)?;
+        let row = cols / block * size;
+        if bytes.len() != 2 * ff * row {
+            return Err(err(format!(
+                "tensor `{name}`: {} bytes do not hold two [{ff}, {cols}] {dtype:?} matrices",
+                bytes.len()
+            )));
+        }
+        let (gate, up) = bytes.split_at(ff * row);
+        let mut paired = Vec::with_capacity(bytes.len());
+        for (g, u) in gate
+            .chunks_exact(row.max(1))
+            .zip(up.chunks_exact(row.max(1)))
+        {
+            paired.extend_from_slice(g);
+            paired.extend_from_slice(u);
+        }
+        upload_matrix_with(
+            &name,
+            dtype,
+            &paired,
+            2 * ff,
             cols,
             self.device,
             self.tables(),
@@ -1440,16 +1607,28 @@ impl Proj {
 enum QkvWeights {
     /// One matmul whose output is `[q | k | v]`.
     Fused(Proj),
-    /// The three projections of a split layer that owns K/V, stacked into
-    /// one weight at load (one dtype, no biases): `[q | k | v]`, `q_rows`
-    /// and `kv_rows` wide.
+    /// The projections of a split layer that owns K/V, stacked into one
+    /// weight at load: `[q | k | v]`, `q_rows` and `kv_rows` wide, then the
+    /// `attn_gate` rows (`gate_rows`, 0 without one), with the `[q | k | v]`
+    /// biases as one row when they have any. One part when the tensors
+    /// share a dtype, else a part per tensor (at most [`mk::GEMV_PARTS`]):
+    /// one matrix-vector launch either way.
     Stacked {
         w: Weight,
+        bias: Option<Tensor<1>>,
         q_rows: usize,
         kv_rows: usize,
+        gate_rows: usize,
     },
-    /// Separate projections; K/V exist only on layers that own K/V.
-    Split { q: Proj, kv: Option<(Proj, Proj)> },
+    /// Separate projections; K/V exist only on layers that own K/V. `bias`
+    /// is the projections' biases as one `[q | k | v]` row (zeros where a
+    /// projection has none) for [`paged_kernel::attn_prep`], when any has
+    /// one.
+    Split {
+        q: Proj,
+        kv: Option<(Proj, Proj)>,
+        bias: Option<Tensor<1>>,
+    },
 }
 
 /// The key and value projections `[t, nkv * d]` of a layer that owns K/V.
@@ -1472,17 +1651,99 @@ struct AttnWeights {
     indexer: Option<Box<gated::GIndexer>>,
 }
 
-/// Gate and up projections of a dense FFN.
+/// Gate and up projections of a dense FFN or a shared expert.
 enum GateUp {
     Split {
         gate: Weight,
         up: Weight,
     },
-    /// `up` yields `[gate | up]`, `ff` wide each.
+    /// `up` yields `[gate | up]`, `ff` wide each: the file's merged
+    /// `ffn_up` of a tensor-parallel shard, or a shared expert's two
+    /// projections stacked at load when they share a dtype.
     Fused {
         up: Weight,
         ff: usize,
     },
+    /// A dense FFN's gate and up projections in one weight whose rows
+    /// alternate (`[gate_0, up_0, gate_1, ...]`, see
+    /// [`WeightReader::interleaved`]), `ff` pairs.
+    Interleaved {
+        w: Weight,
+        ff: usize,
+    },
+}
+
+impl GateUp {
+    /// `act(gate . f) * (up . f)` `[t, ff]`, the gate from above and the up
+    /// branch to `[-clamp, clamp]` first (no clamp when it is 0): one launch
+    /// for a stacked or interleaved gate/up weight of one packed part and at
+    /// most [`GEMV_ROWS`] rows ([`fused::GroupedMode::Glu`],
+    /// [`fused::glu_gemv`]).
+    fn hidden(&self, f: Tensor<2>, act: Act, clamp: f32) -> Tensor<2> {
+        let t = f.dims()[0];
+        let code = match act {
+            Act::Silu => 0,
+            Act::Gelu => 1,
+        };
+        match self {
+            GateUp::Fused { up, ff } if let Some(p) = up.gemv_part(t) => {
+                let call = fused::GroupedCall {
+                    layout: p.layout,
+                    tokens: t,
+                    g: 2,
+                    mode: fused::GroupedMode::Glu { act: code, clamp },
+                };
+                debug_assert_eq!(p.layout.rows, 2 * ff);
+                return fused::grouped_gemv(
+                    f.clone(),
+                    p.pool.clone(),
+                    (*p.tables).clone(),
+                    f,
+                    &call,
+                )
+                .0;
+            }
+            GateUp::Interleaved { w, .. } if let Some(p) = w.gemv_part(t) => {
+                let call = fused::GluCall {
+                    layout: p.layout,
+                    tokens: t,
+                    act: code,
+                    clamp,
+                };
+                return fused::glu_gemv(f, p.pool.clone(), (*p.tables).clone(), &call);
+            }
+            _ => {}
+        }
+        match self {
+            GateUp::Split { gate, up } => glu(linear(f.clone(), gate), linear(f, up), act, clamp),
+            GateUp::Fused { up, ff } => {
+                let y = linear(f, up);
+                glu(
+                    y.clone().narrow(1, 0, *ff),
+                    y.narrow(1, *ff, *ff),
+                    act,
+                    clamp,
+                )
+            }
+            GateUp::Interleaved { w, ff } => {
+                // On the `[t, ff, 2]` views, so that the elementwise launch
+                // reads the pairs in place and writes a contiguous result.
+                let y = linear(f, w).reshape([t, *ff, 2]);
+                glu(y.clone().narrow(2, 0, 1), y.narrow(2, 1, 1), act, clamp).reshape([t, *ff])
+            }
+        }
+    }
+}
+
+/// `act(min(gate, clamp)) * clamp(up, -clamp, clamp)` (no clamp when it is
+/// 0) with tensor operations.
+fn glu<const D: usize>(mut gate: Tensor<D>, mut up: Tensor<D>, act: Act, clamp: f32) -> Tensor<D> {
+    if clamp > 0.0 {
+        let limit = f64::from(clamp);
+        gate = gate.clamp_max(limit);
+        up = up.clamp(-limit, limit);
+    }
+    activate(gate, act) * up
 }
 
 // One value per layer, built at load and only read afterwards.
@@ -1549,43 +1810,10 @@ struct SharedPass<'a> {
 }
 
 impl SharedPass<'_> {
-    /// `act(gate . f) * (up . f)` `[t, ff]`, the gate from above and the up
-    /// branch to `[-clamp, clamp]` first: one launch for a stacked gate/up
-    /// weight of one packed part and at most [`GEMV_ROWS`] rows
-    /// ([`fused::GroupedMode::Glu`]).
+    /// `act(gate . f) * (up . f)` `[t, ff]` ([`GateUp::hidden`] with the
+    /// shared expert's clamp).
     fn hidden(&self, f: Tensor<2>) -> Tensor<2> {
-        if let GateUp::Fused { up, ff } = &self.sh.gate_up
-            && let Some(p) = up.single_packed()
-            && f.dims()[0] <= GEMV_ROWS
-        {
-            let call = fused::GroupedCall {
-                layout: p.layout,
-                tokens: f.dims()[0],
-                g: 2,
-                mode: fused::GroupedMode::Glu {
-                    act: match self.act {
-                        Act::Silu => 0,
-                        Act::Gelu => 1,
-                    },
-                    clamp: self.clamp,
-                },
-            };
-            debug_assert_eq!(p.layout.rows, 2 * ff);
-            return fused::grouped_gemv(f.clone(), p.pool.clone(), (*p.tables).clone(), f, &call).0;
-        }
-        let (mut gate, mut up) = match &self.sh.gate_up {
-            GateUp::Split { gate, up } => (linear(f.clone(), gate), linear(f, up)),
-            GateUp::Fused { up, ff } => {
-                let y = linear(f, up);
-                (y.clone().narrow(1, 0, *ff), y.narrow(1, *ff, *ff))
-            }
-        };
-        if self.clamp > 0.0 {
-            let limit = f64::from(self.clamp);
-            gate = gate.clamp_max(limit);
-            up = up.clamp(-limit, limit);
-        }
-        activate(gate, self.act) * up
+        self.sh.gate_up.hidden(f, self.act, self.clamp)
     }
 
     /// The rows that hold the gate's logit and its column, or `None` for an
@@ -1613,9 +1841,13 @@ impl SharedPass<'_> {
 /// algorithm; this is its device form).
 struct DeltaWeights {
     spec: DeltaSpec,
-    /// The input projections: `[q | k | v]` (the convolution inputs), the
-    /// output gate `z` and `[beta | alpha]`.
-    input: DeltaIn,
+    /// The input projections, stacked: `[q | k | v]` (the convolution
+    /// inputs), the output gate `z` and `[beta | alpha]`. One part when the
+    /// file's tensors share a dtype; else the `[q | k | v | z]` part (or
+    /// parts) in the file's dtypes and `[beta | alpha]` in its own (f32
+    /// words in the dense kernels' layout for a float dtype), still one
+    /// matrix-vector launch per step ([`linear`]).
+    input: Weight,
     /// `ssm_out`.
     out: Weight,
     /// The convolution taps, `[conv_kernel, conv_dim]`.
@@ -1626,21 +1858,6 @@ struct DeltaWeights {
     a: Tensor<2>,
     /// `ssm_dt.bias`, `[1, n_v_heads]`.
     dt_bias: Tensor<2>,
-}
-
-/// The input projections of a delta-net layer.
-enum DeltaIn {
-    /// One weight `[q | k | v | z | beta | alpha]` (the file's tensors share a
-    /// dtype): one matrix-vector launch per step.
-    Stacked(Weight),
-    /// `attn_qkv` and `attn_gate`, merged (`attn_qkv_gate`) or split, and
-    /// `ssm_beta` rows then `ssm_alpha` rows held as one f32 weight `[2 *
-    /// n_v_heads, n_embd]`: two tiny matmuls (a narrow `vecmat` shape that
-    /// burn runs by dequantizing the whole weight) become one.
-    Split {
-        qkv_gate: gated::GPair,
-        beta_alpha: Weight,
-    },
 }
 
 /// The recurrent state of one delta-net layer on the device. Device tensors
@@ -1679,10 +1896,12 @@ impl DeltaState {
 /// already transposed into the right operands of the two batched products
 /// the layer runs around the attention.
 struct MlaWeights {
-    q_a: Weight,
+    /// `attn_q_a` and `attn_kv_a_mqa` stacked, `[q_lora + kv_lora + rot,
+    /// n_embd]`: both read the layer's normed input, one matrix-vector
+    /// launch per step (one part, or a part per dtype).
+    qkv_a: Weight,
     q_a_norm: Tensor<1>,
     q_b: Weight,
-    kv_a: Weight,
     kv_a_norm: Tensor<1>,
     /// `attn_k_b` as `[n_head, nope, kv_lora]`: `q_nope [n_head, t, nope] .
     /// k_b` is the query absorbed into the latent space.
@@ -2166,6 +2385,31 @@ struct LayerWeights {
     gated: Option<Box<gated::GLayer>>,
     /// The hashed n-gram term of the one layer that has it.
     ngram: Option<Box<gated::GNgram>>,
+    /// The dense FFN and the norms around both branches of a dual-branch
+    /// mixture-of-experts layer ([`Behavior::dual_branch_moe`](super::arch::Behavior),
+    /// Gemma 4 26B-A4B).
+    dual: Option<Box<GpuDual>>,
+}
+
+/// What a [`Behavior::dual_branch_moe`](super::arch::Behavior) layer adds
+/// around its routed experts ([`FfnWeights::Moe`], without a shared
+/// expert): the dense FFN beside them, read from the layer's pre-FFN norm,
+/// and the norms and scales of both branches (the CPU `DualFfn`).
+struct GpuDual {
+    gate_up: GateUp,
+    down: Weight,
+    /// `pre_ffw_norm_2`: in front of the routed experts.
+    pre_moe: Tensor<1>,
+    /// `post_ffw_norm_1`: behind the dense branch.
+    post_dense: Tensor<1>,
+    /// `post_ffw_norm_2`: behind the routed branch.
+    post_moe: Tensor<1>,
+    /// `ffn_gate_inp.scale / sqrt(n_embd)`: the weight of the router input's
+    /// RMS norm.
+    router_norm: Tensor<1>,
+    /// `ffn_down_exps.scale`, `[n_expert]`: each expert's multiplier on its
+    /// routing weight.
+    expert_scale: Tensor<1>,
 }
 
 /// Model-level per-layer-embedding weights (Gemma 4).
@@ -2321,8 +2565,9 @@ struct GroupBlocks {
     read: BlockRead,
     /// The pool row (`block * 16 + row`) of every row the pass writes, when
     /// it writes at most [`MAX_VERIFY_ROWS`](super::cpu::MAX_VERIFY_ROWS)
-    /// rows: where [`paged_kernel::attn_prep`] puts their keys and values.
-    dest: Option<Tensor<1, Int>>,
+    /// rows: where [`paged_kernel::attn_prep`] puts their keys and values
+    /// (the pass uploads every sequence's at once, [`Pass::dests`]).
+    dest: Option<Vec<i32>>,
 }
 
 /// The positions and blocks one pass touches in one window group.
@@ -2401,11 +2646,10 @@ impl BlockRows<'_> {
         // The pool row of every written row of a short call.
         let dest = (write && t <= super::cpu::MAX_VERIFY_ROWS).then(|| {
             // Pool rows are below the pool size, which fits an i32.
-            let rows: Vec<i32> = writes
+            writes
                 .iter()
                 .flat_map(|w| (w.r0..w.r1).map(move |r| (w.block * BLOCK_SIZE + r) as i32))
-                .collect();
-            Tensor::from_data(TensorData::new(rows, [t]), device)
+                .collect()
         });
         // Block ids are below the pool size, which fits an i32.
         let ids: Vec<i32> = ids.iter().map(|&b| b as i32).collect();
@@ -2561,12 +2805,33 @@ struct Pass {
     /// then one entry per window with K/V blocks, replacing the sequences'
     /// own reads.
     stacked: Vec<StackedDecode>,
+    /// Per window with K/V blocks whose sequences all write at most
+    /// [`MAX_VERIFY_ROWS`](super::cpu::MAX_VERIFY_ROWS) rows: the pool row
+    /// of every row of the pass, in row order (`[t]`, see
+    /// [`GroupBlocks::dest`]).
+    dests: Vec<(Option<usize>, Tensor<1, Int>)>,
     /// The n-gram table rows of every row, `[t, width]`, when the load holds
     /// the n-gram layer.
     ngram: Option<Tensor<2>>,
     /// The block layout the sequences' tables follow, when a layer attends
     /// sparsely.
     qsa_layout: Option<KvLayout>,
+    /// Each sequence's first row and row count, `[2 * seqs]`, when the
+    /// model has delta-net layers and the pass has several sequences of at
+    /// most [`delta_kernel::SCAN_ROWS`] rows: their recurrences then run as
+    /// one launch ([`DeltaWeights::step_seqs`]).
+    delta_rows: Option<Tensor<1, Int>>,
+}
+
+impl Pass {
+    /// The pool rows of the pass's rows in the window group `window`
+    /// ([`Pass::dests`]).
+    fn dest(&self, window: Option<usize>) -> Option<Tensor<1, Int>> {
+        self.dests
+            .iter()
+            .find(|(w, _)| *w == window)
+            .map(|(_, dest)| dest.clone())
+    }
 }
 
 /// The final norm of a model: an RMSNorm, or the head site of a
@@ -2580,6 +2845,14 @@ enum GFinalNorm {
 struct Head {
     norm: GFinalNorm,
     lm_head: Weight,
+    /// Whether `lm_head` is the token embedding (no `output.weight`).
+    tied: bool,
+    /// The ids `tokenizer.ggml.suppress_tokens` names, as the words of the
+    /// device greedy pick's mask ([`greedy_kernel::mask_words`]); `None`
+    /// when there are none ([`GpuTransformer::set_suppressed`]).
+    suppress: Option<Tensor<1, Int>>,
+    /// Any int tensor: what a greedy pick without a mask or an id list reads.
+    none: Tensor<1, Int>,
 }
 
 /// Everything read-only during a forward pass: the weights of one device (one
@@ -2842,6 +3115,7 @@ impl Weights {
             };
             Some(Head {
                 lm_head: reader.matrix(head, vocab, n_embd)?,
+                tied: head == name::TOKEN_EMBD,
                 norm: if hp.behavior.gated_residual {
                     GFinalNorm::Gated(gated::load_head_site(
                         reader,
@@ -2855,6 +3129,8 @@ impl Weights {
                 } else {
                     GFinalNorm::Rms(reader.vector(name::OUTPUT_NORM, n_embd)?)
                 },
+                suppress: None,
+                none: Tensor::<1, Int>::zeros([1], &device),
             })
         } else {
             None
@@ -3270,9 +3546,9 @@ impl GpuTransformer {
                 hp.arch.name()
             )));
         }
-        if hp.behavior.dual_branch_moe && hp.moe.is_some() {
-            return Err(err(format!(
-                "`{}` checkpoints with experts (the Gemma 4 mixture of experts: a dense FFN beside the routed experts) are not supported by the GPU engine yet; the GPU engine does not run the Gemma 4 mixture of experts, use LocalDevice::Cpu",
+        if hp.behavior.dual_branch_moe && hp.moe.is_some() && !shards.is_empty() {
+            return Err(CucaError::Config(format!(
+                "`{}` checkpoints with experts (the Gemma 4 mixture of experts) do not split across `shards`: run them on one GPU",
                 hp.arch.name()
             )));
         }
@@ -3679,6 +3955,7 @@ impl GpuTransformer {
                 slot: r.state.0,
                 want: r.want,
                 hidden: r.hidden,
+                greedy: r.greedy,
                 tokens: r.tokens,
                 history: r.history,
             });
@@ -3847,45 +4124,70 @@ impl GpuTransformer {
             .zip(ples)
             .map(|(weights, ple)| weights.pass(ple, &seqs))
             .collect::<Result<Vec<_>, _>>()?;
+        // Each shard's normed input of the next layer, when the last
+        // layer's tail computed it.
+        let mut hs: Vec<Option<Tensor<2>>> = vec![None; n];
         for il in 0..self.weights[0].hp.n_layer {
             // Attention: each shard's heads, then the sum of their outputs.
             let mut parts = Vec::with_capacity(n);
-            for (((weights, x), pass), kv) in self
+            for ((((weights, x), h), pass), kv) in self
                 .weights
                 .iter()
                 .zip(&xs)
+                .zip(&mut hs)
                 .zip(&passes)
                 .zip(self.kv.iter_mut())
             {
-                parts.push(weights.mixer(il, x, pass, kv, &mut [], None)?);
+                let h = h.take().unwrap_or_else(|| weights.attn_input(il, x));
+                parts.push(weights.mixer(il, h, pass, kv, &mut [], None)?);
             }
             let sums = self.collective.all_reduce_sum(parts)?;
-            xs = self
+            let (next, fs): (Vec<_>, Vec<_>) = self
                 .weights
                 .iter()
                 .zip(xs)
                 .zip(sums)
                 .map(|((weights, x), sum)| weights.attn_tail(il, x, sum))
-                .collect();
+                .unzip();
+            xs = next;
             // The FFN: each shard's slice of it, then the sum.
             let mut parts = Vec::with_capacity(n);
-            for (weights, x) in self.weights.iter().zip(&xs) {
-                parts.push(weights.ffn_half(il, x)?);
+            for (weights, f) in self.weights.iter().zip(fs) {
+                parts.push(weights.ffn_half(il, f)?);
             }
             let sums = self.collective.all_reduce_sum(parts)?;
-            xs = self
+            (xs, hs) = self
                 .weights
                 .iter()
                 .zip(xs)
                 .zip(sums)
                 .zip(&passes)
                 .map(|(((weights, x), sum), pass)| weights.ffn_tail(il, x, sum, pass))
-                .collect();
+                .unzip();
         }
         let Some(x) = xs.into_iter().next() else {
             return Err(err("a model without devices"));
         };
         Ok(Ran::Done(self.weights[0].finish(x, segs)?))
+    }
+
+    /// The ids `tokenizer.ggml.suppress_tokens` names, which the greedy
+    /// picks of [`GpuTransformer::forward_batch`] exclude
+    /// ([`SeqRows::greedy`](super::SeqRows::greedy)); ids outside the
+    /// vocabulary are ignored, as the host's mask ignores them.
+    pub(crate) fn set_suppressed(&mut self, ids: &[u32]) {
+        let vocab = self.vocab;
+        if let Some(head) = self.weights.first_mut().and_then(|w| {
+            let device = w.device.clone();
+            w.head.as_mut().map(|h| (h, device))
+        }) {
+            let (head, device) = head;
+            head.suppress = ids.iter().any(|&id| (id as usize) < vocab).then(|| {
+                let words = greedy_kernel::mask_words(ids, vocab);
+                let n = words.len();
+                Tensor::<1, Int>::from_data(TensorData::new(words, [n]), &device)
+            });
+        }
     }
 
     /// Vocabulary size.
@@ -3903,16 +4205,6 @@ impl GpuTransformer {
         self.weights[0].hp.arch
     }
 
-    /// The `n_embd`-wide embedding row of `token`, scaled as the first layer
-    /// sees it: a drafter's input half next to the target's hidden state.
-    ///
-    /// # Errors
-    ///
-    /// [`CucaError::Io`] when the row cannot be read from the file.
-    pub(crate) fn embedding_row(&self, token: u32) -> Result<Vec<f32>, CucaError> {
-        self.embedding_rows(&[token])
-    }
-
     /// Positions the model runs over.
     pub(crate) fn context_length(&self) -> usize {
         self.context_length
@@ -3923,12 +4215,36 @@ impl GpuTransformer {
     ///
     /// # Errors
     ///
-    /// As [`GpuTransformer::embedding_row`].
+    /// [`CucaError::Io`] when a row cannot be read from the file.
     pub(crate) fn embedding_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, CucaError> {
         self.embed
             .lock()
             .map_err(|_| err("the embedding table lock is poisoned"))?
             .rows(tokens, self.weights[0].hp.embd_scale)
+    }
+
+    /// The embedding row of `token` `[1, n_embd]` on the device, scaled as
+    /// the first layer sees it: decoded on the device from the LM head when
+    /// that is the tied token embedding, else read from the file
+    /// ([`GpuTransformer::embedding_rows`]) and uploaded.
+    ///
+    /// # Errors
+    ///
+    /// As [`GpuTransformer::embedding_rows`], and a token outside the head.
+    fn embedding_tensor(&self, token: u32) -> Result<Tensor<2>, CucaError> {
+        let w0 = &self.weights[0];
+        match &w0.head {
+            Some(head) if head.tied => {
+                let row = head.lm_head.row(token as usize)?;
+                let scale = w0.hp.embd_scale;
+                Ok(if scale == 1.0 {
+                    row
+                } else {
+                    row.mul_scalar(scale)
+                })
+            }
+            _ => Ok(self.upload(&self.embedding_rows(&[token])?, [1, w0.hp.n_embd])),
+        }
     }
 
     /// The target's paged K/V a drafter reads, for the sequence whose block
@@ -4744,6 +5060,47 @@ impl Weight {
             _ => None,
         }
     }
+
+    /// [`Weight::single_packed`] when a call of `t` rows takes the
+    /// matrix-vector kernels (at most [`GEMV_ROWS`]).
+    fn gemv_part(&self, t: usize) -> Option<&Packed> {
+        self.single_packed().filter(|_| t <= GEMV_ROWS)
+    }
+
+    /// Row `r` of the weight as f32 `[1, cols]` on its device: a float
+    /// part's row, or a packed part's row decoded by the dense kernels.
+    ///
+    /// # Errors
+    ///
+    /// [`CucaError::Provider`] for a row past the weight's.
+    fn row(&self, r: usize) -> Result<Tensor<2>, CucaError> {
+        let mut at = r;
+        for part in &self.parts {
+            let rows = part.rows();
+            if at >= rows {
+                at -= rows;
+                continue;
+            }
+            return Ok(match part {
+                Part::Float(t) => t.clone().narrow(0, at, 1),
+                Part::Packed(p) => mk::dense_dequant(
+                    Tensor::zeros([1], &p.pool.device()),
+                    p.pool.clone(),
+                    (*p.tables).clone(),
+                    &mk::DenseCall {
+                        layout: p.layout,
+                        tokens: 1,
+                        row0: at,
+                        count: 1,
+                    },
+                ),
+            });
+        }
+        Err(err(format!(
+            "row {r} lies outside a weight of {} rows",
+            self.rows()
+        )))
+    }
 }
 
 /// A Gemma 4 multi-token-prediction drafter (`gemma4-assistant`) on the GPU,
@@ -4751,15 +5108,22 @@ impl Weight {
 /// query-only decoder whose layers attend to the K/V cache of the target
 /// ([`GpuTransformer`]) it drafts for, so it owns no cache and adds none.
 ///
-/// Its weights follow the rules of the module docs; the F16 token embedding
-/// that serves as its LM head (`262144 x 256` for the E2B drafter) is held as
-/// f32, 268 MB.
+/// Its weights follow the rules of the module docs, but for the F16 token
+/// embedding that serves as its LM head (`262144 x 256` for the E2B
+/// drafter): the drafter only proposes, so it is held as Q8_0, 71 MB, as on
+/// the CPU. A step ranks the whole head, or a list's rows when
+/// `draft_vocab` names one ([`draft_rows`]).
 pub(crate) struct GpuDrafter {
     net: Weights,
     /// `nextn.pre_projection`: `2 * n_embd_out` to the drafter width.
     pre: Weight,
     /// `nextn.post_projection`: the drafter width to `n_embd_out`.
     post: Weight,
+    /// The rows of the drafter's head a step ranks.
+    scorer: DraftScorer,
+    /// What the steps rank, shared by the sequences the drafter serves (a
+    /// list's rows only: the drafter observes no conversation).
+    ranking: Mutex<DraftState>,
     context_length: usize,
 }
 
@@ -4774,17 +5138,22 @@ impl Drop for GpuDrafter {
 
 impl GpuDrafter {
     /// Load the drafter at `path` (index `content`) onto the device of
-    /// `target`, with RoPE tables for `context_length` positions.
+    /// `target`, with RoPE tables for `context_length` positions, its steps
+    /// ranking the rows of its head a list `vocab` names, or every row (the
+    /// default [`DraftVocab::Prefix`] too).
     ///
     /// # Errors
     ///
     /// [`CucaError::Provider`] when `target` is not a Gemma 4 model, the file
     /// is not a drafter, the hidden widths, vocabularies or K/V geometry
-    /// differ, or a weight cannot be read.
+    /// differ, or a weight cannot be read; [`CucaError::Config`] for a draft
+    /// vocabulary list that does not fit, [`CucaError::Io`] for one that
+    /// cannot be read.
     pub(crate) fn open(
         content: &gguf::Content,
         target: &GpuTransformer,
         context_length: usize,
+        vocab: &DraftVocab,
     ) -> Result<Self, CucaError> {
         if target.world() > 1 {
             return Err(CucaError::Config(format!(
@@ -4833,7 +5202,7 @@ impl GpuDrafter {
         }
         let (n_embd, n_embd_out) = (hp.n_embd, hp.n_embd_out);
         let mut reader = WeightReader::open(content, &target.weights[0].device, None);
-        let (pre, post, net) = persistent(&target.weights[0].device, &mut reader, |reader| {
+        let (pre, post, mut net) = persistent(&target.weights[0].device, &mut reader, |reader| {
             Ok::<_, CucaError>((
                 reader.matrix("nextn.pre_projection.weight", n_embd, 2 * n_embd_out)?,
                 reader.matrix("nextn.post_projection.weight", n_embd_out, n_embd)?,
@@ -4848,15 +5217,39 @@ impl GpuDrafter {
                 )?,
             ))
         })?;
-        let vocab = net.head_parts()?.lm_head.rows();
-        if vocab != target.vocab() {
+        let n_vocab = net.head_parts()?.lm_head.rows();
+        if n_vocab != target.vocab() {
             return Err(err(format!(
-                "drafter vocabulary {vocab} differs from the target's {}",
+                "drafter vocabulary {n_vocab} differs from the target's {}",
                 target.vocab()
             )));
         }
+        // The drafter only proposes: its float LM head (the tied embedding)
+        // is held as Q8_0, as on the CPU, a quarter of the bytes a step
+        // reads.
+        let lm = if content.tensor_infos.contains_key(name::OUTPUT) {
+            name::OUTPUT
+        } else {
+            name::TOKEN_EMBD
+        };
+        if let Some(head) = net.head.as_mut() {
+            head.lm_head.parts.clear();
+            head.lm_head = persistent(&target.weights[0].device, &mut reader, |reader| {
+                reader.matrix_q8_0(lm, n_vocab, n_embd)
+            })?;
+        }
+        // Gemma's vocabulary is not numbered by frequency: the default prefix
+        // halves the drafts accepted (Gemma 4 E2B: 75 % to 45 %), so the
+        // default ranks every row, and a list ranks its own.
+        let ranks = match vocab {
+            DraftVocab::Prefix => &DraftVocab::Full,
+            other => other,
+        };
+        let scorer = net.draft_scorer(&mut reader, content, ranks)?;
         finish_upload([&target.weights[0].device])?;
         Ok(Self {
+            ranking: Mutex::new(scorer.state()),
+            scorer,
             net,
             pre,
             post,
@@ -4892,7 +5285,7 @@ impl GpuDrafter {
         first: u32,
         len: usize,
         k: usize,
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<Vec<u32>, CucaError> {
         let hp = &self.net.hp;
         if hidden.len() != hp.n_embd_out {
@@ -4921,27 +5314,35 @@ impl GpuDrafter {
             }],
         )?;
         let mut no_cache: KvLayers = Vec::new();
+        let mut ranking = self.ranking.lock().unwrap_or_else(PoisonError::into_inner);
+        let added = DraftScorer::take_round(&mut ranking);
         let mut drafts = Vec::with_capacity(k);
-        let mut hidden = hidden.to_vec();
+        let mut hidden = Tensor::<2>::from_data(
+            TensorData::new(hidden.to_vec(), [1, hp.n_embd_out]),
+            &self.net.device,
+        );
         let mut token = first;
-        for _ in 0..k {
-            let mut input = target.embedding_row(token)?;
-            input.extend_from_slice(&hidden);
-            let width = input.len();
-            let x = Tensor::<2>::from_data(TensorData::new(input, [1, width]), &self.net.device);
-            let mut x = linear(x, &self.pre);
+        for step in 0..k {
+            // A draft the engine would drop whatever it is is not run.
+            if step > 0 && !pick.more() {
+                break;
+            }
+            let input = Tensor::cat(vec![target.embedding_tensor(token)?, hidden], 1);
+            let mut x = linear(input, &self.pre);
+            let mut h = None;
             for il in 0..hp.n_layer {
-                x = self
-                    .net
-                    .layer(il, x, &pass, &mut no_cache, &mut [], Some(&ext))?;
+                (x, h) =
+                    self.net
+                        .layer(il, x, h.take(), &pass, &mut no_cache, &mut [], Some(&ext))?;
             }
             let normed = self.net.final_norm(x)?;
-            let next = linear(normed.clone(), &self.post);
-            let mut logits = read_f32(self.net.head(normed)?, "drafter logits")?;
-            let Some(next_token) = pick(&mut logits) else {
+            hidden = linear(normed.clone(), &self.post);
+            let Some(next_token) =
+                self.scorer
+                    .pick(&self.net, &mut ranking, normed, added, pick)?
+            else {
                 break;
             };
-            hidden = read_f32(next, "drafter hidden state")?;
             token = next_token;
             drafts.push(token);
         }
@@ -4976,6 +5377,14 @@ fn load_attention(
         let cut = tp::part_cut(hp, layout, il, part, (shape[0], shape[1]), tp);
         reader.proj(il, part, shape, bias, &cut)
     };
+    // A layer whose values are its keys ([`LayerLayout::v_from_k`], the
+    // Gemma 4 mixture of experts' full-attention layers) reads the key
+    // projection again as its value projection.
+    let (v_part, v_bias) = if layout.v_from_k {
+        (name::ATTN_K, layout.biases.k)
+    } else {
+        (name::ATTN_V, layout.biases.v)
+    };
 
     let qkv = match layout.qkv {
         Qkv::Fused => {
@@ -4993,35 +5402,103 @@ fn load_attention(
         }
         Qkv::Split => {
             // One device weight for the three projections when they share a
-            // dtype and have no biases: one matrix-vector launch per step.
-            let stacked = if owns
-                && tp.world == 1
-                && !(layout.biases.q || layout.biases.k || layout.biases.v)
-            {
-                let (q, k, v) = (blk(name::ATTN_Q), blk(name::ATTN_K), blk(name::ATTN_V));
-                reader.stacked(&[(&q, q_rows), (&k, kv_width), (&v, kv_width)], n_embd)?
+            // dtype: one matrix-vector launch per step.
+            // The `attn_gate` rows go after `[q | k | v]` when the layer
+            // has them.
+            let gate_rows = if layout.attn_gate { q_width } else { 0 };
+            let stacked = if owns && tp.world == 1 {
+                let (q, k, v, g) = (
+                    blk(name::ATTN_Q),
+                    blk(name::ATTN_K),
+                    blk(v_part),
+                    blk(name::ATTN_GATE),
+                );
+                let mut parts = vec![
+                    (q.as_str(), q_rows),
+                    (k.as_str(), kv_width),
+                    (v.as_str(), kv_width),
+                ];
+                if gate_rows > 0 {
+                    parts.push((g.as_str(), gate_rows));
+                }
+                match reader.stacked(&parts, n_embd)? {
+                    Some(w) => Some(w),
+                    // Several dtypes: a part per tensor, when they fit one
+                    // launch.
+                    None => {
+                        let mut all = Vec::new();
+                        for (name, rows) in &parts {
+                            all.extend(reader.matrix(name, *rows, n_embd)?.parts);
+                        }
+                        (all.len() <= mk::GEMV_PARTS
+                            && all.iter().all(|p| matches!(p, Part::Packed(_))))
+                        .then_some(Weight { parts: all })
+                    }
+                }
             } else {
                 None
             };
             match stacked {
-                Some(w) => QkvWeights::Stacked {
-                    w,
-                    q_rows,
-                    kv_rows: kv_width,
-                },
-                None => QkvWeights::Split {
-                    q: proj(reader, name::ATTN_Q, [q_rows, n_embd], layout.biases.q)?,
-                    kv: if owns {
+                Some(w) => {
+                    let biases = [
+                        (name::ATTN_Q, q_rows, layout.biases.q),
+                        (name::ATTN_K, kv_width, layout.biases.k),
+                        (v_part, kv_width, v_bias),
+                    ];
+                    let bias = if biases.iter().any(|b| b.2) {
+                        let mut parts = Vec::with_capacity(3);
+                        for (part, rows, has) in biases {
+                            parts.push(if has {
+                                reader.vector(&name::blk_bias(il, part), rows)?
+                            } else {
+                                Tensor::zeros([rows], reader.device)
+                            });
+                        }
+                        Some(Tensor::cat(parts, 0))
+                    } else {
+                        None
+                    };
+                    QkvWeights::Stacked {
+                        w,
+                        bias,
+                        q_rows,
+                        kv_rows: kv_width,
+                        gate_rows,
+                    }
+                }
+                None => {
+                    let q = proj(reader, name::ATTN_Q, [q_rows, n_embd], layout.biases.q)?;
+                    let kv = if owns {
                         Some((
                             proj(reader, name::ATTN_K, [kv_width, n_embd], layout.biases.k)?,
-                            proj(reader, name::ATTN_V, [kv_width, n_embd], layout.biases.v)?,
+                            proj(reader, v_part, [kv_width, n_embd], v_bias)?,
                         ))
                     } else {
                         None
-                    },
-                },
+                    };
+                    let projs: Vec<&Proj> = std::iter::once(&q)
+                        .chain(kv.iter().flat_map(|(k, v)| [k, v]))
+                        .collect();
+                    let bias = projs.iter().any(|p| p.bias.is_some()).then(|| {
+                        let parts = projs
+                            .iter()
+                            .map(|p| {
+                                p.bias
+                                    .clone()
+                                    .unwrap_or_else(|| Tensor::zeros([p.w.rows()], reader.device))
+                            })
+                            .collect();
+                        Tensor::cat(parts, 0)
+                    });
+                    QkvWeights::Split { q, kv, bias }
+                }
             }
         }
+    };
+    let gate = if layout.attn_gate && !matches!(qkv, QkvWeights::Stacked { .. }) {
+        Some(proj(reader, name::ATTN_GATE, [q_width, n_embd], false)?)
+    } else {
+        None
     };
     Ok(AttnWeights {
         qkv,
@@ -5040,11 +5517,7 @@ fn load_attention(
             },
         )?,
         v_norm: hp.behavior.gemma4_extras && owns,
-        gate: if layout.attn_gate {
-            Some(proj(reader, name::ATTN_GATE, [q_width, n_embd], false)?)
-        } else {
-            None
-        },
+        gate,
         // Its columns follow the shard's heads; its bias (whole) is added
         // once after the shards' outputs are summed.
         wo: proj(
@@ -5092,11 +5565,19 @@ fn load_mla(
     let v_b = reader.host_floats(&blk(name::ATTN_V_B), &[nh, mla.v_head, mla.kv_lora])?;
     let k_b = transpose_heads(&k_b, nh, mla.kv_lora, mla.nope);
     let v_b = transpose_heads(&v_b, nh, mla.v_head, mla.kv_lora);
+    let (q_a, kv_a) = (blk(name::ATTN_Q_A), blk(name::ATTN_KV_A_MQA));
+    let qkv_a = match reader.stacked(&[(&q_a, mla.q_lora), (&kv_a, mla.latent_width())], n_embd)? {
+        Some(w) => w,
+        None => {
+            let mut parts = reader.matrix(&q_a, mla.q_lora, n_embd)?.parts;
+            parts.extend(reader.matrix(&kv_a, mla.latent_width(), n_embd)?.parts);
+            Weight { parts }
+        }
+    };
     Ok(MlaWeights {
-        q_a: reader.matrix(&blk(name::ATTN_Q_A), mla.q_lora, n_embd)?,
+        qkv_a,
         q_a_norm: reader.vector(&blk(name::ATTN_Q_A_NORM), mla.q_lora)?,
         q_b: reader.matrix(&blk(name::ATTN_Q_B), nh * mla.q_head(), mla.q_lora)?,
-        kv_a: reader.matrix(&blk(name::ATTN_KV_A_MQA), mla.latent_width(), n_embd)?,
         kv_a_norm: reader.vector(&blk(name::ATTN_KV_A_NORM), mla.kv_lora)?,
         k_b: Tensor::from_data(
             TensorData::new(k_b, [nh, mla.nope, mla.kv_lora]),
@@ -5153,31 +5634,59 @@ fn load_delta(
         .map(|(n, rows)| (n.as_str(), *rows))
         .collect();
     let input = match reader.stacked(&parts, n_embd)? {
-        Some(w) => DeltaIn::Stacked(w),
+        Some(w) => w,
         None => {
-            let mut values = Vec::with_capacity(2 * nv * n_embd);
-            for (tensor, rows) in beta_alpha {
-                values.extend(reader.host_floats(tensor, &[*rows, n_embd])?);
+            // `[q | k | v | z]` in the file's dtypes, then `[beta | alpha]`
+            // packed in its own (or as f32 words): the parts of one weight.
+            let mut parts = match gated::load_pair(
+                reader,
+                layout.qkv_gate_merged,
+                [
+                    &blk(name::ATTN_QKV_GATE),
+                    &blk(name::ATTN_QKV),
+                    &blk(name::ATTN_GATE),
+                ],
+                [cd, spec.value_dim()],
+                n_embd,
+            )? {
+                gated::GPair::Merged(w, _) => w.parts,
+                gated::GPair::Split(a, b) => a.parts.into_iter().chain(b.parts).collect(),
+            };
+            let ba_name = blk(if layout.beta_alpha_merged {
+                name::SSM_BETA_ALPHA
+            } else {
+                name::SSM_BETA
+            });
+            // Quantized `beta` and `alpha` of one dtype stay in it; float
+            // ones (or two dtypes) become f32 words.
+            let mut quantized = true;
+            for (tensor, _) in beta_alpha {
+                quantized &= !matches!(
+                    tensor_info(reader.content, tensor)?.dtype,
+                    GgufType::Ggml(GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
+                );
             }
-            DeltaIn::Split {
-                qkv_gate: gated::load_pair(
-                    reader,
-                    layout.qkv_gate_merged,
-                    [
-                        &blk(name::ATTN_QKV_GATE),
-                        &blk(name::ATTN_QKV),
-                        &blk(name::ATTN_GATE),
-                    ],
-                    [cd, spec.value_dim()],
-                    n_embd,
-                )?,
-                beta_alpha: Weight {
-                    parts: vec![Part::Float(Tensor::from_data(
-                        TensorData::new(values, [2 * nv, n_embd]),
-                        reader.device,
-                    ))],
-                },
-            }
+            let ba_parts: Vec<(&str, usize)> = beta_alpha
+                .iter()
+                .map(|(n, rows)| (n.as_str(), *rows))
+                .collect();
+            let stacked = if quantized {
+                reader.stacked(&ba_parts, n_embd)?
+            } else {
+                None
+            };
+            let ba = match stacked {
+                Some(w) if w.parts.iter().all(|p| matches!(p, Part::Packed(_))) => w,
+                _ => {
+                    let mut values = Vec::with_capacity(2 * nv * n_embd);
+                    for (tensor, rows) in beta_alpha {
+                        values.extend(reader.host_floats(tensor, &[*rows, n_embd])?);
+                    }
+                    reader.packed_f32(&ba_name, &values, 2 * nv, n_embd)?
+                }
+            };
+            parts.extend(ba.parts);
+            Weight { parts }
         }
     };
     let mut head_row = |tensor: String| -> Result<Tensor<2>, CucaError> {
@@ -5229,20 +5738,36 @@ fn load_layer(
     };
 
     let ffn = match (layout.ffn, hp.moe) {
-        (Ffn::Dense { ff, fused }, _) => FfnWeights::Dense {
-            gate_up: if fused {
-                GateUp::Fused {
-                    up: matrix(reader, name::FFN_UP, 2 * ff, n_embd)?,
-                    ff: ff / tp.world,
-                }
+        (Ffn::Dense { ff, fused }, _) => {
+            // One device weight whose rows alternate gate and up when they
+            // share a dtype: one matrix-vector launch with the activation
+            // per step ([`fused::glu_gemv`]).
+            let (up, gate) = (blk(name::FFN_UP), blk(name::FFN_GATE));
+            let parts: &[(&str, usize)] = if fused {
+                &[(&up, 2 * ff)]
             } else {
-                GateUp::Split {
-                    gate: matrix(reader, name::FFN_GATE, ff, n_embd)?,
-                    up: matrix(reader, name::FFN_UP, ff, n_embd)?,
-                }
-            },
-            down: matrix(reader, name::FFN_DOWN, n_embd, ff)?,
-        },
+                &[(&gate, ff), (&up, ff)]
+            };
+            let interleaved = if tp.world == 1 {
+                reader.interleaved(parts, ff, n_embd)?
+            } else {
+                None
+            };
+            FfnWeights::Dense {
+                gate_up: match interleaved {
+                    Some(w) => GateUp::Interleaved { w, ff },
+                    None if fused => GateUp::Fused {
+                        up: matrix(reader, name::FFN_UP, 2 * ff, n_embd)?,
+                        ff: ff / tp.world,
+                    },
+                    None => GateUp::Split {
+                        gate: matrix(reader, name::FFN_GATE, ff, n_embd)?,
+                        up: matrix(reader, name::FFN_UP, ff, n_embd)?,
+                    },
+                },
+                down: matrix(reader, name::FFN_DOWN, n_embd, ff)?,
+            }
+        }
         (
             Ffn::Moe {
                 ff,
@@ -5252,7 +5777,7 @@ fn load_layer(
             Some(spec),
         ) => {
             let gate_inp = match shared_ff {
-                Some(_) if !hp.behavior.shared_expert_ungated => {
+                Some(_) if !hp.behavior.shared_expert_ungated && !hp.behavior.dual_branch_moe => {
                     Some(reader.host_floats(&blk(name::FFN_GATE_INP_SHEXP), &[n_embd])?)
                 }
                 _ => None,
@@ -5291,6 +5816,9 @@ fn load_layer(
                 router,
                 experts: reader.expert_bank(il, spec.n_expert, ff, n_embd, fused, tiers, tp)?,
                 shared: match shared_ff {
+                    // A dual-branch layer's dense FFN is not a shared
+                    // expert: [`GpuDual`] holds it.
+                    Some(_) if hp.behavior.dual_branch_moe => None,
                     Some(sff) => Some(GpuShared {
                         gate_up: match (tp.world == 1)
                             .then(|| {
@@ -5319,6 +5847,45 @@ fn load_layer(
             }
         }
         (Ffn::Moe { .. }, None) => return Err(err("expert tensors without an expert count")),
+    };
+
+    let dual = match (hp.moe, layout.ffn) {
+        (
+            Some(spec),
+            Ffn::Moe {
+                shared_ff: Some(ff),
+                ..
+            },
+        ) if hp.behavior.dual_branch_moe => {
+            let (up, gate) = (blk(name::FFN_UP), blk(name::FFN_GATE));
+            let gate_up = match reader.interleaved(&[(&gate, ff), (&up, ff)], ff, n_embd)? {
+                Some(w) => GateUp::Interleaved { w, ff },
+                None => GateUp::Split {
+                    gate: reader.matrix(&gate, ff, n_embd)?,
+                    up: reader.matrix(&up, ff, n_embd)?,
+                },
+            };
+            let inv = (n_embd as f32).sqrt().recip();
+            let router_norm: Vec<f32> = reader
+                .host_floats(&name::blk_scale(il, name::FFN_GATE_INP), &[n_embd])?
+                .into_iter()
+                .map(|v| v * inv)
+                .collect();
+            Some(Box::new(GpuDual {
+                gate_up,
+                down: reader.matrix(&blk(name::FFN_DOWN), n_embd, ff)?,
+                pre_moe: reader.vector(&blk(name::PRE_FFW_NORM_2), n_embd)?,
+                post_dense: reader.vector(&blk(name::POST_FFW_NORM_1), n_embd)?,
+                post_moe: reader.vector(&blk(name::POST_FFW_NORM_2), n_embd)?,
+                router_norm: Tensor::from_data(
+                    TensorData::new(router_norm, [n_embd]),
+                    reader.device,
+                ),
+                expert_scale: reader
+                    .vector(&name::blk_scale(il, name::FFN_DOWN_EXPS), spec.n_expert)?,
+            }))
+        }
+        _ => None,
     };
 
     let (ple, out_scale) = if hp.behavior.gemma4_extras {
@@ -5370,6 +5937,7 @@ fn load_layer(
             Some(ng) if ng.layer == il => Some(Box::new(gated::load_ngram(reader, hp, il)?)),
             _ => None,
         },
+        dual,
     })
 }
 
@@ -5386,6 +5954,9 @@ struct Seg<'a> {
     slot: usize,
     want: Want,
     hidden: Hidden,
+    /// Only the greedy pick of each logits row is read
+    /// ([`SeqRows::greedy`](super::SeqRows::greedy)).
+    greedy: bool,
     /// The tokens of the rows.
     tokens: &'a [u32],
     /// The sequence's tokens before `start`.
@@ -5653,8 +6224,10 @@ impl Weights {
                 .any(|s| matches!(s.hidden, Hidden::Layers(set) if set.contains(l)))
         };
         let mut taps: Vec<(usize, Tensor<2>)> = Vec::new();
-        // A gated block leaves its write-back to the next block's site norm.
+        // A gated block leaves its write-back to the next block's site norm,
+        // a plain block its next block's normed input to its last launch.
         let mut pending = None;
+        let mut normed = None;
         for il in self.first..self.end {
             let lw = &self.layers[il - self.first];
             x = match &lw.gated {
@@ -5667,7 +6240,8 @@ impl Weights {
                     next
                 }
                 None => {
-                    let y = self.layer(il, x, &pass, kv, slots, None)?;
+                    let (y, next) = self.layer(il, x, normed.take(), &pass, kv, slots, None)?;
+                    normed = next;
                     if !gated && wants(il) {
                         taps.push((il, y.clone()));
                     }
@@ -5765,10 +6339,22 @@ impl Weights {
             .any(|(seg, p)| p.is_some() && normed_rows(seg));
         // The head is queued before the hidden-state readback so the device
         // keeps working through it instead of idling at that sync point.
+        // When every sequence that wants logits decodes greedily, the device
+        // picks each row's token too and only the picks come back.
+        let greedy = segs
+            .iter()
+            .zip(&spans)
+            .all(|(seg, span)| span.is_none() || seg.greedy);
         let logits = if logit_ranges.is_empty() {
             None
         } else {
-            Some(self.head(take_rows(normed.clone(), &logit_ranges))?)
+            let logits = self.head(take_rows(normed.clone(), &logit_ranges))?;
+            Some(if greedy {
+                let head = self.head_parts()?;
+                greedy_kernel::greedy(logits, head.suppress.as_ref(), None, &head.none, false)
+            } else {
+                logits
+            })
         };
         if wants_hidden {
             let flat = read_f32(normed, "hidden states")?;
@@ -5787,7 +6373,14 @@ impl Weights {
         give_residual(&mut outs, segs, residual)?;
         if let Some(logits) = logits {
             let flat = read_f32(logits, "logits")?;
-            if let [Some(_)] = spans.as_slice() {
+            if greedy {
+                let picks: Vec<u32> = greedy_kernel::picks(&flat).map(|(id, _)| id).collect();
+                for (out, span) in outs.iter_mut().zip(&spans) {
+                    if let Some((at, n)) = *span {
+                        out.picks = Some(picks[at..at + n].to_vec());
+                    }
+                }
+            } else if let [Some(_)] = spans.as_slice() {
                 outs[0].logits = Some(flat);
             } else {
                 let vocab = flat.len() / lat;
@@ -5928,6 +6521,36 @@ impl Weights {
         } else {
             Vec::new()
         };
+        // The pool rows of every sequence's rows, one upload per window.
+        let dests = match passes.first() {
+            Some(first) => first
+                .masks
+                .iter()
+                .enumerate()
+                .filter_map(|(mi, m)| {
+                    let mut rows = Vec::with_capacity(total);
+                    for seq in &passes {
+                        rows.extend_from_slice(seq.masks.get(mi)?.blocks.as_ref()?.dest.as_ref()?);
+                    }
+                    Some((
+                        m.window,
+                        Tensor::from_data(TensorData::new(rows, [total]), &self.device),
+                    ))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let delta_rows = (passes.len() > 1
+            && passes.iter().all(|s| s.t <= delta_kernel::SCAN_ROWS)
+            && self.hp.layers.iter().any(|l| l.delta().is_some()))
+        .then(|| {
+            let rows: Vec<i32> = passes
+                .iter()
+                .flat_map(|s| [s.off as i32, s.t as i32])
+                .collect();
+            let n = rows.len();
+            Tensor::from_data(TensorData::new(rows, [n]), &self.device)
+        });
         Ok(Pass {
             t: total,
             ple,
@@ -5935,8 +6558,10 @@ impl Weights {
             q_scale,
             seqs: passes,
             stacked,
+            dests,
             ngram: None,
             qsa_layout,
+            delta_rows,
         })
     }
 
@@ -6073,45 +6698,65 @@ impl Weights {
     /// sequences (the whole block on this device). The projections, norms
     /// and FFN run over all rows (each weight is read once); the K/V writes,
     /// the attention and the recurrent layers run per sequence.
+    ///
+    /// `h` is the block's normed input when the previous block's last
+    /// launch computed it ([`Weights::ffn_tail`]); the block returns the
+    /// new stream and, when the next block on this device is a plain one
+    /// with a pre-norm, that block's normed input.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the layer, the stream, its normed rows and the pass's state are independent inputs"
+    )]
     fn layer(
         &self,
         il: usize,
         x: Tensor<2>,
+        h: Option<Tensor<2>>,
         pass: &Pass,
         kv: &mut KvLayers,
         slots: &mut [DeltaSlot],
         ext: Option<&GpuExtKv>,
-    ) -> Result<Tensor<2>, CucaError> {
+    ) -> Result<(Tensor<2>, Option<Tensor<2>>), CucaError> {
         let lw = &self.layers[il - self.first];
         if let Some(g) = &lw.gated {
             let (x, pending, _) = self.gated_layer(il, lw, g, x, None, pass, kv, slots, false)?;
-            return self.settle_gated(x, Some(pending));
+            return Ok((self.settle_gated(x, Some(pending))?, None));
         }
-        let attn = self.mixer(il, &x, pass, kv, slots, ext)?;
-        let x = self.attn_tail(il, x, attn);
-        let f = self.ffn_half(il, &x)?;
+        let h = h.unwrap_or_else(|| self.attn_input(il, &x));
+        let attn = self.mixer(il, h, pass, kv, slots, ext)?;
+        let (x, f) = self.attn_tail(il, x, attn);
+        let f = match &lw.dual {
+            Some(dual) => self.dual_ffn(il, dual, &x, f)?,
+            None => self.ffn_half(il, f)?,
+        };
         Ok(self.ffn_tail(il, x, f, pass))
     }
 
-    /// The first half of layer `il` over the residual stream `x`: the
-    /// pre-attention norm, then the attention (or recurrent) mixer, up to
+    /// The input of layer `il`'s mixer when no earlier launch computed it:
+    /// the residual stream `x` through the pre-attention norm (one launch,
+    /// the arithmetic of [`Weights::ffn_tail`]'s), or `x` itself.
+    fn attn_input(&self, il: usize, x: &Tensor<2>) -> Tensor<2> {
+        match &self.layers[il - self.first].attn_norm {
+            Some(w) => nk::rms_norm(x.clone(), w.clone(), self.hp.eps as f32),
+            None => x.clone(),
+        }
+    }
+
+    /// The first half of layer `il` over its normed input `h` (see
+    /// [`Weights::attn_input`]): the attention (or recurrent) mixer, up to
     /// and including the output projection's matmul and no further. On a
     /// split model it is this shard's heads' share of the projection, a
     /// partial sum of the layer's output.
     fn mixer(
         &self,
         il: usize,
-        x: &Tensor<2>,
+        h: Tensor<2>,
         pass: &Pass,
         kv: &mut KvLayers,
         slots: &mut [DeltaSlot],
         ext: Option<&GpuExtKv>,
     ) -> Result<Tensor<2>, CucaError> {
         let lw = &self.layers[il - self.first];
-        let h = match &lw.attn_norm {
-            Some(w) => rms(x.clone(), Some(w), self.hp.eps),
-            None => x.clone(),
-        };
         match &lw.mixer {
             Mixer::Mla(mw) => self.mla(il, h, mw, pass, kv),
             Mixer::Delta(dw) => self.delta(il, h, dw, pass, slots),
@@ -6137,6 +6782,9 @@ impl Weights {
         slots: &mut [DeltaSlot],
     ) -> Result<Tensor<2>, CucaError> {
         let (mixed, z, ba) = dw.project(h);
+        if let Some(rows) = &pass.delta_rows {
+            return self.delta_seqs(il, (mixed, z, ba), rows.clone(), dw, pass, slots);
+        }
         let mut outs = Vec::with_capacity(pass.seqs.len());
         for seq in &pass.seqs {
             let slot = slots
@@ -6174,7 +6822,48 @@ impl Weights {
         Ok(linear(y, &dw.out))
     }
 
-    /// The queries `[1, n_head, t, d]` of layer `il` over the normed rows
+    /// [`Weights::delta`] of a pass whose sequences' recurrences run as one
+    /// launch ([`Pass::delta_rows`]): their states are stacked in row order
+    /// and each slot takes its own back out of the result.
+    fn delta_seqs(
+        &self,
+        il: usize,
+        (mixed, z, ba): (Tensor<2>, Tensor<2>, Tensor<2>),
+        rows: Tensor<1, Int>,
+        dw: &DeltaWeights,
+        pass: &Pass,
+        slots: &mut [DeltaSlot],
+    ) -> Result<Tensor<2>, CucaError> {
+        let mut states = Vec::with_capacity(pass.seqs.len());
+        for seq in &pass.seqs {
+            let slot = slots
+                .get_mut(seq.slot)
+                .ok_or_else(|| err(format!("state slot {} is out of range", seq.slot)))?;
+            let state = slot.layers.get(il).and_then(Option::clone).ok_or_else(|| {
+                err(format!(
+                    "layer {il} has no recurrent state in slot {}",
+                    seq.slot
+                ))
+            })?;
+            if let Some(entry) = slot.verify.as_mut().and_then(|v| v.layers.get_mut(il)) {
+                let r = seq.off..seq.off + seq.t;
+                *entry = Some(DeltaInputs {
+                    before: state.clone(),
+                    mixed: row_range(mixed.clone(), &r, pass.t),
+                    z: row_range(z.clone(), &r, pass.t),
+                    ba: row_range(ba.clone(), &r, pass.t),
+                });
+            }
+            states.push(state);
+        }
+        let (y, next) = dw.step_seqs(mixed, z, ba, &states, rows, self.hp.eps);
+        for (seq, state) in pass.seqs.iter().zip(next) {
+            slots[seq.slot].layers[il] = Some(state);
+        }
+        Ok(linear(y, &dw.out))
+    }
+
+    /// The queries `[t, n_head, d]` of layer `il` over the normed rows
     /// `h` (projected, normed and rotated), the output gate when the layer
     /// has one and, for a sparse-attention layer, `h` again for its indexer
     /// queries; on the way the K/V rows of a layer that owns K/V go into its
@@ -6192,8 +6881,7 @@ impl Weights {
         aw: &AttnWeights,
         pass: &Pass,
         kv: &mut KvLayers,
-        ext: Option<&GpuExtKv>,
-    ) -> Result<(Tensor<4>, Option<Tensor<2>>, Option<Tensor<2>>), CucaError> {
+    ) -> Result<(Tensor<3>, Option<Tensor<2>>, Option<Tensor<2>>), CucaError> {
         let hp = &self.hp;
         let spec = &hp.layers[il];
         let eps = hp.eps;
@@ -6204,8 +6892,26 @@ impl Weights {
             None => m,
         };
 
-        // A gate projection of its own reads the same normed input.
-        let own_gate = aw.gate.as_ref().map(|g| g.forward(h.clone()));
+        // A gate projection of its own reads the same normed input; a gate
+        // stacked with the projections is the columns after `[q | k | v]`.
+        let stacked = match &aw.qkv {
+            QkvWeights::Stacked {
+                w,
+                q_rows,
+                kv_rows,
+                gate_rows,
+                ..
+            } if *gate_rows > 0 => {
+                let y = linear(h.clone(), w);
+                Some((y.clone().narrow(1, q_rows + 2 * kv_rows, *gate_rows), y))
+            }
+            _ => None,
+        };
+        let (own_gate, rows) = match (stacked, &aw.gate) {
+            (Some((gate, y)), _) => (Some(gate), Some(y)),
+            (None, Some(g)) => (Some(g.forward(h.clone())), None),
+            (None, None) => (None, None),
+        };
         // A sparse-attention layer's indexer reads the same input.
         let index_h = aw.indexer.as_ref().map(|_| h.clone());
         let full_qk = hp.behavior.qk_norm_full;
@@ -6214,138 +6920,192 @@ impl Weights {
         for seq in &pass.seqs {
             seq.visible(il, spec.window)?;
         }
-        // The rows of a decode step or a verification call of one sequence
-        // through stacked projections: the norms, the rotation and the K/V
-        // writes are one launch ([`paged_kernel::attn_prep`]).
-        let prep = match (&aw.qkv, pass.seqs.as_slice()) {
-            (QkvWeights::Stacked { w, q_rows, kv_rows }, [seq])
-                if ext.is_none()
-                    && pass.q_scale.is_none()
-                    && !full_qk
-                    && !aw.v_norm
-                    && d <= paged_kernel::MAX_PREP_DIM =>
-            {
-                seq.visible(il, spec.window)?
-                    .1
-                    .dest
-                    .clone()
-                    .map(|dest| (w, *q_rows, *kv_rows, dest))
-            }
-            _ => None,
-        };
-        let (q, gate) = if let Some((w, q_rows, kv_rows, dest)) = prep {
-            let y = linear(h, w);
-            let gated = hp.behavior.gated_attention;
-            let gate = gated.then(|| {
-                y.clone()
-                    .narrow(1, 0, q_rows)
-                    .reshape([t, nh, 2 * d])
-                    .narrow(2, d, d)
-                    .reshape([t, nh * d])
-            });
-            let rope_at = spec.rope.map(|r| (&pass.ropes[r], &hp.ropes[r]));
-            let call = paged_kernel::AttnPrep {
-                rows: t,
-                n_head: nh,
-                n_kv: nkv,
-                d,
-                q_stride: if gated { 2 * d } else { d },
-                k_at: q_rows,
-                v_at: q_rows + kv_rows,
-                eps: eps as f32,
-                q_norm: aw.q_norm.is_some(),
-                k_norm: aw.k_norm.is_some(),
-                rotate: rope_at.is_some(),
-                n_dims: rope_at.map_or(0, |(_, r)| r.n_dims),
-                neox: rope_at.is_some_and(|(_, r)| r.kind == RopeKind::Neox),
-            };
-            let one = |w: &Option<Tensor<1>>| {
-                w.clone()
-                    .unwrap_or_else(|| y.clone().reshape([t * (kv_rows * 2 + q_rows)]))
-            };
-            let (cos, sin) = match rope_at {
-                Some((rows, _)) => (rows.cos.clone(), rows.sin.clone()),
-                None => (
-                    y.clone().reshape([1, 1, 1, t * (kv_rows * 2 + q_rows)]),
-                    y.clone().reshape([1, 1, 1, t * (kv_rows * 2 + q_rows)]),
-                ),
-            };
-            let mut pool = take_pool(kv, il)?;
-            let Some(pool_v) = pool.v.take() else {
-                kv[il] = Some(pool);
-                return Err(err(format!(
-                    "layer {il} has a latent K/V cache, which holds no value pool"
-                )));
-            };
-            let (q, pool_k, pool_v) = paged_kernel::attn_prep(
-                y.clone(),
-                one(&aw.q_norm),
-                one(&aw.k_norm),
-                cos,
-                sin,
-                pool.k,
-                pool_v,
-                dest,
-                &call,
-            );
-            pool.k = pool_k;
-            pool.v = Some(pool_v);
-            kv[il] = Some(pool);
-            (q.reshape([1, t, nh, d]).swap_dims(1, 2), own_gate.or(gate))
-        } else {
-            let (q, kv_proj) = aw.project(h, nh, nkv, d);
-            let q = match &aw.q_norm {
-                Some(w) if full_qk => rms(q, Some(w), eps),
-                _ => q,
-            };
-            // A gated attention packs `[query | gate]` per head into the query
-            // projection (each head's `2 * d` values contiguous).
-            let (q, gate) = if hp.behavior.gated_attention {
-                let packed = q.reshape([t, nh, 2 * d]);
-                (
-                    packed.clone().narrow(2, 0, d).reshape([1, t, nh, d]),
-                    Some(packed.narrow(2, d, d).reshape([t, nh * d])),
-                )
+        let (q, gate) =
+            if let Some((q, gate)) = self.prep_qkv(il, &h, rows.clone(), aw, pass, kv)? {
+                (q, own_gate.or(gate))
             } else {
-                (q.reshape([1, t, nh, d]), None)
-            };
-            let gate = own_gate.or(gate);
-            let q = match &aw.q_norm {
-                Some(w) if !full_qk => rms(q, Some(w), eps),
-                _ => q,
-            };
-            let q = rotate(q.swap_dims(1, 2));
-            let q = match (&pass.q_scale, spec.rope) {
-                (Some(s), Some(_)) => q * s.clone(),
-                _ => q,
-            };
-            if let Some((k, v)) = kv_proj {
-                let k = match &aw.k_norm {
-                    Some(w) if full_qk => rms(k, Some(w), eps),
-                    _ => k,
+                let (q, kv_proj) = aw.project(h, rows, nh, nkv, d);
+                let q = match &aw.q_norm {
+                    Some(w) if full_qk => rms(q, Some(w), eps),
+                    _ => q,
                 };
-                let k = k.reshape([1, t, nkv, d]);
-                let k = match &aw.k_norm {
-                    Some(w) if !full_qk => rms(k, Some(w), eps),
-                    _ => k,
+                // A gated attention packs `[query | gate]` per head into the query
+                // projection (each head's `2 * d` values contiguous).
+                let (q, gate) = if hp.behavior.gated_attention {
+                    let packed = q.reshape([t, nh, 2 * d]);
+                    (
+                        packed.clone().narrow(2, 0, d).reshape([1, t, nh, d]),
+                        Some(packed.narrow(2, d, d).reshape([t, nh * d])),
+                    )
+                } else {
+                    (q.reshape([1, t, nh, d]), None)
                 };
-                let k = rotate(k.swap_dims(1, 2));
-                let v = v.reshape([1, t, nkv, d]);
-                let v = if aw.v_norm { rms(v, None, eps) } else { v };
-                let v = v.swap_dims(1, 2);
-                let mut pool = take_pool(kv, il)?;
-                for seq in &pass.seqs {
-                    let (_, blocks) = seq.visible(il, spec.window)?;
-                    pool = pool.write(&blocks.writes, seq.off, &k, Some(&v));
+                let gate = own_gate.or(gate);
+                let q = match &aw.q_norm {
+                    Some(w) if !full_qk => rms(q, Some(w), eps),
+                    _ => q,
+                };
+                let q = rotate(q.swap_dims(1, 2));
+                let q = match (&pass.q_scale, spec.rope) {
+                    (Some(s), Some(_)) => q * s.clone(),
+                    _ => q,
+                };
+                // The heads back in the rows' order, as the prep launch
+                // leaves them.
+                let q = q.swap_dims(1, 2).reshape([t, nh, d]);
+                if let Some((k, v)) = kv_proj {
+                    let k = match &aw.k_norm {
+                        Some(w) if full_qk => rms(k, Some(w), eps),
+                        _ => k,
+                    };
+                    let k = k.reshape([1, t, nkv, d]);
+                    let k = match &aw.k_norm {
+                        Some(w) if !full_qk => rms(k, Some(w), eps),
+                        _ => k,
+                    };
+                    let k = rotate(k.swap_dims(1, 2));
+                    let v = v.reshape([1, t, nkv, d]);
+                    let v = if aw.v_norm { rms(v, None, eps) } else { v };
+                    let v = v.swap_dims(1, 2);
+                    let mut pool = take_pool(kv, il)?;
+                    for seq in &pass.seqs {
+                        let (_, blocks) = seq.visible(il, spec.window)?;
+                        pool = pool.write(&blocks.writes, seq.off, &k, Some(&v));
+                    }
+                    kv[il] = Some(pool);
                 }
-                kv[il] = Some(pool);
-            }
-            (q, gate)
-        };
+                (q, gate)
+            };
         if let (Some(ix), Some(h)) = (aw.indexer.as_deref(), &index_h) {
             self.index_rows(il, ix, h.clone(), pass, kv)?;
         }
         Ok((q, gate, index_h))
+    }
+
+    /// The queries `[t, n_head, d]` of layer `il` and the output gate
+    /// packed with them, through one launch for the bias, the norms, the
+    /// rotation, the query scale and the K/V writes
+    /// ([`paged_kernel::attn_prep`]), after the projections (one stacked
+    /// launch, or one per projection when their dtypes differ). A layer
+    /// that writes no K/V readies its queries alone
+    /// ([`paged_kernel::query_prep`]), whatever the rows; one that does
+    /// needs the rows of a decode step or of short calls (every sequence of
+    /// the pass at most [`MAX_VERIFY_ROWS`](super::cpu::MAX_VERIFY_ROWS)
+    /// rows, [`Pass::dests`]). `None`: the caller takes the tensor
+    /// operations (a prefill, a head wider than the kernel, a gated
+    /// attention with biases or full-width Q/K norms).
+    ///
+    /// # Errors
+    ///
+    /// [`CucaError::Provider`] for a layer without its pools or with a
+    /// latent cache.
+    fn prep_qkv(
+        &self,
+        il: usize,
+        h: &Tensor<2>,
+        rows: Option<Tensor<2>>,
+        aw: &AttnWeights,
+        pass: &Pass,
+        kv: &mut KvLayers,
+    ) -> Result<Option<(Tensor<3>, Option<Tensor<2>>)>, CucaError> {
+        let hp = &self.hp;
+        let spec = &hp.layers[il];
+        let (nh, nkv, d) = (spec.n_head, spec.n_kv_head, spec.head_dim);
+        let t = pass.t;
+        let gated = hp.behavior.gated_attention;
+        let full = hp.behavior.qk_norm_full;
+        let rope_at = spec.rope.map(|r| (&pass.ropes[r], &hp.ropes[r]));
+        let bias = match &aw.qkv {
+            QkvWeights::Fused(p) => p.bias.as_ref(),
+            QkvWeights::Stacked { bias, .. } | QkvWeights::Split { bias, .. } => bias.as_ref(),
+        };
+        if d > paged_kernel::MAX_PREP_DIM
+            || rope_at.is_some_and(|(_, r)| r.n_dims > d)
+            || t > u16::MAX as usize
+            || (gated && (full || bias.is_some()))
+        {
+            return Ok(None);
+        }
+        let owns = !matches!(aw.qkv, QkvWeights::Split { kv: None, .. });
+        let dest = match (owns, pass.dest(spec.window)) {
+            (true, None) => return Ok(None),
+            (_, dest) => dest.filter(|_| owns),
+        };
+        let q_stride = if gated { 2 * d } else { d };
+        let q_cols = nh * q_stride;
+        // The projected rows: the query rows, and the key and value rows
+        // with the columns their heads start at.
+        let (q_src, kv_src) = match &aw.qkv {
+            QkvWeights::Fused(p) => {
+                let y = linear(h.clone(), &p.w);
+                (y.clone(), Some((y.clone(), y, q_cols, q_cols + nkv * d)))
+            }
+            QkvWeights::Stacked {
+                w, q_rows, kv_rows, ..
+            } => {
+                let y = rows.unwrap_or_else(|| linear(h.clone(), w));
+                (y.clone(), Some((y.clone(), y, *q_rows, q_rows + kv_rows)))
+            }
+            QkvWeights::Split { q, kv, .. } => (
+                linear(h.clone(), &q.w),
+                kv.as_ref()
+                    .map(|(k, v)| (linear(h.clone(), &k.w), linear(h.clone(), &v.w), 0, 0)),
+            ),
+        };
+        let gate = gated.then(|| {
+            q_src
+                .clone()
+                .narrow(1, 0, q_cols)
+                .reshape([t, nh, 2 * d])
+                .narrow(2, d, d)
+                .reshape([t, nh * d])
+        });
+        let call = paged_kernel::AttnPrep {
+            rows: t,
+            n_head: nh,
+            n_kv: nkv,
+            d,
+            q_stride,
+            q_at: 0,
+            k_at: kv_src.as_ref().map_or(0, |s| s.2),
+            v_at: kv_src.as_ref().map_or(0, |s| s.3),
+            eps: hp.eps as f32,
+            full_norm: full,
+            v_norm: aw.v_norm,
+            n_dims: rope_at.map_or(0, |(_, r)| r.n_dims),
+            neox: rope_at.is_some_and(|(_, r)| r.kind == RopeKind::Neox),
+        };
+        let extras = paged_kernel::PrepExtras {
+            bias: bias.cloned(),
+            q_norm: aw.q_norm.clone(),
+            k_norm: aw.k_norm.clone(),
+            rope: rope_at.map(|(rows, _)| (rows.cos.clone(), rows.sin.clone())),
+            q_scale: pass
+                .q_scale
+                .as_ref()
+                .filter(|_| spec.rope.is_some())
+                .map(|s| s.clone().reshape([t])),
+        };
+        let q = match (dest, kv_src) {
+            (Some(dest), Some((k, v, _, _))) => {
+                let mut pool = take_pool(kv, il)?;
+                let Some(pool_v) = pool.v.take() else {
+                    kv[il] = Some(pool);
+                    return Err(err(format!(
+                        "layer {il} has a latent K/V cache, which holds no value pool"
+                    )));
+                };
+                let rows = paged_kernel::PrepInputs { q: q_src, k, v };
+                let (q, pool_k, pool_v) =
+                    paged_kernel::attn_prep(rows, extras, pool.k, pool_v, dest, &call);
+                pool.k = pool_k;
+                pool.v = Some(pool_v);
+                kv[il] = Some(pool);
+                q
+            }
+            _ => paged_kernel::query_prep(q_src, extras, &call),
+        };
+        Ok(Some((q, gate)))
     }
 
     /// The attention mixer of layer `il` over the normed rows `h`: the
@@ -6364,7 +7124,7 @@ impl Weights {
         let spec = &self.hp.layers[il];
         let (nh, d) = (spec.n_head, spec.head_dim);
         let t = pass.t;
-        let (q, gate, index_h) = self.attn_qkv(il, h, aw, pass, kv, ext)?;
+        let (q, gate, index_h) = self.attn_qkv(il, h, aw, pass, kv)?;
 
         let src = spec.kv_source;
         let (pool_k, pool_v) = if src == usize::MAX {
@@ -6442,132 +7202,343 @@ impl Weights {
         pass: &Pass,
         kv: &mut KvLayers,
     ) -> Result<Tensor<2>, CucaError> {
-        let hp = &self.hp;
-        let spec = &hp.layers[il];
-        let mla = spec
-            .mla
-            .ok_or_else(|| err(format!("layer {il} is not a latent attention layer")))?;
-        let rope_at = spec.rope.ok_or_else(|| {
+        let spec = &self.hp.layers[il];
+        let call = self.mla_call(il, pass)?;
+        let (t, nh, rot, kvl) = (pass.t, spec.n_head, call.rot, call.kv_lora);
+        let rows = spec.rope.map(|r| &pass.ropes[r]).ok_or_else(|| {
             err(format!(
                 "layer {il}: latent attention needs rotary embeddings"
             ))
         })?;
-        let eps = hp.eps;
-        let t = pass.t;
-        let (nh, nope, rot, kvl) = (spec.n_head, mla.nope, mla.rot, mla.kv_lora);
-        let rotate = |m: Tensor<4>| rope(m, &pass.ropes[rope_at], &hp.ropes[rope_at]);
-
-        // The query rows `[nope | rot]` per head: the nope part absorbed
-        // through `k_b`, the rot part rotated, scaled by position.
-        let cq = rms(linear(h.clone(), &mw.q_a), Some(&mw.q_a_norm), eps);
-        let q = linear(cq, &mw.q_b).reshape([t, nh, mla.q_head()]);
-        let q_nope = q.clone().narrow(2, 0, nope).swap_dims(0, 1);
-        let q_rot = rotate(
-            q.narrow(2, nope, rot)
-                .reshape([1, t, nh, rot])
-                .swap_dims(1, 2),
-        );
-        let q_abs = q_nope.matmul(mw.k_b.clone()).reshape([1, nh, t, kvl]);
-        let q_full = Tensor::cat(vec![q_abs, q_rot], 3);
-        let q_full = match &pass.q_scale {
-            Some(s) => q_full * s.clone(),
-            None => q_full,
-        };
-
-        // The cached row `[c | k_rot]` of every new position.
-        let latent = linear(h, &mw.kv_a);
-        let c = rms(latent.clone().narrow(1, 0, kvl), Some(&mw.kv_a_norm), eps);
-        let k_rot = rotate(latent.narrow(1, kvl, rot).reshape([1, 1, t, rot]));
-        let row = Tensor::cat(vec![c.reshape([1, 1, t, kvl]), k_rot], 3);
-        let mut pool = take_pool(kv, il)?;
-        for seq in &pass.seqs {
-            let (_, blocks) = seq.visible(il, spec.window)?;
-            pool = pool.write(&blocks.writes, seq.off, &row, None);
-        }
-        kv[il] = Some(pool);
+        let rope_rows = (rows.cos.clone(), rows.sin.clone());
+        let cq = self.mla_write(il, h, mw, pass, kv, &call)?;
         let pool_k = kv
             .get(il)
             .and_then(Option::as_ref)
             .map(|p| &p.k)
             .ok_or_else(|| err(format!("layer {il} owns no K/V cache")))?;
 
-        // The attended latent `[n_head, t, kv_lora]`.
-        let call = PagedCall {
+        // The query rows `[q_nope . k_b | rope(q_rot)]` per head, scaled by
+        // position, `[t, n_head, kv_lora + rot]`.
+        let q_scale = match &pass.q_scale {
+            Some(s) => s.clone().reshape([t]),
+            None => Tensor::<1>::zeros([1], &self.device),
+        };
+        let q = mla_kernel::mla_query(
+            linear(cq, &mw.q_b),
+            mw.k_b.clone(),
+            rope_rows,
+            q_scale,
+            &call,
+        );
+        let q_full = q.reshape([t, nh, kvl + rot]);
+
+        // The attended latent `[t, n_head, kv_lora]` through each head's
+        // `v_b`.
+        let paged = PagedCall {
             scale: spec.scale,
             v_width: Some(kvl),
         };
-        let attended =
-            attend_pass(pass, il, spec.window, &q_full, pool_k, pool_k, &call)?.swap_dims(0, 1);
-        let out = attended
-            .matmul(mw.v_b.clone())
-            .swap_dims(0, 1)
-            .reshape([t, nh * mla.v_head]);
+        let attended = attend_pass(pass, il, spec.window, &q_full, pool_k, pool_k, &paged)?;
+        let out = mla_kernel::mla_out(attended, mw.v_b.clone(), &call);
         Ok(linear(out, &mw.wo.w))
     }
 
-    /// `branch` scaled by the residual scale (the branch itself when 1).
-    fn scaled(&self, branch: Tensor<2>) -> Tensor<2> {
-        if self.hp.residual_scale == 1.0 {
-            branch
-        } else {
-            branch.mul_scalar(f64::from(self.hp.residual_scale))
+    /// The shape of latent-attention layer `il`'s kernel calls over the rows
+    /// of `pass`.
+    ///
+    /// # Errors
+    ///
+    /// [`CucaError::Provider`] for a layer that is not latent attention, has
+    /// no RoPE over exactly its rotary width, or has a width the kernels
+    /// do not take.
+    fn mla_call(&self, il: usize, pass: &Pass) -> Result<mla_kernel::MlaCall, CucaError> {
+        let hp = &self.hp;
+        let spec = &hp.layers[il];
+        let mla = spec
+            .mla
+            .ok_or_else(|| err(format!("layer {il} is not a latent attention layer")))?;
+        let rope = spec.rope.map(|r| &hp.ropes[r]).ok_or_else(|| {
+            err(format!(
+                "layer {il}: latent attention needs rotary embeddings"
+            ))
+        })?;
+        let call = mla_kernel::MlaCall {
+            rows: pass.t,
+            n_head: spec.n_head,
+            q_lora: mla.q_lora,
+            kv_lora: mla.kv_lora,
+            nope: mla.nope,
+            rot: mla.rot,
+            v_head: mla.v_head,
+            eps: hp.eps as f32,
+            neox: matches!(rope.kind, RopeKind::Neox),
+            to_pool: false,
+            q_scale: pass.q_scale.is_some(),
+        };
+        if rope.n_dims != mla.rot || !call.fits() {
+            return Err(err(format!(
+                "layer {il}: latent attention of rotary width {} (RoPE over {} dims) and these widths do not fit the GPU kernels",
+                mla.rot, rope.n_dims
+            )));
         }
+        Ok(call)
+    }
+
+    /// The cache side of [`Weights::mla`] for layer `il` over the normed
+    /// rows `h`: `[q_a | kv_a]` in one product, then the normed `q_a` rows
+    /// (returned) and the cached row `[c | k_rot]` of every new position in
+    /// one launch, into the pool rows when the pass has them. A drafter
+    /// layer whose output feeds nothing runs this alone.
+    fn mla_write(
+        &self,
+        il: usize,
+        h: Tensor<2>,
+        mw: &MlaWeights,
+        pass: &Pass,
+        kv: &mut KvLayers,
+        call: &mla_kernel::MlaCall,
+    ) -> Result<Tensor<2>, CucaError> {
+        let spec = &self.hp.layers[il];
+        let rows = spec.rope.map(|r| &pass.ropes[r]).ok_or_else(|| {
+            err(format!(
+                "layer {il}: latent attention needs rotary embeddings"
+            ))
+        })?;
+        let rope_rows = (rows.cos.clone(), rows.sin.clone());
+        let (t, kvl, rot) = (call.rows, call.kv_lora, call.rot);
+        let y = linear(h, &mw.qkv_a);
+        let mut pool = take_pool(kv, il)?;
+        let cq = match pass.dest(spec.window) {
+            Some(dest) => {
+                let call = mla_kernel::MlaCall {
+                    to_pool: true,
+                    ..*call
+                };
+                let (cq, k) = mla_kernel::mla_prep(
+                    y,
+                    mw.q_a_norm.clone(),
+                    mw.kv_a_norm.clone(),
+                    rope_rows,
+                    pool.k,
+                    dest,
+                    &call,
+                );
+                pool.k = k;
+                cq
+            }
+            None => {
+                let none = Tensor::<1, Int>::zeros([1], &self.device);
+                let (cq, row) = mla_kernel::mla_prep(
+                    y,
+                    mw.q_a_norm.clone(),
+                    mw.kv_a_norm.clone(),
+                    rope_rows,
+                    Tensor::<2>::zeros([1, 1], &self.device),
+                    none,
+                    call,
+                );
+                let row = row.reshape([1, 1, t, kvl + rot]);
+                for seq in &pass.seqs {
+                    let (_, blocks) = seq.visible(il, spec.window)?;
+                    pool = pool.write(&blocks.writes, seq.off, &row, None);
+                }
+                cq
+            }
+        };
+        kv[il] = Some(pool);
+        Ok(cq)
+    }
+
+    /// The post-norm `w` of a sub-block's output as the add-norm kernel
+    /// takes it (with the post-norm epsilon).
+    fn post_norm(&self, w: Option<&Tensor<1>>) -> Option<(Tensor<1>, f32)> {
+        w.map(|w| (w.clone(), self.hp.post_eps as f32))
     }
 
     /// What follows the mixer in layer `il`: the output projection's bias,
-    /// the post-attention norm and the residual add. `attn` is
+    /// the post-attention norm and the residual add, then the pre-FFN norm,
+    /// in one launch ([`nk::add_norm`]): the new stream and the FFN's input
+    /// (the stream itself without a pre-FFN norm). `attn` is
     /// [`Weights::mixer`]'s output (on a split model, summed over the
     /// shards: the bias belongs to the sum, so it is added once, here).
-    fn attn_tail(&self, il: usize, x: Tensor<2>, mut attn: Tensor<2>) -> Tensor<2> {
+    fn attn_tail(&self, il: usize, x: Tensor<2>, attn: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
         let lw = &self.layers[il - self.first];
-        if let Mixer::Attention(aw) = &lw.mixer
-            && let Some(b) = &aw.wo.bias
-        {
-            attn = attn + b.clone().unsqueeze::<2>();
+        let bias = match &lw.mixer {
+            Mixer::Attention(aw) => aw.wo.bias.clone(),
+            _ => None,
+        };
+        let branch = nk::Branch {
+            y: attn,
+            bias,
+            post: self.post_norm(lw.post_attn_norm.as_ref()),
+            scale: self.hp.residual_scale,
+            out: 1.0,
+        };
+        let norm = lw
+            .ffn_norm
+            .as_ref()
+            .map(|w| (w.clone(), self.hp.eps as f32));
+        match nk::add_norm(x, Some(branch), norm) {
+            (x, Some(f)) => (x, f),
+            (x, None) => (x.clone(), x),
         }
-        if let Some(w) = &lw.post_attn_norm {
-            attn = rms(attn, Some(w), self.hp.post_eps);
-        }
-        x + self.scaled(attn)
     }
 
-    /// The FFN of layer `il` over the residual stream `x`: the pre-FFN norm
-    /// and the dense FFN or MoE (on a split model, this shard's slice of it:
-    /// a partial sum of the layer's output).
+    /// The FFN of layer `il` over its normed input `f` (see
+    /// [`Weights::attn_tail`]): the dense FFN or MoE (on a split model, this
+    /// shard's slice of it: a partial sum of the layer's output).
     ///
     /// # Errors
     ///
     /// [`CucaError::Provider`] when an expert tier fails to load an expert.
-    fn ffn_half(&self, il: usize, x: &Tensor<2>) -> Result<Tensor<2>, CucaError> {
-        let lw = &self.layers[il - self.first];
-        let f = match &lw.ffn_norm {
-            Some(w) => rms(x.clone(), Some(w), self.hp.eps),
-            None => x.clone(),
+    fn ffn_half(&self, il: usize, f: Tensor<2>) -> Result<Tensor<2>, CucaError> {
+        self.layers[il - self.first]
+            .ffn
+            .forward(f, self.hp.act(), &self.device)
+    }
+
+    /// The FFN of a dual-branch layer `il` (Gemma 4 26B-A4B) over the stream
+    /// `x` and its pre-FFN norm `f`, before the layer's post-FFN norm, as the
+    /// CPU `dual_ffn` computes it: the dense FFN of `f` behind
+    /// `post_ffw_norm_1`, plus the routed experts of `pre_ffw_norm_2(x)`
+    /// behind `post_ffw_norm_2`. The router reads `rmsnorm(x) * scale /
+    /// sqrt(n_embd)`, softmaxes over all experts, keeps the top `n_used`,
+    /// renormalises, and each kept weight is multiplied by its expert's
+    /// output scale; the experts run in the MoE kernels of any bank.
+    fn dual_ffn(
+        &self,
+        il: usize,
+        dual: &GpuDual,
+        x: &Tensor<2>,
+        f: Tensor<2>,
+    ) -> Result<Tensor<2>, CucaError> {
+        let hp = &self.hp;
+        let (eps, post_eps) = (hp.eps, hp.post_eps);
+        let FfnWeights::Moe {
+            spec,
+            router,
+            experts,
+            ..
+        } = &self.layers[il - self.first].ffn
+        else {
+            return Err(err(format!(
+                "layer {il}: a dual-branch layer needs routed experts"
+            )));
         };
-        lw.ffn.forward(f, self.hp.act(), &self.device)
+        let dense = rms(
+            linear(dual.gate_up.hidden(f, hp.act(), 0.0), &dual.down),
+            Some(&dual.post_dense),
+            post_eps,
+        );
+        let [t, _] = x.dims();
+        let call = |pairs: usize, use_list: bool| MoeCall {
+            tokens: t,
+            n_used: spec.n_used,
+            n_expert: spec.n_expert,
+            pairs,
+            use_list,
+            act: match hp.act() {
+                Act::Silu => 0,
+                Act::Gelu => 1,
+            },
+            scale: spec.scale,
+            slot: *experts.layout(),
+        };
+        let logits = linear(rms(x.clone(), Some(&dual.router_norm), eps), router);
+        let route = mk::route(logits, &call(t * spec.n_used, false), spec.norm_weights);
+        // Each kept weight times its expert's output scale.
+        let tk = t * spec.n_used;
+        let ids = route.clone().narrow(0, 0, tk);
+        let scale = dual.expert_scale.clone().select(0, ids.clone().int());
+        let route = Tensor::cat(vec![ids, route.narrow(0, tk, tk) * scale], 0);
+        let routed_in = rms(x.clone(), Some(&dual.pre_moe), eps);
+        let routed = experts.run(routed_in, route, &call, &self.device, 0.0, None)?;
+        Ok(dense + rms(routed, Some(&dual.post_moe), post_eps))
+    }
+
+    /// The pre-attention norm of layer `il + 1` when that layer runs on this
+    /// device as a plain block with a pre-norm: [`Weights::ffn_tail`] of
+    /// layer `il` computes its input.
+    fn next_norm(&self, il: usize) -> Option<(Tensor<1>, f32)> {
+        let next = self.layers.get(il + 1 - self.first)?;
+        if next.gated.is_some() || next.hc.is_some() {
+            return None;
+        }
+        next.attn_norm
+            .as_ref()
+            .map(|w| (w.clone(), self.hp.eps as f32))
     }
 
     /// What follows the FFN in layer `il`: the post-FFN norm, the residual
     /// add of `f` ([`Weights::ffn_half`]'s output, summed over the shards of
     /// a split model), the Gemma 4 per-layer-embedding block and the layer's
-    /// output scale.
-    fn ffn_tail(&self, il: usize, x: Tensor<2>, mut f: Tensor<2>, pass: &Pass) -> Tensor<2> {
+    /// output scale, then the next layer's pre-attention norm
+    /// ([`Weights::next_norm`]) in the same launch: the new stream and,
+    /// when there is one, the next layer's normed input.
+    fn ffn_tail(
+        &self,
+        il: usize,
+        x: Tensor<2>,
+        f: Tensor<2>,
+        pass: &Pass,
+    ) -> (Tensor<2>, Option<Tensor<2>>) {
         let hp = &self.hp;
         let lw = &self.layers[il - self.first];
-        let eps = hp.eps;
-        if let Some(w) = &lw.post_ffw_norm {
-            f = rms(f, Some(w), hp.post_eps);
-        }
-        let mut x = x + self.scaled(f);
-
-        if let (Some(layer), Some(ple), Some(dim)) = (&lw.ple, &pass.ple, hp.ple_dim) {
-            let slice = ple.clone().narrow(1, il, 1).reshape([pass.t, dim]);
-            let g = gelu(linear(x.clone(), &layer.inp_gate)) * slice;
-            x = x + rms(linear(g, &layer.proj), Some(&layer.post_norm), eps);
-        }
-        match lw.out_scale {
-            Some(s) => x.mul_scalar(s),
-            None => x,
+        let out = lw.out_scale.map_or(1.0, |s| s as f32);
+        let branch = |y, post, scale, out| nk::Branch {
+            y,
+            bias: None,
+            post,
+            scale,
+            out,
+        };
+        let post = self.post_norm(lw.post_ffw_norm.as_ref());
+        match (&lw.ple, &pass.ple, hp.ple_dim) {
+            (Some(layer), Some(ple), Some(dim)) => {
+                let (x, _) = nk::add_norm(x, Some(branch(f, post, hp.residual_scale, 1.0)), None);
+                let t = pass.t;
+                // `gelu(inp_gate . x) * ple[.., il]` in the product's launch
+                // when the gate is one packed part.
+                let g = match layer.inp_gate.gemv_part(t) {
+                    Some(p) => {
+                        let [_, n_layer, _] = ple.dims();
+                        let call = fused::GroupedCall {
+                            layout: p.layout,
+                            tokens: t,
+                            g: 1,
+                            mode: fused::GroupedMode::Mul {
+                                act: 1,
+                                at: il * dim,
+                                stride: n_layer * dim,
+                            },
+                        };
+                        fused::grouped_gemv(
+                            x.clone(),
+                            p.pool.clone(),
+                            (*p.tables).clone(),
+                            ple.clone().reshape([t, n_layer * dim]),
+                            &call,
+                        )
+                        .0
+                    }
+                    None => {
+                        let slice = ple.clone().narrow(1, il, 1).reshape([t, dim]);
+                        gelu(linear(x.clone(), &layer.inp_gate)) * slice
+                    }
+                };
+                let post = Some((layer.post_norm.clone(), hp.eps as f32));
+                nk::add_norm(
+                    x,
+                    Some(branch(linear(g, &layer.proj), post, 1.0, out)),
+                    self.next_norm(il),
+                )
+            }
+            _ => nk::add_norm(
+                x,
+                Some(branch(f, post, hp.residual_scale, out)),
+                self.next_norm(il),
+            ),
         }
     }
 }
@@ -6578,6 +7549,7 @@ impl AttnWeights {
     fn project(
         &self,
         h: Tensor<2>,
+        rows: Option<Tensor<2>>,
         nh: usize,
         nkv: usize,
         d: usize,
@@ -6591,15 +7563,25 @@ impl AttnWeights {
                     Some((y.clone().narrow(1, q, k), y.narrow(1, q + k, k))),
                 )
             }
-            QkvWeights::Stacked { w, q_rows, kv_rows } => {
-                let y = linear(h, w);
+            QkvWeights::Stacked {
+                w,
+                bias,
+                q_rows,
+                kv_rows,
+                ..
+            } => {
+                let y = rows.unwrap_or_else(|| linear(h, w));
+                let y = match bias {
+                    Some(b) => y.narrow(1, 0, q_rows + 2 * kv_rows) + b.clone().unsqueeze::<2>(),
+                    None => y,
+                };
                 let (q, k) = (*q_rows, *kv_rows);
                 (
                     y.clone().narrow(1, 0, q),
                     Some((y.clone().narrow(1, q, k), y.narrow(1, q + k, k))),
                 )
             }
-            QkvWeights::Split { q, kv } => {
+            QkvWeights::Split { q, kv, .. } => {
                 let query = q.forward(h.clone());
                 let kv = kv
                     .as_ref()
@@ -6614,16 +7596,7 @@ impl FfnWeights {
     /// The FFN over `f [t, n_embd]`.
     fn forward(&self, f: Tensor<2>, act: Act, device: &Device) -> Result<Tensor<2>, CucaError> {
         match self {
-            FfnWeights::Dense { gate_up, down } => {
-                let (gate, up) = match gate_up {
-                    GateUp::Split { gate, up } => (linear(f.clone(), gate), linear(f, up)),
-                    GateUp::Fused { up, ff } => {
-                        let y = linear(f, up);
-                        (y.clone().narrow(1, 0, *ff), y.narrow(1, *ff, *ff))
-                    }
-                };
-                Ok(linear(activate(gate, act) * up, down))
-            }
+            FfnWeights::Dense { gate_up, down } => Ok(linear(gate_up.hidden(f, act, 0.0), down)),
             FfnWeights::Moe {
                 spec,
                 router,
@@ -6698,24 +7671,13 @@ impl DeltaWeights {
     /// product when the layer's input projections are stacked).
     fn project(&self, h: Tensor<2>) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
         let d = &self.spec;
-        match &self.input {
-            DeltaIn::Stacked(w) => {
-                let y = linear(h, w);
-                let (cd, vd) = (d.conv_dim(), d.value_dim());
-                (
-                    y.clone().narrow(1, 0, cd),
-                    y.clone().narrow(1, cd, vd),
-                    y.narrow(1, cd + vd, 2 * d.n_v_heads),
-                )
-            }
-            DeltaIn::Split {
-                qkv_gate,
-                beta_alpha,
-            } => {
-                let (mixed, z) = qkv_gate.forward(h.clone());
-                (mixed, z, linear(h, beta_alpha))
-            }
-        }
+        let y = linear(h, &self.input);
+        let (cd, vd) = (d.conv_dim(), d.value_dim());
+        (
+            y.clone().narrow(1, 0, cd),
+            y.clone().narrow(1, cd, vd),
+            y.narrow(1, cd + vd, 2 * d.n_v_heads),
+        )
     }
 
     /// The convolution, the recurrence and the gated norm of one sequence's
@@ -6737,6 +7699,7 @@ impl DeltaWeights {
         let (nk, nv, dk, dv) = (d.n_k_heads, d.n_v_heads, d.head_k_dim, d.head_v_dim);
         let call = delta_kernel::DeltaCall {
             tokens: mixed.dims()[0],
+            seqs: 1,
             n_k_heads: nk,
             n_v_heads: nv,
             head_k_dim: dk,
@@ -6764,6 +7727,68 @@ impl DeltaWeights {
                 s: s.reshape([nv / nk, nk, dk, dv]),
             },
         )
+    }
+
+    /// [`DeltaWeights::step`] of several sequences in one launch
+    /// ([`delta_kernel::delta_step_seqs`]): `rows` holds each one's first
+    /// row among `mixed`, `z`, `ba` and its row count, `states` their
+    /// states in the same order. Returns the outputs of every row and each
+    /// sequence's next state, bit for bit what [`DeltaWeights::step`] gives
+    /// it alone.
+    fn step_seqs(
+        &self,
+        mixed: Tensor<2>,
+        z: Tensor<2>,
+        ba: Tensor<2>,
+        states: &[DeltaState],
+        rows: Tensor<1, Int>,
+        eps: f64,
+    ) -> (Tensor<2>, Vec<DeltaState>) {
+        let d = &self.spec;
+        let (nk, nv, dk, dv) = (d.n_k_heads, d.n_v_heads, d.head_k_dim, d.head_v_dim);
+        let n = states.len();
+        let hist = d.conv_kernel - 1;
+        let call = delta_kernel::DeltaCall {
+            tokens: mixed.dims()[0],
+            seqs: n,
+            n_k_heads: nk,
+            n_v_heads: nv,
+            head_k_dim: dk,
+            head_v_dim: dv,
+            conv_kernel: d.conv_kernel,
+            eps: eps as f32,
+            sigmoid_gate: d.sigmoid_gate,
+        };
+        let conv = Tensor::cat(states.iter().map(|s| s.conv.clone()).collect(), 0);
+        let s_in = Tensor::cat(
+            states
+                .iter()
+                .map(|s| s.s.clone().reshape([nv, dk, dv]))
+                .collect(),
+            0,
+        );
+        let (y, s, conv) = delta_kernel::delta_step_seqs(
+            mixed,
+            z,
+            ba,
+            conv,
+            self.conv.clone(),
+            s_in,
+            self.a.clone().reshape([nv]),
+            self.dt_bias.clone().reshape([nv]),
+            self.norm.clone(),
+            rows,
+            call,
+        );
+        let next = (0..n)
+            .map(|i| DeltaState {
+                conv: conv.clone().narrow(0, i * hist, hist),
+                s: s.clone()
+                    .narrow(0, i * nv, nv)
+                    .reshape([nv / nk, nk, dk, dv]),
+            })
+            .collect();
+        (y, next)
     }
 }
 
@@ -6876,13 +7901,17 @@ const DEQUANT_SLICE_BYTES: usize = 64 << 20;
 
 /// `x [t, in]` times the `[out, in]` weight `w`, transposed: `[t, out]`.
 /// A weight in several row chunks runs one product per chunk and
-/// concatenates the outputs.
+/// concatenates the outputs, except a weight of two or three packed chunks
+/// (formats may differ: a delta-net layer's projections of several dtypes)
+/// with at most [`GEMV_ROWS`] input rows, which is one launch of
+/// [`mk::dense_gemv_parts`], each chunk's columns the same bits as its own
+/// launch.
 ///
 /// - A quantized chunk (a format the kernels read, in the layout of
 ///   [`mk::DenseLayout`]) with at most [`GEMV_ROWS`] input rows runs the
 ///   matrix-vector kernel of this crate (f32 accumulation straight from the
-///   blocks, one thread per row and token; a Q8_0 thread takes up to 8
-///   tokens per block it reads). More rows run the matrix-core
+///   blocks, one thread per row and token; with several input rows a thread
+///   decodes a block once for up to 4 of them). More rows run the matrix-core
 ///   product of [`mk::mma::dense_mm`] (f16 operands, f32 sums) for the
 ///   formats it decodes ([`mk::mma::supports`]), else dequantize slices of
 ///   the weight to f32 ([`mk::dense_dequant`]) and use burn's float matmul.
@@ -6892,8 +7921,28 @@ const DEQUANT_SLICE_BYTES: usize = 64 << 20;
 ///   shapes, a product of the token duplicated into two rows (the `vecmat`
 ///   autotune entry is shared by every shape of its power-of-two bucket).
 fn linear(x: Tensor<2>, w: &Weight) -> Tensor<2> {
+    let t = x.dims()[0];
     match w.parts.as_slice() {
         [part] => linear_part(x, part),
+        parts
+            if t <= GEMV_ROWS
+                && parts.len() <= mk::GEMV_PARTS
+                && parts.iter().all(|p| matches!(p, Part::Packed(_))) =>
+        {
+            let packed: Vec<&Packed> = parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Packed(p) => Some(p),
+                    Part::Float(_) => None,
+                })
+                .collect();
+            let call = mk::PartsCall {
+                layouts: packed.iter().map(|p| p.layout).collect(),
+                tokens: t,
+            };
+            let pools: Vec<Tensor<1, Int>> = packed.iter().map(|p| p.pool.clone()).collect();
+            mk::dense_gemv_parts(x, &pools, (*packed[0].tables).clone(), &call)
+        }
         parts => Tensor::cat(
             parts
                 .iter()
@@ -7053,7 +8102,7 @@ fn gather_view(pool: &Tensor<4>, idx: &Tensor<1, Int>, skip: usize, len: usize) 
         .narrow(2, skip, len)
 }
 
-/// Attention of the pass's query rows `q [1, n_head, t, key_width]` over the
+/// Attention of the pass's query rows `q [t, n_head, key_width]` over the
 /// K/V blocks of the layers with window `window`: `[t, n_head, value_width]`,
 /// the rows of the sequences one after the other.
 ///
@@ -7071,16 +8120,16 @@ fn attend_pass(
     pass: &Pass,
     il: usize,
     window: Option<usize>,
-    q: &Tensor<4>,
+    q: &Tensor<3>,
     pool_k: &Tensor<4>,
     pool_v: &Tensor<4>,
     call: &PagedCall,
 ) -> Result<Tensor<3>, CucaError> {
-    let [_, nh, t, key_width] = q.dims();
+    let [_, nh, key_width] = q.dims();
     let value_width = call.v_width.unwrap_or(key_width);
     if let Some(st) = pass.stacked.iter().find(|s| s.window == window) {
         return Ok(paged_kernel::decode(
-            q.clone().swap_dims(1, 2).reshape([t, nh, key_width]),
+            q.clone(),
             pool_k.clone(),
             pool_v.clone(),
             st.table.clone(),
@@ -7094,11 +8143,11 @@ fn attend_pass(
         let qs = if pass.seqs.len() == 1 {
             q.clone()
         } else {
-            q.clone().narrow(2, seq.off, seq.t)
+            q.clone().narrow(0, seq.off, seq.t)
         };
         outs.push(match &blocks.read {
             BlockRead::Decode { table, range } => paged_kernel::decode(
-                qs.swap_dims(1, 2).reshape([seq.t, nh, key_width]),
+                qs,
                 pool_k.clone(),
                 pool_v.clone(),
                 Tensor::clone(table),
@@ -7111,6 +8160,7 @@ fn attend_pass(
                     Some(width) => keys.clone().narrow(3, 0, width),
                     None => gather_view(pool_v, idx, *skip, *len),
                 };
+                let qs = qs.reshape([1, seq.t, nh, key_width]).swap_dims(1, 2);
                 attend(qs, keys, values, visible.mask.clone(), call.scale)
                     .swap_dims(1, 2)
                     .reshape([seq.t, nh, value_width])
@@ -7173,9 +8223,9 @@ mod tests {
     use super::super::split::SplitModel;
     use super::super::tiny::qwen4::{Q4_CONTEXT, Q4_EOS};
     use super::super::tiny::{
-        Lcg, PROMPT, TinyDeepseek41, TinyMistral4, TinyModel, TinyMoe, TinyOptions, TinyQwen4,
-        TinyQwen35, TinySpec, VOCAB, write_deepseek41, write_mistral4, write_qwen4, write_qwen35,
-        write_spec, write_tiny_model_with,
+        Lcg, PROMPT, TinyDeepseek41, TinyGemma4Moe, TinyMistral4, TinyModel, TinyMoe, TinyOptions,
+        TinyQwen4, TinyQwen35, TinySpec, VOCAB, write_deepseek41, write_gemma4_moe, write_mistral4,
+        write_qwen4, write_qwen35, write_spec, write_tiny_model_with,
     };
     use super::super::{Model, SeqRows, StateSlot};
     use super::*;
@@ -7371,6 +8421,12 @@ mod tests {
         ] {
             check_model(&write_tiny_model_with(options), device, label);
         }
+        // The mixture of experts: a dense FFN beside the routed experts.
+        check_model(
+            &write_gemma4_moe(&TinyGemma4Moe::default()),
+            device,
+            "gemma4 moe",
+        );
     }
 
     #[test]
@@ -7568,6 +8624,7 @@ mod tests {
                 state: StateSlot(0),
                 want: Want::All,
                 hidden: Hidden::None,
+                greedy: false,
             }];
             let logits = m
                 .forward_batch(&Batch { rows, exact: true })
@@ -7958,6 +9015,7 @@ mod tests {
                         state: StateSlot(st.seq),
                         want: st.want,
                         hidden: st.hidden,
+                        greedy: false,
                     })
                     .collect();
                 let outs = batched
@@ -8005,6 +9063,7 @@ mod tests {
                     state: StateSlot(0),
                     want: Want::None,
                     hidden: Hidden::None,
+                    greedy: false,
                 }];
                 batched
                     .forward_batch(&Batch { rows, exact: false })
@@ -8034,6 +9093,7 @@ mod tests {
                 state: StateSlot(1),
                 want: Want::All,
                 hidden: Hidden::None,
+                greedy: false,
             }];
             let warm = batched
                 .forward_batch(&Batch { rows, exact: false })
@@ -8443,6 +9503,124 @@ mod tests {
         compare(&cpu, &a, &gpu, &b, 18 + more.len());
     }
 
+    /// A plain DFlash drafter on the GPU (no convolutions, no selector, the
+    /// whole vocabulary ranked through the target's capped head) drafts as
+    /// the CPU's does, for a block that attends both ways over a window, over
+    /// the whole context, causally (`dflash.block_causal`), and with a causal
+    /// sliding layer beside a bidirectional full one (`dflash.swa_causal`):
+    /// from the same feature rows (a prompt, then a later call that rewrites
+    /// its tail) every draft row's logits agree to float rounding and the
+    /// greedy drafts are the same. The GPU trunk hands it the CPU's feature
+    /// rows too.
+    #[test]
+    fn gpu_dflash_matches_the_cpu_drafter() {
+        use super::super::cpu::dflash::DflashNet;
+        use super::super::tiny::{TinyDflash, write_tiny_dflash};
+        let Some(device) = test_device() else {
+            return;
+        };
+        let ctx = 48;
+        let model = write_spec(&TinySpec {
+            context: ctx,
+            ..TinySpec::muse_glimmer()
+        });
+        let content = content_of(&model);
+        let swa = vec![
+            ("dflash.swa_causal".to_string(), gguf::Value::Bool(true)),
+            (
+                "dflash.attention.sliding_window_pattern".to_string(),
+                gguf::Value::Array(vec![gguf::Value::Bool(true), gguf::Value::Bool(false)]),
+            ),
+        ];
+        let specs = [
+            TinyDflash::default(),
+            TinyDflash {
+                block: 5,
+                window: None,
+                ..TinyDflash::default()
+            },
+            TinyDflash {
+                block_causal: true,
+                window: Some(4),
+                ..TinyDflash::default()
+            },
+            TinyDflash {
+                meta: swa,
+                ..TinyDflash::default()
+            },
+        ];
+        for spec in specs {
+            let label = format!(
+                "block {} window {:?} block_causal {} swa_causal {}",
+                spec.block,
+                spec.window,
+                spec.block_causal,
+                !spec.meta.is_empty()
+            );
+            let drafter = write_tiny_dflash(&spec);
+            let dc = content_of(&drafter);
+            let mut cpu = Transformer::load_dequantized(&content, ctx).unwrap();
+            let mut gpu = GpuTransformer::load(&content, ctx, device).unwrap();
+            let mut a = DflashNet::open_dequantized(&dc, &cpu, ctx).unwrap();
+            let mut b = gpu
+                .load_dflash(&dc, &content, ctx, &DraftVocab::Prefix)
+                .unwrap();
+            let set = a.features();
+            let feats = |cpu: &mut Transformer, tokens: &[u32]| {
+                cpu.forward_ext(tokens, 0, Want::None, Hidden::Layers(set), true)
+                    .unwrap()
+                    .hidden
+                    .unwrap()
+            };
+            let prompt = qwen4_prompt(20);
+            let rows = feats(&mut cpu, &prompt);
+            let on_gpu = gpu
+                .forward_ext(&prompt, 0, Want::None, Hidden::Layers(set), false)
+                .unwrap()
+                .hidden
+                .unwrap();
+            assert_matches_cpu(&rows, &on_gpu, LOOSE, &format!("{label}: feature rows"));
+            let forced = [5u32, 9, 2, 7, 4, 8, 6];
+            let compare = |cpu: &Transformer, a: &DflashNet, b: &GpuDflash, len: usize| {
+                for (first, k) in [(3u32, 7usize), (11, 4), (9, 1)] {
+                    let k = k.min(spec.block - 1);
+                    let what = format!("{label}: first {first} k {k} at {len}");
+                    let c = forced_chain(&forced, |pick| {
+                        a.draft(cpu, first, len, k, pick).unwrap();
+                    });
+                    let g = forced_chain(&forced, |pick| {
+                        gpu.dflash_draft(b, first, len, k, pick).unwrap();
+                    });
+                    assert_eq!((c.len(), g.len()), (k, k), "{what}");
+                    for (i, (c, g)) in c.iter().zip(&g).enumerate() {
+                        assert_matches_cpu(c, g, LOOSE, &format!("{what} row {i}"));
+                    }
+                    let greedy = |l: &mut [f32]| Some(crate::provider::local::sampler::greedy(l));
+                    assert_eq!(
+                        a.draft(cpu, first, len, k, &mut greedy.clone()).unwrap(),
+                        gpu.dflash_draft(b, first, len, k, &mut greedy.clone())
+                            .unwrap(),
+                        "{what}"
+                    );
+                }
+            };
+            a.observe(0, &rows).unwrap();
+            gpu.dflash_observe(&mut b, 0, &prompt, &rows).unwrap();
+            assert_eq!(b.held().1, a.held().1, "{label}");
+            compare(&cpu, &a, &b, prompt.len());
+            // A later call rewrites the last two positions (a rejected
+            // draft).
+            let longer = qwen4_prompt(30);
+            assert_eq!(cpu.truncate_cache(0), 0);
+            let rows = feats(&mut cpu, &longer)[18 * a.feature_width()..].to_vec();
+            a.observe(18, &rows).unwrap();
+            gpu.dflash_observe(&mut b, 18, &longer[18..], &rows)
+                .unwrap();
+            assert_eq!(b.held().1, a.held().1, "{label}");
+            compare(&cpu, &a, &b, longer.len());
+        }
+    }
+
     /// The recurrent state of the tiny Qwen4 (the n-gram history before each
     /// layer's delta-net state) exported by one engine and imported by the
     /// other continues as that engine's own state does: GPU to CPU and CPU
@@ -8563,7 +9741,7 @@ mod tests {
     }
 
     /// A draft step's choice: the logits in, the token out.
-    type Pick<'a> = dyn FnMut(&mut [f32]) -> Option<u32> + 'a;
+    type Pick<'a> = dyn DraftPick + 'a;
 
     /// The logits of every step of the draft chain `draft` runs, whose steps
     /// pick `tokens` in turn.
@@ -8591,25 +9769,56 @@ mod tests {
             return;
         };
         let model = write_qwen4(&TinyQwen4::default());
-        let content = content_of(&model);
-        let n = 30;
+        head_matches_the_cpu_head(&model, device, Q4_CONTEXT, 30, Hidden::Residual);
+    }
+
+    /// The Qwen 3.5 head (a plain gated-attention block after
+    /// `nextn.shared_head_norm`, reading the final-norm rows) drafts on the
+    /// GPU as on the CPU, as [`gpu_qwen4_head_matches_the_cpu_head`] checks:
+    /// the chain hands each step's normed output to the next.
+    #[test]
+    fn gpu_qwen35_head_matches_the_cpu_head() {
+        let Some(device) = test_device() else {
+            return;
+        };
+        let model = write_qwen35(&TinyQwen35::default());
+        head_matches_the_cpu_head(&model, device, 32, 24, Hidden::PostNormAll);
+    }
+
+    /// The checks of [`gpu_qwen4_head_matches_the_cpu_head`] on `model` with
+    /// a context of `ctx`, `n` committed positions and the trunk rows
+    /// `hidden` the head reads.
+    fn head_matches_the_cpu_head(
+        model: &TinyModel,
+        device: LocalDevice,
+        ctx: usize,
+        n: usize,
+        hidden: Hidden,
+    ) {
+        let content = content_of(model);
         let p = qwen4_prompt(n + 4);
-        let mut cpu = Transformer::load_dequantized(&content, Q4_CONTEXT).unwrap();
-        let mut gpu = GpuTransformer::load(&content, Q4_CONTEXT, device).unwrap();
+        let mut cpu = Transformer::load_dequantized(&content, ctx).unwrap();
+        let mut gpu = GpuTransformer::load(&content, ctx, device).unwrap();
         let rows = |f: Forward| f.hidden.unwrap();
         let residual = rows(
-            cpu.forward_ext(&p[..n], 0, Want::All, Hidden::Residual, true)
+            cpu.forward_ext(&p[..n], 0, Want::All, hidden, true)
                 .unwrap(),
         );
         let gpu_residual = rows(
-            gpu.forward_ext(&p[..n], 0, Want::None, Hidden::Residual, false)
+            gpu.forward_ext(&p[..n], 0, Want::None, hidden, false)
                 .unwrap(),
         );
-        assert_matches_cpu(&residual, &gpu_residual, LOOSE, "residual rows");
+        assert_matches_cpu(&residual, &gpu_residual, LOOSE, "trunk rows");
         let width = residual.len() / n;
 
-        let path =
-            std::env::temp_dir().join(format!("cuca-gpu-draft-vocab-{}.txt", std::process::id()));
+        // One list per call: the tests that share this helper run in
+        // parallel in one process.
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cuca-gpu-draft-vocab-{}-{call}.txt",
+            std::process::id()
+        ));
         std::fs::write(&path, format!("# n_vocab={VOCAB}\n2 6 7 8 11 12\n9 14\n")).unwrap();
         for vocab in [DraftVocab::Prefix, DraftVocab::File(path.clone())] {
             let mut ch = cpu.load_head_ranking(&content, true, &vocab).unwrap();
@@ -8650,6 +9859,58 @@ mod tests {
             assert_eq!(gh.len(), 9);
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The EAGLE drafter on the GPU computes the CPU drafter's proposals:
+    /// observed in chunks (the last layer writes its cache rows only), a
+    /// draft chain's logits match the dequantized CPU reference step by
+    /// step, and a truncated drafter forgets the pairs past the prefix.
+    #[test]
+    fn gpu_eagle_matches_the_cpu_drafter() {
+        use super::super::tiny::{TinyEagle, write_tiny_eagle};
+        let Some(device) = test_device() else {
+            return;
+        };
+        let (ctx, n) = (32, 20);
+        let model = write_mistral4(&TinyMistral4 {
+            dense_layers: 1,
+            ..TinyMistral4::default()
+        });
+        let content = content_of(&model);
+        let eagle = write_tiny_eagle(&TinyEagle::default());
+        let ec = content_of(&eagle);
+        let p = qwen4_prompt(n + 4);
+        let mut cpu = Transformer::load_dequantized(&content, ctx).unwrap();
+        let gpu = GpuTransformer::load(&content, ctx, device).unwrap();
+        let rows = cpu
+            .forward_ext(&p[..n], 0, Want::All, Hidden::PostNormAll, true)
+            .unwrap()
+            .hidden
+            .unwrap();
+        let mut ch = cpu.load_eagle_with(&ec, true).unwrap();
+        let mut gh = gpu.load_eagle(&ec).unwrap();
+        let d = rows.len() / n;
+        for start in (0..n).step_by(7) {
+            let end = (start + 7).min(n);
+            let (t, h) = (&p[start..end], &rows[start * d..end * d]);
+            cpu.eagle_observe(&mut ch, start, t, h).unwrap();
+            gpu.eagle_observe(&mut gh, start, t, h).unwrap();
+        }
+        assert_eq!(gh.len(), n - 1);
+        let last = &rows[(n - 1) * d..];
+        let forced = &p[n + 1..n + 4];
+        let c = forced_chain(forced, |pick| {
+            cpu.eagle_draft(&ch, last, p[n], n, 3, pick).unwrap();
+        });
+        let g = forced_chain(forced, |pick| {
+            gpu.eagle_draft(&gh, last, p[n], n, 3, pick).unwrap();
+        });
+        assert_eq!((c.len(), g.len()), (3, 3));
+        for (i, (c, g)) in c.iter().zip(&g).enumerate() {
+            assert_matches_cpu(c, g, LOOSE, &format!("EAGLE step {i}"));
+        }
+        gh.truncate(10);
+        assert_eq!(gh.len(), 9);
     }
 
     fn tiny_qwen35moe() -> TinyQwen35 {
@@ -8860,6 +10121,7 @@ mod tests {
                     state: StateSlot(st.seq),
                     want: st.want,
                     hidden: st.hidden,
+                    greedy: false,
                 })
                 .collect();
             let outs = batched
@@ -8909,6 +10171,7 @@ mod tests {
             state: StateSlot(slot),
             want: Want::Last,
             hidden: Hidden::None,
+            greedy: false,
         };
         assert!(
             batched
@@ -8947,6 +10210,7 @@ mod tests {
                 state: StateSlot(3),
                 want: st.want,
                 hidden: st.hidden,
+                greedy: false,
             }];
             let mut outs = batched
                 .forward_batch(&Batch { rows, exact: false })
@@ -8995,6 +10259,7 @@ mod tests {
                     state: StateSlot(1),
                     want: Want::Last,
                     hidden: Hidden::None,
+                    greedy: false,
                 },
                 SeqRows {
                     history: &[],
@@ -9004,6 +10269,7 @@ mod tests {
                     state: StateSlot(1),
                     want: Want::Last,
                     hidden: Hidden::None,
+                    greedy: false,
                 },
             ],
             exact: false,
@@ -9021,6 +10287,7 @@ mod tests {
                 state: StateSlot(0),
                 want: Want::Last,
                 hidden: Hidden::None,
+                greedy: false,
             }],
             exact: false,
         };
@@ -9037,6 +10304,11 @@ mod tests {
             &write_tiny_model_with(TinyOptions::default()),
             device,
             "gemma4",
+        );
+        check_batched(
+            &write_gemma4_moe(&TinyGemma4Moe::default()),
+            device,
+            "gemma4 moe",
         );
         for spec in TinySpec::all() {
             check_batched(&write_spec(&spec), device, spec.arch);
@@ -9083,6 +10355,7 @@ mod tests {
             state: StateSlot(0),
             want,
             hidden: Hidden::None,
+            greedy: false,
         }];
         let logits = m
             .forward_batch(&Batch { rows, exact: false })
@@ -9495,6 +10768,7 @@ mod tests {
                         ..TinyMistral4::default()
                     }),
                 ),
+                ("gemma4 moe", write_gemma4_moe(&TinyGemma4Moe::default())),
             ])
             .collect();
         for (arch, model) in &models {
@@ -9615,6 +10889,10 @@ mod tests {
             })
             .collect();
         models.push(("qwen35moe".into(), write_qwen35(&tiny_qwen35moe())));
+        models.push((
+            "gemma4 moe".into(),
+            write_gemma4_moe(&TinyGemma4Moe::default()),
+        ));
         for (label, spec) in mistral4_variants() {
             models.push((label.to_string(), write_mistral4(&spec)));
         }
@@ -10780,11 +12058,18 @@ mod tests {
         assert_eq!(gpu.vocab(), cpu.vocab());
         assert_eq!(gpu.arch(), cpu.arch());
         assert_eq!(gpu.n_embd(), cpu.n_embd());
-        let (c, g) = (cpu.embedding_row(5).unwrap(), gpu.embedding_row(5).unwrap());
+        let (c, g) = (
+            cpu.embedding_row(5).unwrap(),
+            gpu.embedding_rows(&[5]).unwrap(),
+        );
         assert_eq!(
             c, g,
             "embedding rows are read from the same file the same way"
         );
+        // A drafter's input row, decoded on the device from the tied head.
+        assert!(gpu.weights[0].head.as_ref().unwrap().tied);
+        let on_device = read_f32(gpu.embedding_tensor(5).unwrap(), "embedding row").unwrap();
+        assert_matches_cpu(&c, &on_device, LOOSE, "the embedding row on the device");
     }
 
     /// The GPU drafter's logits match the CPU drafter's step by step, at
@@ -10840,8 +12125,8 @@ mod tests {
             let (c_hidden, g_hidden) = (c.hidden.unwrap(), g.hidden.unwrap());
             let c_tables = cpu.solo_tables().to_vec();
             let cpu = super::super::Model::Cpu(cpu);
-            let cpu_drafter = Drafter::open(&content, &cpu, 32).unwrap();
-            let gpu_drafter = GpuDrafter::open(&content, &gpu, 32).unwrap();
+            let cpu_drafter = Drafter::open(&content, &cpu, 32, &DraftVocab::Prefix).unwrap();
+            let gpu_drafter = GpuDrafter::open(&content, &gpu, 32, &DraftVocab::Prefix).unwrap();
 
             let mut c_logits = Vec::new();
             let c_tokens = cpu_drafter
@@ -10908,14 +12193,16 @@ mod tests {
         let (_, mut gpu) = load_both(&model, device);
         let (model_content, drafter_content) = (content_of(&model), content_of(&drafter));
 
-        let e = GpuDrafter::open(&model_content, &gpu, 32).err().unwrap();
+        let e = GpuDrafter::open(&model_content, &gpu, 32, &DraftVocab::Prefix)
+            .err()
+            .unwrap();
         assert!(e.to_string().contains("not a drafter"), "{e}");
         let e = GpuTransformer::load(&drafter_content, 32, device)
             .err()
             .unwrap();
         assert!(e.to_string().contains("drafter"), "{e}");
 
-        let net = GpuDrafter::open(&drafter_content, &gpu, 32).unwrap();
+        let net = GpuDrafter::open(&drafter_content, &gpu, 32, &DraftVocab::Prefix).unwrap();
         let mut pick = |_: &mut [f32]| Some(0u32);
         let hidden = vec![0.1f32; gpu.n_embd()];
         gpu.forward(&PROMPT[..5], 0, Want::None).unwrap();
@@ -11372,6 +12659,7 @@ mod tests {
                     state: StateSlot(st.seq),
                     want: st.want,
                     hidden: st.hidden,
+                    greedy: false,
                 })
                 .collect();
             let outs = m.forward(&Batch { rows, exact: false });
@@ -11561,6 +12849,7 @@ mod tests {
                 state: StateSlot(0),
                 want: Want::Last,
                 hidden: Hidden::None,
+                greedy: false,
             }],
             exact: false,
         };
@@ -11643,6 +12932,7 @@ mod tests {
                         state: StateSlot(st.seq),
                         want: st.want,
                         hidden: st.hidden,
+                        greedy: false,
                     })
                     .collect();
                 match stage.stage(&Batch { rows, exact: false }, carry.take()) {
@@ -11769,8 +13059,8 @@ mod tests {
     /// logits of the model on one GPU, through the carry of each stage
     /// (the residual stream, Gemma 4's per-layer inputs, the K/V rows of the
     /// shared layers, the hyper-connection streams): dense, windowed, MoE,
-    /// Gemma 4, delta-net, latent-attention and hyper-connection models.
-    /// (The Gemma 4 mixture of experts has no GPU engine to compare with.)
+    /// Gemma 4 (dense and mixture of experts), delta-net, latent-attention
+    /// and hyper-connection models.
     #[test]
     fn gpu_stages_match_single_device() {
         let Some(device) = test_device() else {
@@ -11786,6 +13076,13 @@ mod tests {
             &write_tiny_model_with(TinyOptions::default()),
             device,
             "gemma4",
+            (32, 1e-4),
+            input,
+        );
+        check_stages(
+            &write_gemma4_moe(&TinyGemma4Moe::default()),
+            device,
+            "gemma4 moe",
             (32, 1e-4),
             input,
         );

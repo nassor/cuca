@@ -49,6 +49,7 @@
 //! separate from the target's, so no tier is involved. The rings are
 //! `stages * window * head_dim` floats.
 
+use super::super::mtp::{DraftPick, Proposal};
 use std::sync::Arc;
 
 use crate::provider::local::gguf;
@@ -496,7 +497,7 @@ impl DsparkNet {
         first: u32,
         len: usize,
         k: usize,
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<Vec<u32>, CucaError> {
         self.draft_scored(target, first, len, k, pick)
             .map(|(drafts, _)| drafts)
@@ -514,7 +515,7 @@ impl DsparkNet {
         first: u32,
         len: usize,
         k: usize,
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<(Vec<u32>, Vec<f32>), CucaError> {
         let k = k.min(self.w.geo.block_size);
         if k == 0 || len == 0 || self.hi != len || self.lo >= self.hi {
@@ -567,7 +568,7 @@ impl DsparkNet {
                 dot(&self.w.conf[..d], &hidden[i * d..(i + 1) * d])
                     + dot(&self.w.conf[d..], &embed),
             );
-            let Some(token) = pick(row) else {
+            let Some(token) = pick.pick(Proposal::Logits(row)) else {
                 confidence.pop();
                 break;
             };

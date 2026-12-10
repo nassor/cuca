@@ -21,7 +21,12 @@
 //! host engine to float rounding, not bit for bit (other summation order).
 //!
 //! Before it, a decode step of the layer queued about twenty tensor
-//! operations, each a launch the host pays for; now it is one.
+//! operations, each a launch the host pays for; now it is one. A pass of
+//! several sequences of at most [`SCAN_ROWS`] rows each (a batched decode
+//! step, batched verification calls) is one launch for all of them too
+//! ([`delta_step_seqs`]): cube `(h, seq)`, a table of each sequence's first
+//! row and row count, the states and histories stacked in row order. Each
+//! sequence's result is the same bits as a launch of its own.
 //!
 //! A call of more than [`SCAN_ROWS`] rows (a prefill chunk) takes three
 //! launches instead, so that only the recurrence itself runs token after
@@ -54,7 +59,7 @@
 )]
 
 use burn::backend::fusion::custom::TensorSpec;
-use burn::backend::{backend_extension, tensor::FloatTensor};
+use burn::backend::{backend_extension, tensor::FloatTensor, tensor::IntTensor};
 use burn::cubecl::CubeDim;
 use burn::cubecl::prelude::*;
 use burn::tensor::Shape;
@@ -67,12 +72,15 @@ use super::gpu::f32_tensor;
 /// and 256 units per cube fit every backend this crate targets.
 pub(crate) const MAX_HEAD_DIM: usize = 256;
 
-/// The constants of one call: the tokens of the sequence and the layer's
+/// The constants of one call: the tokens of its sequences and the layer's
 /// shape.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DeltaCall {
-    /// Tokens of the sequence in this call.
+    /// Rows of the call, all its sequences'.
     pub(crate) tokens: usize,
+    /// Sequences of the call (see [`delta_step_seqs`]); 1 for
+    /// [`delta_step`].
+    pub(crate) seqs: usize,
     pub(crate) n_k_heads: usize,
     pub(crate) n_v_heads: usize,
     pub(crate) head_k_dim: usize,
@@ -124,8 +132,13 @@ fn sigmoid(x: f32) -> f32 {
     1.0f32 / (1.0f32 + (-x).exp())
 }
 
-/// One sequence, cube `h` = value head `h` (see the module docs). `mixed`
-/// `[t, conv_dim]` and `z` `[t, value_dim]` are read with their row strides
+/// Cube `(h, seq)` = value head `h` of sequence `seq` (see the module
+/// docs): with `multi`, sequence `seq` is the `seqs[2 seq + 1]` rows from
+/// row `seqs[2 seq]` of `mixed`, `z`, `ba` and `y`, and its history and
+/// state are the `seq`th of `conv_state`/`conv_out` and `s_in`/`s_out`
+/// (stacked along the first axis); else the one sequence is every row.
+/// A sequence's arithmetic is the same whatever sequences share the launch.
+/// `mixed` `[t, conv_dim]` and `z` `[t, value_dim]` are read with their row strides
 /// (`mixed_stride`, `z_stride`, `ba_stride`: they may be column ranges of
 /// one merged projection), `ba` is `[t, 2 * n_v]` (`beta` columns, then
 /// `alpha`), `conv_state` `[taps - 1, conv_dim]`, `conv_w` `[taps,
@@ -148,6 +161,7 @@ fn delta_step_kernel(
     a: &Tensor<f32>,
     dt_bias: &Tensor<f32>,
     norm: &Tensor<f32>,
+    seqs: &Tensor<u32>,
     y: &mut Tensor<f32>,
     s_out: &mut Tensor<f32>,
     conv_out: &mut Tensor<f32>,
@@ -166,27 +180,37 @@ fn delta_step_kernel(
     #[comptime] steps: usize,
     #[comptime] parts: usize,
     #[comptime] sigmoid_gate: bool,
+    #[comptime] multi: bool,
 ) {
     let rows = comptime![dk / parts];
     let h = CUBE_POS_X as usize;
+    let seq = CUBE_POS_Y as usize;
     let tid = UNIT_POS_X as usize;
     let u = tid % units;
     let part = tid / units;
     let lead = part == 0usize;
     let nkk = usize::cast_from(nk);
     let nvv = usize::cast_from(nv);
-    let tt = usize::cast_from(tokens);
+    let mut off = 0usize;
+    let mut tt = usize::cast_from(tokens);
+    if comptime![multi] {
+        off = usize::cast_from(seqs[2usize * seq]);
+        tt = usize::cast_from(seqs[2usize * seq + 1usize]);
+    }
     let cc = usize::cast_from(channels);
     let ms = usize::cast_from(mixed_stride);
     let zs = usize::cast_from(z_stride);
     let j = h % nkk;
     let kd = nkk * dk;
     let hist = taps - 1usize;
+    // The sequence's history and its rows of `mixed`.
+    let cs = seq * hist * cc;
+    let mo = off * ms;
     let zero = eps - eps;
     let c_q = j * dk + u;
     let c_k = kd + j * dk + u;
     let c_v = 2usize * kd + h * dv + u;
-    let s_base = h * dk * dv;
+    let s_base = (seq * nvv + h) * dk * dv;
     let r0 = part * rows;
     let mut red = Shared::<[f32]>::new_slice(2usize * units);
     let mut qk = Shared::<[f32]>::new_slice(2usize * dk);
@@ -214,23 +238,23 @@ fn delta_step_kernel(
                 let r = ti + kk;
                 if u < dk {
                     let xq = if r < hist {
-                        conv_state[r * cc + c_q]
+                        conv_state[cs + r * cc + c_q]
                     } else {
-                        mixed[(r - hist) * ms + c_q]
+                        mixed[mo + (r - hist) * ms + c_q]
                     };
                     let xk = if r < hist {
-                        conv_state[r * cc + c_k]
+                        conv_state[cs + r * cc + c_k]
                     } else {
-                        mixed[(r - hist) * ms + c_k]
+                        mixed[mo + (r - hist) * ms + c_k]
                     };
                     cq += conv_w[kk * cc + c_q] * xq;
                     ck += conv_w[kk * cc + c_k] * xk;
                 }
                 if u < dv {
                     let xv = if r < hist {
-                        conv_state[r * cc + c_v]
+                        conv_state[cs + r * cc + c_v]
                     } else {
-                        mixed[(r - hist) * ms + c_v]
+                        mixed[mo + (r - hist) * ms + c_v]
                     };
                     cv += conv_w[kk * cc + c_v] * xv;
                 }
@@ -273,7 +297,7 @@ fn delta_step_kernel(
         sync_cube();
 
         // beta and the decay of this head.
-        let row = ti * usize::cast_from(ba_stride);
+        let row = (off + ti) * usize::cast_from(ba_stride);
         let beta = sigmoid(ba[row + h]);
         let pre = ba[row + nvv + h] + dt_bias[h];
         let mut soft = pre;
@@ -344,12 +368,12 @@ fn delta_step_kernel(
         }
         let inv = 1.0f32 / (red[0] / f32::cast_from(dv) + eps).sqrt();
         if lead && u < dv {
-            let zz = z[ti * zs + h * dv + u];
+            let zz = z[(off + ti) * zs + h * dv + u];
             let mut gate = zz * sigmoid(zz);
             if sigmoid_gate {
                 gate = sigmoid(zz);
             }
-            y[ti * nvv * dv + h * dv + u] = o * inv * norm[u] * gate;
+            y[(off + ti) * nvv * dv + h * dv + u] = o * inv * norm[u] * gate;
         }
         sync_cube();
     }
@@ -367,25 +391,25 @@ fn delta_step_kernel(
             let p = tt + r;
             if h < nkk && u < dk {
                 let xq = if p < hist {
-                    conv_state[p * cc + c_q]
+                    conv_state[cs + p * cc + c_q]
                 } else {
-                    mixed[(p - hist) * ms + c_q]
+                    mixed[mo + (p - hist) * ms + c_q]
                 };
                 let xk = if p < hist {
-                    conv_state[p * cc + c_k]
+                    conv_state[cs + p * cc + c_k]
                 } else {
-                    mixed[(p - hist) * ms + c_k]
+                    mixed[mo + (p - hist) * ms + c_k]
                 };
-                conv_out[r * cc + c_q] = xq;
-                conv_out[r * cc + c_k] = xk;
+                conv_out[cs + r * cc + c_q] = xq;
+                conv_out[cs + r * cc + c_k] = xk;
             }
             if u < dv {
                 let xv = if p < hist {
-                    conv_state[p * cc + c_v]
+                    conv_state[cs + p * cc + c_v]
                 } else {
-                    mixed[(p - hist) * ms + c_v]
+                    mixed[mo + (p - hist) * ms + c_v]
                 };
-                conv_out[r * cc + c_v] = xv;
+                conv_out[cs + r * cc + c_v] = xv;
             }
         }
     }
@@ -393,7 +417,7 @@ fn delta_step_kernel(
 
 /// Calls of more rows than this take the three launches of a prefill
 /// ([`delta_prep_kernel`], [`delta_scan_kernel`], [`delta_out_kernel`]).
-const SCAN_ROWS: usize = 64;
+pub(crate) const SCAN_ROWS: usize = 64;
 
 /// State columns of a cube of [`delta_scan_kernel`].
 const SCAN_COLS: usize = 16;
@@ -757,6 +781,30 @@ pub trait DeltaKernels: burn::backend::Backend {
         norm: FloatTensor<Self>,
         call: DeltaCall,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    /// [`DeltaKernels::delta_step`] of `call.seqs` sequences at once, each
+    /// at most [`SCAN_ROWS`] rows: `seqs` holds each one's first row and
+    /// row count; the histories `[seqs * (taps - 1), conv_dim]` and states
+    /// `[seqs * n_v, dk, dv]` are stacked in the same order, and so are the
+    /// new ones.
+    #[fusion(meta = |mixed, _z, _ba, _conv_state, _conv_w, _s_in, _a, _dt_bias, _norm, _seqs, call| (
+        TensorSpec::new(Shape::new([call.tokens, call.value_dim()]), mixed.dtype),
+        TensorSpec::new(Shape::new([call.seqs * call.n_v_heads, call.head_k_dim, call.head_v_dim]), mixed.dtype),
+        TensorSpec::new(Shape::new([call.seqs * (call.conv_kernel - 1), call.conv_dim()]), mixed.dtype),
+    ))]
+    fn delta_step_seqs(
+        mixed: FloatTensor<Self>,
+        z: FloatTensor<Self>,
+        ba: FloatTensor<Self>,
+        conv_state: FloatTensor<Self>,
+        conv_w: FloatTensor<Self>,
+        s_in: FloatTensor<Self>,
+        a: FloatTensor<Self>,
+        dt_bias: FloatTensor<Self>,
+        norm: FloatTensor<Self>,
+        seqs: IntTensor<Self>,
+        call: DeltaCall,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
 }
 
 /// `x` as is when its rows are unit-stride (a column range of a wider
@@ -868,6 +916,8 @@ impl DeltaKernels for CubeBackend {
             );
             return (y, s_out, conv_out);
         }
+        // The one sequence reads no row table: `norm` stands in for it.
+        let seqs = norm.clone();
         delta_step_kernel::launch(
             &client,
             CubeCount::Static(call.n_v_heads as u32, 1, 1),
@@ -881,6 +931,7 @@ impl DeltaKernels for CubeBackend {
             a.into_tensor_arg(),
             dt_bias.into_tensor_arg(),
             norm.into_tensor_arg(),
+            seqs.into_tensor_arg(),
             y.clone().into_tensor_arg(),
             s_out.clone().into_tensor_arg(),
             conv_out.clone().into_tensor_arg(),
@@ -899,6 +950,78 @@ impl DeltaKernels for CubeBackend {
             units.trailing_zeros() as usize,
             parts,
             call.sigmoid_gate,
+            false,
+        );
+        (y, s_out, conv_out)
+    }
+
+    fn delta_step_seqs(
+        mixed: CubeTensor,
+        z: CubeTensor,
+        ba: CubeTensor,
+        conv_state: CubeTensor,
+        conv_w: CubeTensor,
+        s_in: CubeTensor,
+        a: CubeTensor,
+        dt_bias: CubeTensor,
+        norm: CubeTensor,
+        seqs: CubeTensor,
+        call: DeltaCall,
+    ) -> (CubeTensor, CubeTensor, CubeTensor) {
+        let (mixed, mixed_stride) = rows_of(mixed);
+        let (z, z_stride) = rows_of(z);
+        let (ba, ba_stride) = rows_of(ba);
+        let conv_state = into_contiguous(conv_state);
+        let conv_w = into_contiguous(conv_w);
+        let s_in = into_contiguous(s_in);
+        let a = into_contiguous(a);
+        let dt_bias = into_contiguous(dt_bias);
+        let norm = into_contiguous(norm);
+        let seqs = into_contiguous(seqs);
+        let (dk, dv) = (call.head_k_dim, call.head_v_dim);
+        let units = call.units();
+        let parts = call.parts();
+        let n = call.seqs;
+        let y = f32_tensor(&mixed, Shape::new([call.tokens, call.value_dim()]));
+        let s_out = f32_tensor(&mixed, Shape::new([n * call.n_v_heads, dk, dv]));
+        let conv_out = f32_tensor(
+            &mixed,
+            Shape::new([n * (call.conv_kernel - 1), call.conv_dim()]),
+        );
+        let client = mixed.client.clone();
+        delta_step_kernel::launch(
+            &client,
+            CubeCount::Static(call.n_v_heads as u32, n as u32, 1),
+            CubeDim::new_1d((units * parts) as u32),
+            mixed.into_tensor_arg(),
+            z.into_tensor_arg(),
+            ba.into_tensor_arg(),
+            conv_state.into_tensor_arg(),
+            conv_w.into_tensor_arg(),
+            s_in.into_tensor_arg(),
+            a.into_tensor_arg(),
+            dt_bias.into_tensor_arg(),
+            norm.into_tensor_arg(),
+            seqs.into_tensor_arg(),
+            y.clone().into_tensor_arg(),
+            s_out.clone().into_tensor_arg(),
+            conv_out.clone().into_tensor_arg(),
+            call.tokens as u32,
+            call.conv_dim() as u32,
+            mixed_stride as u32,
+            z_stride as u32,
+            ba_stride as u32,
+            call.n_k_heads as u32,
+            call.n_v_heads as u32,
+            call.eps,
+            dk,
+            dv,
+            call.conv_kernel,
+            units,
+            units.trailing_zeros() as usize,
+            parts,
+            call.sigmoid_gate,
+            true,
         );
         (y, s_out, conv_out)
     }
@@ -907,7 +1030,7 @@ impl DeltaKernels for CubeBackend {
 // ---------------------------------------------------------- tensor wrapper
 
 use burn::backend::Dispatch;
-use burn::tensor::Tensor as BTensor;
+use burn::tensor::{Int, Tensor as BTensor};
 
 /// [`DeltaKernels::delta_step`] on tensors: `mixed` `[t, conv_dim]`, `z` `[t,
 /// value_dim]`, `ba` `[t, 2 n_v]`, `conv_state` `[taps - 1, conv_dim]`,
@@ -959,6 +1082,59 @@ pub(crate) fn delta_step(
     )
 }
 
+/// [`DeltaKernels::delta_step_seqs`] on tensors: `seqs` `[2 * call.seqs]`
+/// holds each sequence's first row among the rows of `mixed`, `z`, `ba`
+/// and its row count (at most [`SCAN_ROWS`]); `conv_state` `[call.seqs *
+/// (taps - 1), conv_dim]` and `s_in` `[call.seqs * n_v, dk, dv]` stack the
+/// sequences' histories and states in that order. Returns the outputs of
+/// every row, the new states and the new histories, stacked the same way;
+/// each sequence's are [`delta_step`]'s of its rows alone, bit for bit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the step's inputs and weights are independent tensors"
+)]
+pub(crate) fn delta_step_seqs(
+    mixed: BTensor<2>,
+    z: BTensor<2>,
+    ba: BTensor<2>,
+    conv_state: BTensor<2>,
+    conv_w: BTensor<2>,
+    s_in: BTensor<3>,
+    a: BTensor<1>,
+    dt_bias: BTensor<1>,
+    norm: BTensor<1>,
+    seqs: BTensor<1, Int>,
+    call: DeltaCall,
+) -> (BTensor<2>, BTensor<3>, BTensor<2>) {
+    assert!(
+        call.head_k_dim <= MAX_HEAD_DIM && call.head_v_dim <= MAX_HEAD_DIM,
+        "head dims {} and {} (at most {MAX_HEAD_DIM})",
+        call.head_k_dim,
+        call.head_v_dim
+    );
+    assert!(call.n_v_heads <= 65535 && call.conv_kernel >= 1 && call.seqs <= 65535);
+    assert_eq!(seqs.dims(), [2 * call.seqs], "seqs");
+    assert_eq!(mixed.dims(), [call.tokens, call.conv_dim()], "mixed");
+    let (y, s, conv) = <Dispatch as DeltaKernels>::delta_step_seqs(
+        mixed.into_dispatch(),
+        z.into_dispatch(),
+        ba.into_dispatch(),
+        conv_state.into_dispatch(),
+        conv_w.into_dispatch(),
+        s_in.into_dispatch(),
+        a.into_dispatch(),
+        dt_bias.into_dispatch(),
+        norm.into_dispatch(),
+        seqs.into_dispatch(),
+        call,
+    );
+    (
+        BTensor::from_dispatch(y),
+        BTensor::from_dispatch(s),
+        BTensor::from_dispatch(conv),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use burn::tensor::{Tensor, TensorData};
@@ -990,6 +1166,7 @@ mod tests {
         };
         let call = |tokens| DeltaCall {
             tokens,
+            seqs: 1,
             n_k_heads: 2,
             n_v_heads: 4,
             head_k_dim: 128,
@@ -1070,5 +1247,117 @@ mod tests {
             read_f32(conv.reshape([3 * cd]), "conv").unwrap(),
             "history"
         );
+    }
+
+    /// Several sequences in one launch get, each, what a launch of its rows
+    /// alone gets, bit for bit: outputs, state and history.
+    #[test]
+    fn sequences_in_one_launch_match_each_alone() {
+        let Some(device) = kernel_test_device() else {
+            return;
+        };
+        let lens = [1usize, 3, 5, 2];
+        let total: usize = lens.iter().sum();
+        let (nk, nv, dk, dv, taps) = (2usize, 4usize, 64usize, 64usize, 4usize);
+        let call = |tokens, seqs| DeltaCall {
+            tokens,
+            seqs,
+            n_k_heads: nk,
+            n_v_heads: nv,
+            head_k_dim: dk,
+            head_v_dim: dv,
+            conv_kernel: taps,
+            eps: 1e-6,
+            sigmoid_gate: false,
+        };
+        let c = call(total, lens.len());
+        let (cd, vd, hist) = (c.conv_dim(), c.value_dim(), taps - 1);
+        let tensor2 = |v: Vec<f32>, shape: [usize; 2]| {
+            Tensor::<2>::from_data(TensorData::new(v, shape), &device)
+        };
+        let tensor1 = |v: Vec<f32>| {
+            let n = v.len();
+            Tensor::<1>::from_data(TensorData::new(v, [n]), &device)
+        };
+        let mixed = values(total * cd, 1, 1.0);
+        let z = values(total * vd, 2, 1.0);
+        let ba = values(total * 2 * nv, 3, 2.0);
+        let convs = values(lens.len() * hist * cd, 4, 1.0);
+        let states = values(lens.len() * nv * dk * dv, 6, 0.1);
+        let conv_w = tensor2(values(taps * cd, 5, 0.5), [taps, cd]);
+        let a = tensor1(values(nv, 7, 0.5).iter().map(|v| -v.abs() - 0.1).collect());
+        let dt_bias = tensor1(values(nv, 8, 0.5));
+        let norm = tensor1(values(dv, 9, 1.0));
+        let mut table = Vec::new();
+        let mut off = 0;
+        for &n in &lens {
+            table.extend([off as i32, n as i32]);
+            off += n;
+        }
+        let n_seqs = lens.len();
+        let (y, s, conv) = delta_step_seqs(
+            tensor2(mixed.clone(), [total, cd]),
+            tensor2(z.clone(), [total, vd]),
+            tensor2(ba.clone(), [total, 2 * nv]),
+            tensor2(convs.clone(), [n_seqs * hist, cd]),
+            conv_w.clone(),
+            Tensor::<3>::from_data(
+                TensorData::new(states.clone(), [n_seqs * nv, dk, dv]),
+                &device,
+            ),
+            a.clone(),
+            dt_bias.clone(),
+            norm.clone(),
+            Tensor::<1, Int>::from_data(TensorData::new(table, [2 * n_seqs]), &device),
+            c,
+        );
+        let y = read_f32(y, "y").unwrap();
+        let s = read_f32(s.reshape([n_seqs * nv * dk * dv]), "s").unwrap();
+        let conv = read_f32(conv.reshape([n_seqs * hist * cd]), "conv").unwrap();
+        let mut off = 0;
+        for (i, &n) in lens.iter().enumerate() {
+            let rows = off..off + n;
+            let (y1, s1, conv1) = delta_step(
+                tensor2(mixed[rows.start * cd..rows.end * cd].to_vec(), [n, cd]),
+                tensor2(z[rows.start * vd..rows.end * vd].to_vec(), [n, vd]),
+                tensor2(
+                    ba[rows.start * 2 * nv..rows.end * 2 * nv].to_vec(),
+                    [n, 2 * nv],
+                ),
+                tensor2(
+                    convs[i * hist * cd..(i + 1) * hist * cd].to_vec(),
+                    [hist, cd],
+                ),
+                conv_w.clone(),
+                Tensor::<3>::from_data(
+                    TensorData::new(
+                        states[i * nv * dk * dv..(i + 1) * nv * dk * dv].to_vec(),
+                        [nv, dk, dv],
+                    ),
+                    &device,
+                ),
+                a.clone(),
+                dt_bias.clone(),
+                norm.clone(),
+                call(n, 1),
+            );
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&read_f32(y1, "y").unwrap()),
+                bits(&y[rows.start * vd..rows.end * vd]),
+                "outputs of sequence {i}"
+            );
+            assert_eq!(
+                bits(&read_f32(s1.reshape([nv * dk * dv]), "s").unwrap()),
+                bits(&s[i * nv * dk * dv..(i + 1) * nv * dk * dv]),
+                "state of sequence {i}"
+            );
+            assert_eq!(
+                bits(&read_f32(conv1.reshape([hist * cd]), "conv").unwrap()),
+                bits(&conv[i * hist * cd..(i + 1) * hist * cd]),
+                "history of sequence {i}"
+            );
+            off += n;
+        }
     }
 }

@@ -359,6 +359,7 @@ fn batched_rows_equal_solo_rows(spec: &TinyDeepseek41) {
                     state: StateSlot(i),
                     want: Want::All,
                     hidden: Hidden::PostNormAll,
+                    greedy: false,
                 })
                 .collect(),
             exact: true,
@@ -413,6 +414,7 @@ fn a_prefix_found_in_the_store_equals_a_cold_prefill(spec: &TinyDeepseek41) {
                 state: StateSlot(0),
                 want: Want::None,
                 hidden: Hidden::None,
+                greedy: false,
             }],
             exact: true,
         };
@@ -440,6 +442,7 @@ fn a_prefix_found_in_the_store_equals_a_cold_prefill(spec: &TinyDeepseek41) {
             state: StateSlot(1),
             want: Want::All,
             hidden: Hidden::None,
+            greedy: false,
         }],
         exact: true,
     };

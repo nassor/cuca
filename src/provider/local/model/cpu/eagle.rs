@@ -61,6 +61,7 @@
 //! default), kept quantized as in the file; the K/V cache is allocated for
 //! `context_length` positions.
 
+use super::super::mtp::{DraftPick, Proposal};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -361,7 +362,7 @@ impl Transformer {
         first: u32,
         len: usize,
         k: usize,
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<Vec<u32>, CucaError> {
         if len == 0 || hidden.len() != self.hp.n_embd {
             return Err(err(
@@ -373,11 +374,17 @@ impl Transformer {
         let mut hidden = Cow::Borrowed(hidden);
         let mut token = first;
         for step in 0..k {
+            // A draft the engine would drop whatever it is is not run.
+            if step > 0 && !pick.more() {
+                break;
+            }
             let emb = self.embedding_rows(&[token])?;
             let (mut logits, next_hidden) = self
                 .eagle_step(head, emb, &hidden, slot + step, len - 1 + step)
                 .map_err(candle_err)?;
-            let Some(next) = pick(&mut logits) else { break };
+            let Some(next) = pick.pick(Proposal::Logits(&mut logits)) else {
+                break;
+            };
             token = next;
             drafts.push(token);
             hidden = Cow::Owned(next_hidden);
@@ -413,7 +420,7 @@ impl Transformer {
 /// on this model's RoPE tables, query scaling, norm epsilon and
 /// activation, and its input is this model's hidden state and embedding,
 /// so each of those must be the same.
-fn check_compat(
+pub(crate) fn check_compat(
     target: &Hparams,
     model_vocab: usize,
     hp: &Hparams,

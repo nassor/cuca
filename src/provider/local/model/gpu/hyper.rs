@@ -5,9 +5,14 @@
 //! The residual stream is one `[t, S * D]` device tensor. Per layer:
 //!
 //! - [`hc_kernel`] computes the mixing coefficients of a stream (one cube per
-//!   token), the collapse before a sub-block and the expansion after it;
+//!   token), the collapse before a sub-block with the sub-block's RMS norm
+//!   in the same launch ([`hc_kernel::hc_collapse_norm`]) and the expansion
+//!   after it;
 //! - the attention projections are the engine's [`linear`] over the
-//!   quantized weights; [`csa_kernel`] rotates the tail of every head, writes
+//!   quantized weights, those of the normed input (`q_a`, `kv`, the
+//!   compressor's `kv` and gate, the indexer's projection) stacked into one
+//!   weight (`GCsa::h_proj`, a part per dtype) and split with views;
+//!   [`csa_kernel`] rotates the tail of every head, writes
 //!   the new window rows and the compressed rows into the paged pools and
 //!   attends over the window and the picked compressed rows with the sink;
 //!   [`topk_kernel`] scores the indexer and picks the rows;
@@ -47,10 +52,15 @@ use crate::error::CucaError;
 
 /// The attention weights of one layer.
 pub(super) struct GCsa {
-    q_a: Weight,
+    /// Every projection of the layer's normed input stacked, `[q_a | kv |
+    /// compressor kv | compressor gate | indexer weights]` (the last three
+    /// when the layer has them): one matrix-vector launch per step (one
+    /// part, or a part per tensor of another dtype).
+    h_proj: Weight,
+    /// Where each projection's columns start in [`GCsa::h_proj`]'s output.
+    at: HProj,
     q_a_norm: Tensor<1>,
     q_b: Weight,
-    kv: Weight,
     kv_norm: Tensor<1>,
     /// One `[rank, heads * head_dim / groups]` projection per output group.
     out_a: Vec<Weight>,
@@ -60,9 +70,25 @@ pub(super) struct GCsa {
     indexer: Option<GIndexer>,
 }
 
+/// The columns of a [`GCsa::h_proj`] output: the start of each projection
+/// and its width.
+#[derive(Clone, Copy)]
+struct HProj {
+    q_a: (usize, usize),
+    kv: (usize, usize),
+    comp_kv: Option<(usize, usize)>,
+    comp_gate: Option<(usize, usize)>,
+    ix_proj: Option<(usize, usize)>,
+}
+
+/// Columns `cols` of the rows `y`.
+fn cols(y: &Tensor<2>, (at, n): (usize, usize)) -> Tensor<2> {
+    y.clone().narrow(1, at, n)
+}
+
 struct GCompressor {
-    kv: Weight,
-    gate: Option<Weight>,
+    /// Whether the compressor scores its rows ([`HProj::comp_gate`]).
+    gated: bool,
     norm: Tensor<1>,
     index_key: Weight,
     index_norm: Tensor<1>,
@@ -70,7 +96,6 @@ struct GCompressor {
 
 struct GIndexer {
     q_b: Weight,
-    proj: Weight,
 }
 
 /// One hyper-connection site: the mixing weights, offsets and scales.
@@ -230,14 +255,45 @@ pub(super) fn load_csa(
         )));
     }
     let ix = &g.indexer;
+    // Every projection of the normed input, in one weight.
+    let mut parts: Vec<(String, usize)> =
+        vec![(blk(name::ATTN_Q_A), g.q_lora), (blk(name::ATTN_KV), hd)];
+    let mut at = HProj {
+        q_a: (0, g.q_lora),
+        kv: (g.q_lora, hd),
+        comp_kv: None,
+        comp_gate: None,
+        ix_proj: None,
+    };
+    let mut width = g.q_lora + hd;
+    let mut push = |parts: &mut Vec<(String, usize)>, name: String, rows: usize| {
+        parts.push((name, rows));
+        width += rows;
+        (width - rows, rows)
+    };
+    if let Some(c) = spec.csa.filter(|c| c.owns_kv) {
+        at.comp_kv = Some(push(&mut parts, blk(name::ATTN_COMPRESSOR_KV), hd));
+        if c.ratio > 1 {
+            at.comp_gate = Some(push(&mut parts, blk(name::ATTN_COMPRESSOR_GATE), hd));
+        }
+    }
+    if spec.csa.is_some_and(|c| c.scores) {
+        at.ix_proj = Some(push(&mut parts, blk(name::INDEXER_PROJ), ix.heads));
+    }
+    let named: Vec<(&str, usize)> = parts.iter().map(|(n, r)| (n.as_str(), *r)).collect();
+    let h_proj = match reader.stacked(&named, d)? {
+        Some(w) => w,
+        None => {
+            let mut all = Vec::new();
+            for (n, rows) in &parts {
+                all.extend(reader.matrix(n, *rows, d)?.parts);
+            }
+            Weight { parts: all }
+        }
+    };
     let compressor = match spec.csa.filter(|c| c.owns_kv) {
         Some(c) => Some(GCompressor {
-            kv: reader.matrix(&blk(name::ATTN_COMPRESSOR_KV), hd, d)?,
-            gate: if c.ratio > 1 {
-                Some(reader.matrix(&blk(name::ATTN_COMPRESSOR_GATE), hd, d)?)
-            } else {
-                None
-            },
+            gated: c.ratio > 1,
             norm: reader.vector(&blk(name::ATTN_COMPRESSOR_NORM), hd)?,
             index_key: reader.matrix(&blk(name::INDEXER_ATTN_K), ix.dim, hd)?,
             index_norm: reader.vector(&blk(name::INDEXER_K_NORM), ix.dim)?,
@@ -247,7 +303,6 @@ pub(super) fn load_csa(
     let indexer = match spec.csa.filter(|c| c.scores) {
         Some(_) => Some(GIndexer {
             q_b: reader.matrix(&blk(name::INDEXER_ATTN_Q_B), ix.heads * ix.dim, g.q_lora)?,
-            proj: reader.matrix(&blk(name::INDEXER_PROJ), ix.heads, d)?,
         }),
         None => None,
     };
@@ -264,10 +319,10 @@ pub(super) fn load_csa(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(GCsa {
-        q_a: reader.matrix(&blk(name::ATTN_Q_A), g.q_lora, d)?,
+        h_proj,
+        at,
         q_a_norm: reader.vector(&blk(name::ATTN_Q_A_NORM), g.q_lora)?,
         q_b: reader.matrix(&blk(name::ATTN_Q_B), nh * hd, g.q_lora)?,
-        kv: reader.matrix(&blk(name::ATTN_KV), hd, d)?,
         kv_norm: reader.vector(&blk(name::ATTN_KV_A_NORM), hd)?,
         out_a,
         out_b: reader.matrix(&blk(name::ATTN_OUTPUT_B), d, rows)?,
@@ -920,7 +975,6 @@ impl Weights {
             return Err(err(format!("layer {il} has no hyper-connection weights")));
         };
         let shape = hc_shape(hp, hy);
-        let eps = hp.eps;
         if let (Some(eng), Some(es)) = (&hc.engram, hp.engram.as_ref()) {
             let ids = pass.engram[eng.ordinal]
                 .as_deref()
@@ -936,8 +990,7 @@ impl Weights {
             hc.attn.scale.clone(),
             &shape,
         );
-        let x = hc_kernel::hc_collapse(stream.clone(), pre, &shape);
-        let h = rms(x, Some(&hc.attn_norm), eps);
+        let h = hc_kernel::hc_collapse_norm(stream.clone(), pre, hc.attn_norm.clone(), &shape);
         let y = self.csa_attention(il, cw, h, pass, state, shared)?;
         let next = hc_kernel::hc_expand(y, stream, attn_c.clone(), &shape);
 
@@ -948,8 +1001,7 @@ impl Weights {
             hc.ffn.scale.clone(),
             &shape,
         );
-        let x = hc_kernel::hc_collapse(next.clone(), attn_c, &shape);
-        let f = rms(x, Some(&hc.ffn_norm), eps);
+        let f = hc_kernel::hc_collapse_norm(next.clone(), attn_c, hc.ffn_norm.clone(), &shape);
         let f = lw.ffn.forward(f, hp.act(), &self.device)?;
         Ok((hc_kernel::hc_expand(f, next, ffn_c.clone(), &shape), ffn_c))
     }
@@ -1081,7 +1133,8 @@ impl Weights {
         let qdq = hy.qdq;
 
         // Queries and the window key/value row of every token.
-        let qn = rms(linear(h.clone(), &cw.q_a), Some(&cw.q_a_norm), eps);
+        let y = linear(h, &cw.h_proj);
+        let qn = rms(cols(&y, cw.at.q_a), Some(&cw.q_a_norm), eps);
         let q = linear(qn.clone(), &cw.q_b);
         let q = csa_kernel::rope_tail(
             q,
@@ -1092,7 +1145,7 @@ impl Weights {
             rot,
             false,
         );
-        let kv = rms(linear(h.clone(), &cw.kv), Some(&cw.kv_norm), eps);
+        let kv = rms(cols(&y, cw.at.kv), Some(&cw.kv_norm), eps);
         let mut kv = csa_kernel::rope_tail(
             kv,
             &rope.cos,
@@ -1112,11 +1165,15 @@ impl Weights {
         state.window[il] = Some(window);
 
         if let (Some(csa), Some(comp)) = (spec.csa, &cw.compressor) {
-            self.compress(il, &csa, comp, h.clone(), pass, state)?;
+            self.compress(il, &csa, comp, &y, cw.at, pass, state)?;
         }
         if let Some(csa) = spec.csa {
             if let Some(ix) = &cw.indexer {
-                self.index(il, &csa, ix, h, qn, pass, state, shared)?;
+                let wts =
+                    cw.at.ix_proj.map(|c| cols(&y, c)).ok_or_else(|| {
+                        err(format!("layer {il}: an indexer without its weights"))
+                    })?;
+                self.index(il, &csa, ix, wts, qn, pass, state, shared)?;
             } else if shared.picks.is_none() {
                 return Err(err(format!(
                     "layer {il} reuses the indexer's picks but no layer computed them"
@@ -1188,12 +1245,14 @@ impl Weights {
     /// The compressed rows the tokens of this call complete: pool them,
     /// derive the index keys, simulate the quantization and write them into
     /// the sequences' compressed blocks.
+    #[expect(clippy::too_many_arguments, reason = "the pass's independent inputs")]
     fn compress(
         &self,
         il: usize,
         csa: &CsaSpec,
         comp: &GCompressor,
-        h: Tensor<2>,
+        y: &Tensor<2>,
+        at: HProj,
         pass: &HyperPass,
         state: &mut HyperState,
     ) -> Result<(), CucaError> {
@@ -1214,9 +1273,14 @@ impl Weights {
         let plan = pass.cmp[group]
             .as_ref()
             .ok_or_else(|| err("no compressed plan"))?;
-        let kv = linear(h.clone(), &comp.kv);
-        let latent = if let (Some(gate), Some(k)) = (&comp.gate, hy.owners[il]) {
-            let score = linear(h, gate);
+        let kv = cols(
+            y,
+            at.comp_kv
+                .ok_or_else(|| err(format!("layer {il}: a compressor without its weights")))?,
+        );
+        let latent = if let (true, Some(gate), Some(k)) = (comp.gated, at.comp_gate, hy.owners[il])
+        {
+            let score = cols(y, gate);
             // The rows of the call, for the next call and rollbacks.
             let both = Tensor::cat(vec![kv.clone(), score.clone()], 1);
             for &(first, rows, slot) in &pass.seqs {
@@ -1308,7 +1372,7 @@ impl Weights {
         il: usize,
         csa: &CsaSpec,
         ix: &GIndexer,
-        h: Tensor<2>,
+        wts: Tensor<2>,
         qn: Tensor<2>,
         pass: &HyperPass,
         state: &HyperState,
@@ -1340,7 +1404,7 @@ impl Weights {
             iq = qdq_kernel::qdq_fp4_e8m0(iq, 32);
         }
         let k = (idx.dim as f64).powf(-0.5) * (idx.heads as f64).powf(-0.5);
-        let wts = linear(h, &ix.proj).mul_scalar(k);
+        let wts = wts.mul_scalar(k);
         let group = pass_group(pass, il)?;
         let plan = pass.cmp[group]
             .as_ref()

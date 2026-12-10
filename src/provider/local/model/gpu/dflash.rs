@@ -1,7 +1,8 @@
-//! The DFlash 2 block drafter on the GPU ([`GpuDflash`]): the arithmetic of
+//! The DFlash block drafters on the GPU ([`GpuDflash`]): the arithmetic of
 //! the CPU drafter ([`DflashNet`], see [`dflash2`](super::super::dflash2) for
-//! the convolutions and the selector) on the engine's own kernels, for a
-//! target that runs whole on this device.
+//! DFlash 2's convolutions and selector) on the engine's own kernels, for a
+//! target that runs whole on this device. Plain DFlash and DFlash 2 run here;
+//! the DSpine drafter runs on the CPU only.
 //!
 //! # Context ring
 //!
@@ -18,30 +19,40 @@
 //!
 //! # A draft
 //!
-//! [`GpuTransformer::dflash_draft`] runs one block of `block_size` rows
-//! whatever the number of drafts wanted (one shape, one set of compiled
-//! kernels; a causal block's rows past the drafts change none before them):
-//! the pending token's embedding, then the mask token's (kept on the
-//! device). A layer is a handful of launches: the norms, the convolutions and
-//! the MLP's gate ([`dflash_kernel`](super::super::dflash_kernel)), the
-//! stacked projections, [`paged_kernel::attn_prep`], which also writes the
-//! block's K/V into the ring past the held positions, and the paged decode
-//! kernel, every row reading its window and the block rows up to itself
-//! through a block table built on the host. The draft rows' final norm goes
-//! through the rows [`DraftScorer`] ranks; the best `top_k` of each row are
-//! selected on the device ([`select_topk`]) and read back with their logits
-//! and the selector rows in one transfer, and the selector walks them on the
-//! host. The GPU drafter runs causal drafters only (DFlash 2 is).
+//! [`GpuTransformer::dflash_draft`] runs one block: the pending token's
+//! embedding, then the mask token's (kept on the device). A DFlash 2 block
+//! has `block_size` rows whatever the number of drafts wanted (one shape,
+//! one set of compiled kernels; its causal rows past the drafts change none
+//! before them); a plain DFlash block has `1 + k` rows for `k` drafts, as on
+//! the CPU, since its rows may attend both ways. A layer is a handful of
+//! launches: the norms, DFlash 2's convolutions and the MLP's gate
+//! ([`dflash_kernel`](super::super::dflash_kernel)), the stacked projections,
+//! [`paged_kernel::attn_prep`], which also writes the block's K/V into the
+//! ring past the held positions, and the paged decode kernel, every row
+//! reading through a block table built on the host the one contiguous range
+//! of positions its layer lets it see: its window and the block rows up to
+//! itself on a causal layer (`dflash.block_causal`, or a sliding layer with
+//! `dflash.swa_causal`), its window both ways and the block rows within it
+//! otherwise.
+//!
+//! The draft rows' final norm goes through the target's LM head. A DFlash 2
+//! drafter scores the rows [`DraftScorer`] ranks; the best `top_k` of each
+//! row are selected on the device ([`select_topk`]) and read back with their
+//! logits and the selector rows in one transfer, and the selector walks them
+//! on the host. A plain DFlash drafter ranks the whole vocabulary, as on the
+//! CPU: the `k` rows of logits are read back in one transfer and handed to
+//! `pick` in turn.
 //!
 //! # Memory
 //!
-//! The drafter's weights in the file's types (Qwen4's: about 285 MB at
-//! `Q8_0` for its five layers, `fc` and the selector's projection), the draft
-//! rows [`DraftScorer`] holds, and the selector's codebooks in host memory
-//! (two `[vocab, rank]` tables, 135 MB at `Q8_0`). Per fork (one per state
-//! slot): the ring, `2 * 4 * layers * n_kv_head * head_dim * cap` bytes (21
-//! MB for Qwen4's drafter), and for a list its context rows.
+//! The drafter's weights in the file's types (Qwen4's DFlash 2: about 285 MB
+//! at `Q8_0` for its five layers, `fc` and the selector's projection), the
+//! draft rows [`DraftScorer`] holds, and a DFlash 2 selector's codebooks in
+//! host memory (two `[vocab, rank]` tables, 135 MB at `Q8_0`). Per fork (one
+//! per state slot): the ring, `2 * 4 * layers * n_kv_head * head_dim * cap`
+//! bytes (21 MB for Qwen4's drafter), and for a list its context rows.
 
+use super::super::mtp::{DraftPick, Proposal};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use burn::tensor::{Int, Tensor, TensorData};
@@ -52,7 +63,7 @@ use super::super::dflash_kernel as dk;
 use super::super::dflash2::{SELECTOR_PROJ, Selector, SelectorInputs, conv_base_name, conv_name};
 use super::super::layout::name;
 use super::super::paged::BLOCK_SIZE;
-use super::super::paged_kernel::{self, AttnPrep, PagedCall};
+use super::super::paged_kernel::{self, AttnPrep, PagedCall, PrepExtras, PrepInputs};
 use super::super::rope::{RopeKind, RopeSpec};
 use super::super::topk_kernel::select_topk;
 use super::draft_rows::{DraftScorer, DraftState};
@@ -68,7 +79,7 @@ use super::super::cpu::{Hidden, dflash::DflashNet};
 /// for [`paged_kernel::decode`].
 type BlockTables = (Tensor<2, Int>, Tensor<1, Int>);
 
-/// One two-tap grouped dynamic convolution of a layer.
+/// One two-tap grouped dynamic convolution of a DFlash 2 layer.
 struct Conv {
     /// `[4 * groups, n_embd]`.
     proj: Weight,
@@ -90,11 +101,23 @@ struct Layer {
     gate_up: Weight,
     down: Weight,
     window: Option<usize>,
-    /// Around the attention, then around the MLP.
-    conv: [Conv; 2],
+    /// Whether the block rows attend causally (`j <= i`).
+    causal: bool,
+    /// DFlash 2: around the attention, then around the MLP.
+    conv: Option<[Conv; 2]>,
 }
 
-/// The weights of a GPU DFlash 2 drafter, shared by every fork of it.
+/// What a DFlash 2 drafter adds to a plain one past its layers: the
+/// candidate selector.
+struct Select {
+    proj: Weight,
+    selector: Selector,
+    top_k: usize,
+    /// Token ids the target never emits (never a candidate), sorted.
+    suppressed: Vec<u32>,
+}
+
+/// The weights of a GPU DFlash drafter, shared by every fork of it.
 struct Weights {
     geo: Geometry,
     layers_set: LayerSet,
@@ -104,16 +127,14 @@ struct Weights {
     enc_norm: Tensor<1>,
     out_norm: Tensor<1>,
     layers: Vec<Layer>,
+    /// DFlash 2's convolution groups.
     conv_group: usize,
-    sel_proj: Weight,
-    selector: Selector,
-    top_k: usize,
+    /// DFlash 2 only.
+    select: Option<Select>,
     scorer: DraftScorer,
     /// The mask token's embedding, the block's rows after the first:
     /// `[block_size - 1, n_embd]`.
     mask_rows: Tensor<2>,
-    /// Token ids the target never emits (never a candidate), sorted.
-    suppressed: Vec<u32>,
     rope: RopeSpec,
     /// RoPE cos and sin, `half` values per position up to the context
     /// length plus a block (the CPU drafter's tables).
@@ -129,14 +150,14 @@ struct Weights {
 /// head_dim]`.
 type Ring = (Tensor<4>, Tensor<4>);
 
-/// What one sequence's drafts rank, and the vocabulary-wide row the
-/// selector hands to `pick` (`-inf` between steps).
+/// What one sequence's drafts rank, and the vocabulary-wide row a DFlash 2
+/// selector hands to `pick` (`-inf` between steps; empty for plain DFlash).
 struct Ranking {
     draft: DraftState,
     buf: Vec<f32>,
 }
 
-/// A DFlash 2 drafter on the GPU and its context ring; see the [module
+/// A DFlash drafter on the GPU and its context ring; see the [module
 /// docs](self).
 pub(crate) struct GpuDflash {
     w: Arc<Weights>,
@@ -200,13 +221,17 @@ impl GpuDflash {
         let rings = (0..w.layers.len())
             .map(|_| Some((pool(), pool())))
             .collect();
+        let buf = match w.select {
+            Some(_) => vec![f32::NEG_INFINITY; w.vocab],
+            None => Vec::new(),
+        };
         Self {
             rings: Mutex::new(rings),
             lo: 0,
             hi: 0,
             ranking: Mutex::new(Ranking {
                 draft: w.scorer.state(),
-                buf: vec![f32::NEG_INFINITY; w.vocab],
+                buf,
             }),
             w,
         }
@@ -258,21 +283,27 @@ impl Weights {
             n_kv: g.n_kv_head,
             d,
             q_stride: d,
+            q_at: 0,
             k_at: g.n_head * d,
             v_at: (g.n_head + g.n_kv_head) * d,
             eps: g.eps,
-            q_norm: true,
-            k_norm: true,
-            rotate: true,
+            full_norm: false,
+            v_norm: false,
             n_dims: self.rope.n_dims,
             neox: true,
         };
         let (q, k, v) = paged_kernel::attn_prep(
-            y,
-            l.q_norm.clone(),
-            l.k_norm.clone(),
-            rope_rows.cos.clone(),
-            rope_rows.sin.clone(),
+            PrepInputs {
+                q: y.clone(),
+                k: y.clone(),
+                v: y,
+            },
+            PrepExtras {
+                q_norm: Some(l.q_norm.clone()),
+                k_norm: Some(l.k_norm.clone()),
+                rope: Some((rope_rows.cos.clone(), rope_rows.sin.clone())),
+                ..PrepExtras::default()
+            },
             ring.0,
             ring.1,
             dest,
@@ -283,22 +314,32 @@ impl Weights {
 
     /// The block tables `[rows, blocks]` and ranges `[rows * 2]` of a block
     /// of `rows` rows at positions `len..` in a layer of window `window`, the
-    /// ring holding `lo..len` and the block's own rows: row `i` reads the
-    /// positions from `max(lo, len + i - window + 1)` to itself, through the
-    /// ring's blocks from the one that holds the first.
+    /// ring holding `lo..len` and the block's own rows. On a `causal` layer
+    /// row `i` (position `q = len + i`) reads the positions from `max(lo, q -
+    /// window + 1)` to itself; otherwise those from `max(lo, q - window)` to
+    /// `min(q + window, len + rows - 1)` (the whole block and context without
+    /// a window). Each range is read through the ring's blocks from the one
+    /// that holds its first position.
     fn block_tables(
         &self,
         lo: usize,
         len: usize,
         rows: usize,
         window: Option<usize>,
+        causal: bool,
         device: &burn::tensor::Device,
     ) -> BlockTables {
         let spans: Vec<(usize, usize)> = (0..rows)
             .map(|i| {
                 let q = len + i;
-                let from = window.map_or(lo, |w| lo.max((q + 1).saturating_sub(w)));
-                (from, q + 1)
+                if causal {
+                    let from = window.map_or(lo, |w| lo.max((q + 1).saturating_sub(w)));
+                    (from, q + 1)
+                } else {
+                    let from = window.map_or(lo, |w| lo.max(q.saturating_sub(w)));
+                    let to = window.map_or(len + rows, |w| (q + w + 1).min(len + rows));
+                    (from, to)
+                }
             })
             .collect();
         let blocks =
@@ -326,16 +367,17 @@ impl Weights {
 }
 
 impl GpuTransformer {
-    /// Load the DFlash 2 drafter in the file `content` for this model, whose
-    /// own file is `trunk` (the LM head rows a draft ranks, `vocab`) and
-    /// whose positions go up to `context_length`.
+    /// Load the DFlash drafter in the file `content` for this model, whose
+    /// own file is `trunk` (the LM head rows a DFlash 2 draft ranks, `vocab`)
+    /// and whose positions go up to `context_length`.
     ///
     /// # Errors
     ///
-    /// [`CucaError::Config`] for a plain DFlash drafter or a non-causal one
-    /// (they run on the CPU only), a model split across devices or stages,
-    /// or a draft vocabulary list that does not fit; [`CucaError::Provider`]
-    /// for a drafter that does not fit this model or a missing tensor.
+    /// [`CucaError::Config`] for a DSpine drafter (it runs on the CPU only),
+    /// a model split across devices or stages, a draft vocabulary other than
+    /// the default with a plain DFlash drafter (it ranks the whole
+    /// vocabulary) or a list that does not fit; [`CucaError::Provider`] for a
+    /// drafter that does not fit this model or a missing tensor.
     pub(crate) fn load_dflash(
         &self,
         content: &gguf::Content,
@@ -344,28 +386,27 @@ impl GpuTransformer {
         vocab: &DraftVocab,
     ) -> Result<GpuDflash, CucaError> {
         let geo = read_geometry(&content.metadata)?;
-        let Some(spec) = geo.dflash2 else {
+        if geo.is_dspine() {
             return Err(CucaError::Config(
-                "the DFlash and DSpine drafters run on the CPU only: on a GPU only DFlash 2 runs"
-                    .into(),
+                "the DSpine drafter runs on the CPU only".into(),
             ));
-        };
-        if (0..geo.windows.len()).any(|il| !geo.causal(il)) {
-            return Err(CucaError::Config(
-                "a DFlash 2 drafter whose block attends both ways runs on the CPU only".into(),
-            ));
+        }
+        if geo.dflash2.is_none() && *vocab != DraftVocab::Prefix {
+            return Err(CucaError::Config(format!(
+                "draft_vocab {vocab:?} needs a drafter that ranks a vocabulary (the in-trunk head or a DFlash 2 drafter), not this DFlash drafter"
+            )));
         }
         let w0 = &self.weights[0];
         let hp = &w0.hp;
         if self.weights.len() > 1 || self.range.first != 0 || self.range.end != hp.n_layer {
             return Err(CucaError::Config(
-                "the DFlash 2 drafter needs the whole model on one device".into(),
+                "the DFlash drafter needs the whole model on one device".into(),
             ));
         }
         check_target(&geo, hp.n_embd, hp.n_layer, self.vocab, hp.gated.is_some())?;
         if geo.head_dim > paged_kernel::MAX_PREP_DIM {
             return Err(err(format!(
-                "the DFlash 2 drafter's heads of {} exceed the GPU's {}",
+                "the DFlash drafter's heads of {} exceed the GPU's {}",
                 geo.head_dim,
                 paged_kernel::MAX_PREP_DIM
             )));
@@ -375,10 +416,14 @@ impl GpuTransformer {
         let device = w0.device.clone();
         let scorer = {
             let mut reader = WeightReader::open(trunk, &device, None);
-            self.draft_scorer(&mut reader, trunk, vocab)?
+            // A plain DFlash draft ranks the whole vocabulary, as on the CPU.
+            let ranks = if geo.dflash2.is_some() {
+                vocab
+            } else {
+                &DraftVocab::Full
+            };
+            w0.draft_scorer(&mut reader, trunk, ranks)?
         };
-        let suppressed =
-            crate::provider::local::tokenizer::suppressed_from_gguf(&trunk.metadata, self.vocab)?;
 
         let mut reader = WeightReader::open(content, &device, None);
         let n = geo.n_embd;
@@ -403,15 +448,20 @@ impl GpuTransformer {
         let mut layers = Vec::with_capacity(geo.windows.len());
         for (il, &window) in geo.windows.iter().enumerate() {
             let w = |part: &str| name::blk(il, part);
-            let conv = |reader: &mut WeightReader<'_>, ffn: bool| -> Result<Conv, CucaError> {
-                Ok(Conv {
-                    proj: reader.matrix(&conv_name(il, ffn), 4 * n / spec.conv_group, n)?,
-                    base: reader
-                        .vector(&conv_base_name(il, ffn), 4 * n)?
-                        .reshape([4, n]),
-                })
+            let conv = match geo.dflash2 {
+                Some(spec) => {
+                    let mut conv = |ffn: bool| -> Result<Conv, CucaError> {
+                        Ok(Conv {
+                            proj: reader.matrix(&conv_name(il, ffn), 4 * n / spec.conv_group, n)?,
+                            base: reader
+                                .vector(&conv_base_name(il, ffn), 4 * n)?
+                                .reshape([4, n]),
+                        })
+                    };
+                    Some([conv(false)?, conv(true)?])
+                }
+                None => None,
             };
-            let conv = [conv(&mut reader, false)?, conv(&mut reader, true)?];
             layers.push(Layer {
                 attn_norm: reader.vector(&w(name::ATTN_NORM), n)?,
                 qkv: stacked(
@@ -432,14 +482,25 @@ impl GpuTransformer {
                 )?,
                 down: reader.matrix(&w(name::FFN_DOWN), n, ff)?,
                 window,
+                causal: geo.causal(il),
                 conv,
             });
         }
         let fc = reader.matrix(FC, n, feature_width)?;
         let enc_norm = reader.vector(ENC_NORM, n)?;
         let out_norm = reader.vector(name::OUTPUT_NORM, n)?;
-        let sel_proj = reader.matrix(SELECTOR_PROJ, spec.rank, n)?;
-        let selector = Selector::open(content, &spec, self.vocab)?;
+        let select = match geo.dflash2 {
+            Some(spec) => Some(Select {
+                proj: reader.matrix(SELECTOR_PROJ, spec.rank, n)?,
+                selector: Selector::open(content, &spec, self.vocab)?,
+                top_k: spec.top_k,
+                suppressed: crate::provider::local::tokenizer::suppressed_from_gguf(
+                    &trunk.metadata,
+                    self.vocab,
+                )?,
+            }),
+            None => None,
+        };
         let masks = vec![geo.mask_token; geo.block_size - 1];
         let mask_rows = Tensor::from_data(
             TensorData::new(self.embedding_rows(&masks)?, [masks.len(), n]),
@@ -463,13 +524,10 @@ impl GpuTransformer {
             enc_norm,
             out_norm,
             layers,
-            conv_group: spec.conv_group,
-            sel_proj,
-            selector,
-            top_k: spec.top_k,
+            conv_group: geo.dflash2.map_or(1, |spec| spec.conv_group),
+            select,
             scorer,
             mask_rows,
-            suppressed,
             rope,
             cos: table.cos,
             sin: table.sin,
@@ -554,10 +612,11 @@ impl GpuTransformer {
     }
 
     /// Propose at most `k` tokens after the pending token `first` of a
-    /// sequence with `len` cached positions: one block pass, the draft rows'
-    /// candidates, and the selector's walk, which hands each row's
-    /// candidate scores to `pick` (see the [module docs](self)). Empty when
-    /// the ring does not hold every position below `len` or `k` is zero.
+    /// sequence with `len` cached positions: one block pass, then a plain
+    /// DFlash drafter hands each draft row's logits to `pick` in turn, and a
+    /// DFlash 2 drafter its candidates' scores along the selector's walk
+    /// (see the [module docs](self)). Empty when the ring does not hold
+    /// every position below `len` or `k` is zero.
     ///
     /// # Errors
     ///
@@ -568,7 +627,7 @@ impl GpuTransformer {
         first: u32,
         len: usize,
         k: usize,
-        pick: &mut dyn FnMut(&mut [f32]) -> Option<u32>,
+        pick: &mut dyn DraftPick,
     ) -> Result<Vec<u32>, CucaError> {
         let Some(normed) = self.dflash_block(net, first, len, k)? else {
             return Ok(Vec::new());
@@ -576,8 +635,35 @@ impl GpuTransformer {
         let w = &net.w;
         let mut ranking = net.ranking.lock().unwrap_or_else(PoisonError::into_inner);
         let Ranking { draft, buf } = &mut *ranking;
-        let (cands, hs) = self.dflash_candidates(w, draft, normed)?;
-        w.selector.walk(first, &cands, &hs, buf, pick)
+        let Some(select) = &w.select else {
+            if pick.greedy() {
+                // Each row's greedy choice and probability, chosen on the
+                // device.
+                let picks =
+                    w.scorer
+                        .picks(&self.weights[0], draft, normed, false, pick.suppressed())?;
+                let mut drafts = Vec::with_capacity(k);
+                for (id, prob) in picks {
+                    let Some(token) = pick.pick(Proposal::Greedy { id, prob }) else {
+                        break;
+                    };
+                    drafts.push(token);
+                }
+                return Ok(drafts);
+            }
+            let (logits, _) = w.scorer.logits(&self.weights[0], draft, normed, false)?;
+            let mut values = read_f32(logits, "DFlash logits")?;
+            let mut drafts = Vec::with_capacity(k);
+            for row in values.chunks_exact_mut(self.vocab) {
+                let Some(token) = pick.pick(Proposal::Logits(row)) else {
+                    break;
+                };
+                drafts.push(token);
+            }
+            return Ok(drafts);
+        };
+        let (cands, hs) = self.dflash_candidates(w, select, draft, normed)?;
+        select.selector.walk(first, &cands, &hs, buf, pick)
     }
 
     /// [`GpuTransformer::dflash_candidates`] of a draft of `k` tokens after
@@ -590,11 +676,16 @@ impl GpuTransformer {
         len: usize,
         k: usize,
     ) -> Result<SelectorInputs, CucaError> {
+        let select = net
+            .w
+            .select
+            .as_ref()
+            .ok_or_else(|| err("not a DFlash 2 drafter"))?;
         let normed = self
             .dflash_block(net, first, len, k)?
             .ok_or_else(|| err("nothing to draft from"))?;
         let mut ranking = net.ranking.lock().unwrap_or_else(PoisonError::into_inner);
-        self.dflash_candidates(&net.w, &mut ranking.draft, normed)
+        self.dflash_candidates(&net.w, select, &mut ranking.draft, normed)
     }
 
     /// The final-norm rows `[k, n_embd]` of the draft rows of a block after
@@ -614,33 +705,46 @@ impl GpuTransformer {
         if k == 0 || len == 0 || net.hi != len || net.lo >= net.hi {
             return Ok(None);
         }
-        let rows = g.block_size;
+        // A plain block's rows may attend both ways: as many as the CPU's.
+        let rows = if w.select.is_some() {
+            g.block_size
+        } else {
+            k + 1
+        };
         let device = &self.weights[0].device;
         let (eps, group) = (g.eps, w.conv_group);
         let first_row = self.upload(&self.embedding_rows(&[first])?, [1, g.n_embd]);
-        let mut x = Tensor::cat(vec![first_row, w.mask_rows.clone()], 0);
+        let mut x = Tensor::cat(
+            vec![first_row, w.mask_rows.clone().narrow(0, 0, rows - 1)],
+            0,
+        );
         let rope_rows = w.rope_rows(len, rows, device);
         let dest = w.slots(len, rows, device);
         let call = PagedCall {
             scale: 1.0 / (g.head_dim as f32).sqrt(),
             v_width: None,
         };
-        // The block tables of each window, built once.
-        let mut tables: Vec<(Option<usize>, BlockTables)> = Vec::new();
+        // The block tables of each kind of layer, built once.
+        let mut tables: Vec<((Option<usize>, bool), BlockTables)> = Vec::new();
         let mut rings = net.rings.lock().unwrap_or_else(PoisonError::into_inner);
         for (il, (l, ring)) in w.layers.iter().zip(rings.iter_mut()).enumerate() {
-            let (table, range) = match tables.iter().find(|(win, _)| *win == l.window) {
+            let kind = (l.window, l.causal);
+            let (table, range) = match tables.iter().find(|(key, _)| *key == kind) {
                 Some((_, t)) => t.clone(),
                 None => {
-                    let t = w.block_tables(net.lo, len, rows, l.window, device);
-                    tables.push((l.window, t.clone()));
+                    let t = w.block_tables(net.lo, len, rows, l.window, l.causal, device);
+                    tables.push((kind, t.clone()));
                     t
                 }
             };
-            let [ca, cf] = &l.conv;
             let h = dk::rms(x.clone(), &l.attn_norm, eps);
-            let da = linear(h.clone(), &ca.proj);
-            let a = dk::conv(h, &da, &ca.base, None, group, 0);
+            let (a, ca) = match &l.conv {
+                Some([ca, _]) => {
+                    let da = linear(h.clone(), &ca.proj);
+                    (dk::conv(h, &da, &ca.base, None, group, 0), Some((ca, da)))
+                }
+                None => (h, None),
+            };
             let pools = ring
                 .take()
                 .ok_or_else(|| err("a DFlash ring lost its pools"))?;
@@ -649,12 +753,21 @@ impl GpuTransformer {
                 paged_kernel::decode(q, pools.0.clone(), pools.1.clone(), table, range, &call)
                     .reshape([rows, g.n_head * g.head_dim]);
             *ring = Some(pools);
-            x = dk::conv(linear(attn, &l.o), &da, &ca.base, Some(x), group, 1);
+            let o = linear(attn, &l.o);
+            x = match ca {
+                Some((ca, da)) => dk::conv(o, &da, &ca.base, Some(x), group, 1),
+                None => x + o,
+            };
             let h = dk::rms(x.clone(), &l.ffn_norm, eps);
-            let df = linear(h.clone(), &cf.proj);
-            let a = dk::conv(h, &df, &cf.base, None, group, 0);
-            let mlp = dk::glu(linear(a, &l.gate_up));
-            x = dk::conv(linear(mlp, &l.down), &df, &cf.base, Some(x), group, 1);
+            x = match &l.conv {
+                Some([_, cf]) => {
+                    let df = linear(h.clone(), &cf.proj);
+                    let a = dk::conv(h, &df, &cf.base, None, group, 0);
+                    let mlp = dk::glu(linear(a, &l.gate_up));
+                    dk::conv(linear(mlp, &l.down), &df, &cf.base, Some(x), group, 1)
+                }
+                None => x + linear(dk::glu(linear(h, &l.gate_up)), &l.down),
+            };
         }
         Ok(Some(dk::rms(x.narrow(0, 1, k), &w.out_norm, eps)))
     }
@@ -665,19 +778,22 @@ impl GpuTransformer {
     fn dflash_candidates(
         &self,
         w: &Weights,
+        select: &Select,
         draft: &mut DraftState,
         normed: Tensor<2>,
     ) -> Result<SelectorInputs, CucaError> {
         let k = normed.dims()[0];
         let added = DraftScorer::take_round(draft);
-        let (logits, ids) = w.scorer.logits(self, draft, normed.clone(), added)?;
+        let (logits, ids) = w
+            .scorer
+            .logits(&self.weights[0], draft, normed.clone(), added)?;
         let [_, ranked] = logits.dims();
         // A suppressed token is dropped from the selection, which takes as
         // many more as could be dropped.
-        let want = (w.top_k + w.suppressed.len()).min(ranked);
+        let want = (select.top_k + select.suppressed.len()).min(ranked);
         let sel = select_topk(logits.clone(), want);
         let vals = logits.gather(1, sel.clone().clamp_min(0));
-        let h = linear(normed, &w.sel_proj);
+        let h = linear(normed, &select.proj);
         let rank = h.dims()[1];
         let out = read_f32(
             Tensor::cat(vec![sel.float(), vals, h], 1),
@@ -696,10 +812,10 @@ impl GpuTransformer {
                     let i = i as usize;
                     (ids.as_ref().map_or(i as u32, |ids| ids[i]), v)
                 })
-                .filter(|(id, _)| w.suppressed.binary_search(id).is_err())
+                .filter(|(id, _)| select.suppressed.binary_search(id).is_err())
                 .collect();
             c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            c.truncate(w.top_k);
+            c.truncate(select.top_k);
             cands.push(c);
             hs.extend_from_slice(&row[2 * want..]);
         }

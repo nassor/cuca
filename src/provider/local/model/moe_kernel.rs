@@ -25,11 +25,26 @@
 //! launch, one per output row, read consecutive blocks:
 //!
 //! - [`MoeKernels::dense_gemv`]: `x . w` for a few input rows (decode,
-//!   batched decode, verification); a Q8_0 weight serves up to
-//!   [`GEMV_TOKENS`] rows per block read;
+//!   batched decode, verification). With several rows a thread reads each
+//!   block once for up to [`GEMV_TOKENS`] rows ([`block_tokens`]) and, for
+//!   Q4_0, Q4_1, Q8_0, IQ4_NL, MXFP4, f32, Q4_K, Q5_K, Q6_K and IQ4_XS,
+//!   decodes it once too (the other formats decode it per row, from the
+//!   cache); each
+//!   row's sum is the same f32 expression in the same order as alone, so a
+//!   row's result does not depend on the rows beside it;
+//! - [`MoeKernels::dense_gemv_parts`]: the same over a weight of two to
+//!   four row chunks of different formats in one launch (the projections
+//!   of one input stacked across dtypes: a delta-net layer's, an attention
+//!   layer's `[q | k | v | gate]`);
 //! - [`MoeKernels::dense_dequant`]: a slice of rows of the weight as f32,
 //!   which a prefill multiplies with burn's float matmul when [`mma`] does
 //!   not decode the format.
+//!
+//! The expert kernels keep one pair per cube row: reading an expert once for
+//! all its pairs of a pass (grouping the pairs by expert, decoding a block
+//! once for several pairs) measured no faster on a Radeon AI PRO R9700 even
+//! with every token routed to the same experts, the cost being each pair's
+//! multiply-adds rather than the weight reads.
 //!
 //! The prefill's products of many rows run on the device's matrix cores
 //! instead ([`mma`]): the dense weights, and a resident pool's experts with
@@ -114,7 +129,7 @@ pub(crate) mod fused;
 pub(crate) mod mma;
 mod native;
 
-use native::{block_elems_of, code, is_native_code, kv4, native_block};
+use native::{block_elems_of, code, is_native_code, kv4, native_block, native_dot, native_tokens};
 
 /// Elements per quantization block (every format here).
 pub(crate) const BLOCK: usize = 32;
@@ -758,6 +773,22 @@ pub(crate) struct DenseCall {
     pub(crate) count: usize,
 }
 
+/// One call of [`MoeKernels::dense_gemv_parts`]: the parts' layouts, in
+/// row order (two to four of them, every one `cols` wide), and the rows of
+/// the input.
+#[derive(Clone, Debug)]
+pub(crate) struct PartsCall {
+    pub(crate) layouts: Vec<DenseLayout>,
+    pub(crate) tokens: usize,
+}
+
+impl PartsCall {
+    /// Rows of the stacked weight.
+    fn rows(&self) -> usize {
+        self.layouts.iter().map(|l| l.rows).sum()
+    }
+}
+
 /// What one kernel call is about: shapes, formats and offsets.
 #[derive(Clone, Debug)]
 pub(crate) struct MoeCall {
@@ -1002,6 +1033,168 @@ fn dot_row(
         }
     }
     acc
+}
+
+/// Block `block` of the matrix at `matrix` (words from the start of the
+/// pool; `nblk` blocks in all, block-major) dotted with each of the `n_tok`
+/// (at most `toks`) slices `x[xo[t] + bo..]` (the block's values of each
+/// input row), added to `acc[t]`: per slice the f32 expression [`dot_row`]
+/// and [`dense_dot`] compute for the block, in their order, so a row's sum
+/// is the same bits whatever rows share the cube. The legacy formats, F32,
+/// MXFP4 and the native formats [`native::native_tokens`] lists decode the
+/// block once for every slice; the weight's words come from memory once.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn block_tokens(
+    pool: &Tensor<u32>,
+    tables: &Tensor<u32>,
+    matrix: usize,
+    scales: usize,
+    mins: usize,
+    #[comptime] format: u32,
+    block: usize,
+    nblk: usize,
+    x: &Tensor<f32>,
+    xo: &Array<usize>,
+    bo: usize,
+    acc: &mut Array<f32>,
+    n_tok: usize,
+    #[comptime] toks: usize,
+    sink: &mut Tensor<f32>,
+) {
+    if comptime![is_native_code(format)] {
+        native_tokens(
+            format,
+            pool,
+            tables,
+            matrix + block,
+            nblk,
+            x,
+            xo,
+            bo,
+            acc,
+            n_tok,
+            toks,
+            sink,
+        );
+    } else if comptime![format == code::F32] {
+        let wb = matrix + block * 32usize;
+        let mut v = Array::<f32>::new(32usize);
+        #[unroll]
+        for i in 0..32usize {
+            v[i] = f32::reinterpret(pool[wb + i]);
+        }
+        #[unroll]
+        for t in 0..toks {
+            if t < n_tok {
+                let o = xo[t] + bo;
+                let mut s = 0.0f32;
+                #[unroll]
+                for i in 0..32usize {
+                    s += v[i] * x[o + i];
+                }
+                acc[t] += s;
+            }
+        }
+    } else if comptime![format == code::Q8_0] {
+        let wb = matrix + block * 8usize;
+        let mut q = Array::<f32>::new(32usize);
+        #[unroll]
+        for w in 0..8usize {
+            let word = pool[wb + w];
+            #[unroll]
+            for k in 0..4usize {
+                let byte = (word >> (u32::cast_from(k) * 8u32)) & 0xFFu32;
+                q[w * 4usize + k] =
+                    f32::cast_from(i32::cast_from(byte & 0x7Fu32) - i32::cast_from(byte & 0x80u32));
+            }
+        }
+        let d = half_at(pool, scales, block);
+        #[unroll]
+        for t in 0..toks {
+            if t < n_tok {
+                let o = xo[t] + bo;
+                let mut s = 0.0f32;
+                #[unroll]
+                for j in 0..32usize {
+                    s += q[j] * x[o + j];
+                }
+                acc[t] += d * s;
+            }
+        }
+    } else if comptime![format == code::MXFP4] {
+        let e = byte_at(pool, scales, block);
+        let wb = matrix + block * 4usize;
+        let mut lo = Array::<f32>::new(16usize);
+        let mut hi = Array::<f32>::new(16usize);
+        #[unroll]
+        for w in 0..4usize {
+            let word = pool[wb + w];
+            #[unroll]
+            for k in 0..4usize {
+                let byte = (word >> (u32::cast_from(k) * 8u32)) & 0xFFu32;
+                lo[w * 4usize + k] = mxfp4_value(byte & 0xFu32);
+                hi[w * 4usize + k] = mxfp4_value(byte >> 4u32);
+            }
+        }
+        #[unroll]
+        for t in 0..toks {
+            if t < n_tok {
+                let o = xo[t] + bo;
+                let mut s = 0.0f32;
+                #[unroll]
+                for j in 0..16usize {
+                    s += lo[j] * x[o + j] + hi[j] * x[o + j + 16usize];
+                }
+                acc[t] += mxfp4_scaled(s, e);
+            }
+        }
+    } else {
+        // Q4_0, Q4_1 and IQ4_NL: four words of nibbles.
+        let wb = matrix + block * 4usize;
+        let mut q = Array::<f32>::new(32usize);
+        #[unroll]
+        for w in 0..4usize {
+            let word = pool[wb + w];
+            #[unroll]
+            for k in 0..8usize {
+                let n = (word >> (u32::cast_from(k) * 4u32)) & 0xFu32;
+                if comptime![format == code::IQ4_NL] {
+                    q[w * 8usize + k] = kv4(tables, n);
+                } else {
+                    q[w * 8usize + k] = f32::cast_from(n);
+                }
+            }
+        }
+        let d = half_at(pool, scales, block);
+        #[unroll]
+        for t in 0..toks {
+            if t < n_tok {
+                let o = xo[t] + bo;
+                let mut s = 0.0f32;
+                if comptime![format == code::IQ4_NL] {
+                    #[unroll]
+                    for j in 0..32usize {
+                        s += q[j] * x[o + j];
+                    }
+                    acc[t] += d * s;
+                } else {
+                    let mut sx = 0.0f32;
+                    #[unroll]
+                    for j in 0..32usize {
+                        let xv = x[o + j];
+                        s += q[j] * xv;
+                        sx += xv;
+                    }
+                    if comptime![format == code::Q4_0] {
+                        acc[t] += d * (s - 8.0f32 * sx);
+                    } else {
+                        acc[t] += d * s + half_at(pool, mins, block) * sx;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The score of the router logit `l` of a row whose largest logit is `top`:
@@ -1450,10 +1643,24 @@ fn write_kernel(pool: &mut Tensor<u32>, data: &Tensor<u32>, offset: u32, words: 
 /// Threads of a cube of [`dense_gemv_kernel`].
 const GEMV_GROUP: usize = 64;
 
-/// Tokens a cube of [`dense_gemv_q8_tokens_kernel`] serves at most: the
-/// rows of a verification call or a drafter's block read their weight
-/// blocks once.
-const GEMV_TOKENS: usize = 8;
+/// Input rows a cube of the token-blocked matrix-vector kernels
+/// ([`dense_gemv_tokens_kernel`], [`dense_gemv_parts_kernel`] and the
+/// [`fused`] ones) serves at most: the rows of a verification call or a
+/// drafter's block read the weight's blocks once per this many. Four beat
+/// one, two and eight over whole passes of 6 and 8 rows on a Radeon AI PRO
+/// R9700 (Gemma 4 E2B Q4_0, Qwen3.5 0.8B Q8_0): eight rows per cube leave
+/// fewer cubes and longer serial work per thread than the shared reads save.
+const GEMV_TOKENS: usize = 4;
+
+/// Input rows per cube of a token-blocked launch of `tokens` rows: the
+/// power of two from 2 to [`GEMV_TOKENS`] that holds them (or
+/// [`GEMV_TOKENS`] for more), one compiled kernel per size. A short batch
+/// takes a small cube, whose registers and shared memory keep the device as
+/// busy as the one-row kernel does; a row's sum is the same bits whatever
+/// the size.
+pub(super) fn cube_tokens(tokens: usize) -> usize {
+    tokens.next_power_of_two().clamp(2, GEMV_TOKENS)
+}
 
 /// Threads per row of [`dense_gemv_kernel`] for a weight of `rows` rows of
 /// `blocks_per_row` blocks: a power of two up to [`GEMV_GROUP`] and the
@@ -1501,7 +1708,7 @@ fn dense_dot(
         let block = b * rows + row;
         let xo = x_base + b * elems;
         if comptime![is_native_code(format)] {
-            acc += native_block(
+            acc += native_dot(
                 format,
                 pool,
                 tables,
@@ -1510,8 +1717,6 @@ fn dense_dot(
                 x,
                 xo,
                 sink,
-                0usize,
-                false,
             );
         } else if comptime![format == code::F32] {
             let wb = block * 32usize;
@@ -1639,77 +1844,117 @@ fn dense_gemv_kernel(
     }
 }
 
-/// [`dense_gemv_kernel`] of a Q8_0 weight for several tokens at once: cube
-/// `y` serves the tokens from `y * toks` (at most `toks`, the comptime
-/// capacity, below `tokens`), each thread decoding a block once and taking
-/// its dot product with every token's slice in the order the one-token
-/// kernel does, so a token's sum is the same bits whatever the tokens beside
-/// it. The weight comes from memory once for all of them.
+/// [`dense_gemv_kernel`] for several input rows at once: cube `y` serves
+/// the rows from `y * toks` (at most `toks`, the comptime capacity, below
+/// `tokens`), each thread decoding a block once and taking its dot product
+/// with every row's slice in the order the one-row kernel does
+/// ([`block_tokens`]), so a row's sum is the same bits whatever the rows
+/// beside it. The weight comes from memory once for all of them.
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
-fn dense_gemv_q8_tokens_kernel(
+fn dense_gemv_tokens_kernel(
     x: &Tensor<f32>,
     pool: &Tensor<u32>,
+    tables: &Tensor<u32>,
     out: &mut Tensor<f32>,
     rows: u32,
     blocks_per_row: u32,
     scales: u32,
+    mins: u32,
     lanes: u32,
     lane_steps: u32,
     tokens: u32,
+    #[comptime] format: u32,
     #[comptime] toks: usize,
     #[comptime] group: usize,
 ) {
+    gemv_tokens(
+        x,
+        pool,
+        tables,
+        out,
+        CUBE_POS_X as usize,
+        rows,
+        blocks_per_row,
+        scales,
+        mins,
+        lanes,
+        lane_steps,
+        tokens,
+        0usize,
+        usize::cast_from(rows),
+        format,
+        toks,
+        group,
+    );
+}
+
+/// The body of [`dense_gemv_tokens_kernel`] for cube `cube` along the
+/// weight's rows: row `r` of the weight goes to column `col0 + r` of `out`,
+/// whose rows are `stride` wide.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn gemv_tokens(
+    x: &Tensor<f32>,
+    pool: &Tensor<u32>,
+    tables: &Tensor<u32>,
+    out: &mut Tensor<f32>,
+    cube: usize,
+    rows: u32,
+    blocks_per_row: u32,
+    scales: u32,
+    mins: u32,
+    lanes: u32,
+    lane_steps: u32,
+    tokens: u32,
+    col0: usize,
+    stride: usize,
+    #[comptime] format: u32,
+    #[comptime] toks: usize,
+    #[comptime] group: usize,
+) {
+    let elems = comptime![block_elems_of(format)];
     let tid = UNIT_POS_X as usize;
     let lanes = usize::cast_from(lanes);
     let per_group = group / lanes;
     let local = tid % per_group;
     let lane = tid / per_group;
     let rows = usize::cast_from(rows);
-    let row = CUBE_POS_X as usize * per_group + local;
+    let row = cube * per_group + local;
     let token0 = CUBE_POS_Y as usize * toks;
     let mut n_tok = usize::cast_from(tokens) - token0;
     if n_tok > toks {
         n_tok = toks;
     }
     let bpr = usize::cast_from(blocks_per_row);
-    let zero = f32::cast_from(tid - tid);
     let mut acc = Array::<f32>::new(toks);
+    let mut xo = Array::<usize>::new(toks);
     #[unroll]
     for k in 0..toks {
-        acc[k] = zero;
+        acc[k] = f32::cast_from(tid - tid);
+        xo[k] = (token0 + k) * bpr * elems;
     }
     if row < rows {
         let count = (bpr - lane + lanes - 1usize) / lanes;
-        let mut q = Array::<f32>::new(32usize);
         for i in 0..count {
             let b = lane + i * lanes;
-            let block = b * rows + row;
-            let wb = block * 8usize;
-            #[unroll]
-            for w in 0..8usize {
-                let word = pool[wb + w];
-                #[unroll]
-                for k in 0..4usize {
-                    let byte = (word >> (u32::cast_from(k) * 8u32)) & 0xFFu32;
-                    q[w * 4usize + k] = f32::cast_from(
-                        i32::cast_from(byte & 0x7Fu32) - i32::cast_from(byte & 0x80u32),
-                    );
-                }
-            }
-            let d = half_at(pool, usize::cast_from(scales), block);
-            #[unroll]
-            for t in 0..toks {
-                if t < n_tok {
-                    let xo = (token0 + t) * bpr * 32usize + b * 32usize;
-                    let mut s = zero;
-                    #[unroll]
-                    for j in 0..32usize {
-                        s += q[j] * x[xo + j];
-                    }
-                    acc[t] += d * s;
-                }
-            }
+            block_tokens(
+                pool,
+                tables,
+                0usize,
+                usize::cast_from(scales),
+                usize::cast_from(mins),
+                format,
+                b * rows + row,
+                rows * bpr,
+                x,
+                &xo,
+                b * elems,
+                &mut acc,
+                n_tok,
+                toks,
+                out,
+            );
         }
     }
     let mut partial = Shared::<[f32]>::new_slice(group * toks);
@@ -1718,7 +1963,7 @@ fn dense_gemv_q8_tokens_kernel(
         partial[t * group + tid] = acc[t];
     }
     sync_cube();
-    // The lanes' partial sums through a tree of fixed shape, every token's.
+    // The lanes' partial sums through a tree of fixed shape, every row's.
     let mut s = lanes / 2usize;
     for _ in 0..usize::cast_from(lane_steps) {
         if lane < s {
@@ -1732,8 +1977,147 @@ fn dense_gemv_q8_tokens_kernel(
     }
     if lane == 0usize && row < rows {
         for t in 0..n_tok {
-            out[(token0 + t) * rows + row] = partial[t * group + local];
+            out[(token0 + t) * stride + col0 + row] = partial[t * group + local];
         }
+    }
+}
+
+/// Most parts of a weight [`dense_gemv_parts_kernel`] multiplies in one
+/// launch.
+pub(crate) const GEMV_PARTS: usize = 4;
+
+/// [`dense_gemv_tokens_kernel`] over a weight of up to [`GEMV_PARTS`]
+/// parts, stacked along the rows, each with its own pool, format and
+/// layout (`rows*`, `bpr*`, `scales*`, `mins*`, `lanes*`, `steps*`), in one
+/// launch: the cubes from `start1` serve part 1, from `start2` part 2, from
+/// `start3` part 3 (a missing part has no rows and no cubes), and part
+/// `p`'s rows land after the earlier parts' in `out [tokens, rows0 + .. +
+/// rows3]`. Each part's rows are the same bits as its own launch
+/// of [`dense_gemv`] gives (one input row included: [`block_tokens`] is
+/// [`dense_dot`]'s expression).
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn dense_gemv_parts_kernel(
+    x: &Tensor<f32>,
+    pool0: &Tensor<u32>,
+    pool1: &Tensor<u32>,
+    pool2: &Tensor<u32>,
+    pool3: &Tensor<u32>,
+    tables: &Tensor<u32>,
+    out: &mut Tensor<f32>,
+    rows0: u32,
+    bpr0: u32,
+    scales0: u32,
+    mins0: u32,
+    lanes0: u32,
+    steps0: u32,
+    rows1: u32,
+    bpr1: u32,
+    scales1: u32,
+    mins1: u32,
+    lanes1: u32,
+    steps1: u32,
+    rows2: u32,
+    bpr2: u32,
+    scales2: u32,
+    mins2: u32,
+    lanes2: u32,
+    steps2: u32,
+    rows3: u32,
+    bpr3: u32,
+    scales3: u32,
+    mins3: u32,
+    lanes3: u32,
+    steps3: u32,
+    start1: u32,
+    start2: u32,
+    start3: u32,
+    tokens: u32,
+    #[comptime] f0: u32,
+    #[comptime] f1: u32,
+    #[comptime] f2: u32,
+    #[comptime] f3: u32,
+    #[comptime] toks: usize,
+    #[comptime] group: usize,
+) {
+    let cube = CUBE_POS_X as usize;
+    let (r0, r1, r2, r3) = (
+        usize::cast_from(rows0),
+        usize::cast_from(rows1),
+        usize::cast_from(rows2),
+        usize::cast_from(rows3),
+    );
+    let stride = r0 + r1 + r2 + r3;
+    let (s1, s2, s3) = (
+        usize::cast_from(start1),
+        usize::cast_from(start2),
+        usize::cast_from(start3),
+    );
+    if cube < s1 {
+        gemv_tokens(
+            x, pool0, tables, out, cube, rows0, bpr0, scales0, mins0, lanes0, steps0, tokens,
+            0usize, stride, f0, toks, group,
+        );
+    } else if cube < s2 {
+        gemv_tokens(
+            x,
+            pool1,
+            tables,
+            out,
+            cube - s1,
+            rows1,
+            bpr1,
+            scales1,
+            mins1,
+            lanes1,
+            steps1,
+            tokens,
+            r0,
+            stride,
+            f1,
+            toks,
+            group,
+        );
+    } else if cube < s3 {
+        gemv_tokens(
+            x,
+            pool2,
+            tables,
+            out,
+            cube - s2,
+            rows2,
+            bpr2,
+            scales2,
+            mins2,
+            lanes2,
+            steps2,
+            tokens,
+            r0 + r1,
+            stride,
+            f2,
+            toks,
+            group,
+        );
+    } else {
+        gemv_tokens(
+            x,
+            pool3,
+            tables,
+            out,
+            cube - s3,
+            rows3,
+            bpr3,
+            scales3,
+            mins3,
+            lanes3,
+            steps3,
+            tokens,
+            r0 + r1 + r2,
+            stride,
+            f3,
+            toks,
+            group,
+        );
     }
 }
 
@@ -1899,6 +2283,21 @@ pub trait MoeKernels: burn::backend::Backend {
         pool: IntTensor<Self>,
         tables: IntTensor<Self>,
         call: DenseCall,
+    ) -> FloatTensor<Self>;
+
+    /// `x [tokens, cols]` through the weight of the parts `call.layouts`
+    /// (two to four, stacked along the rows) in `pool0` to `pool3` (a pool
+    /// past the layouts is never read): `[tokens, rows]` in one launch
+    /// ([`dense_gemv_parts_kernel`]).
+    #[fusion(dtype = x, shape = Shape::new([call.tokens, call.rows()]))]
+    fn dense_gemv_parts(
+        x: FloatTensor<Self>,
+        pool0: IntTensor<Self>,
+        pool1: IntTensor<Self>,
+        pool2: IntTensor<Self>,
+        pool3: IntTensor<Self>,
+        tables: IntTensor<Self>,
+        call: PartsCall,
     ) -> FloatTensor<Self>;
 
     /// Rows `call.row0..call.row0 + call.count` of the dense weight in
@@ -2090,25 +2489,29 @@ impl MoeKernels for CubeBackend {
         let lanes = gemv_lanes(l.rows, l.blocks_per_row());
         let per_group = GEMV_GROUP / lanes;
         let client = x.client.clone();
-        if l.format == ExpertFormat::Q8_0 && call.tokens > 1 {
-            dense_gemv_q8_tokens_kernel::launch(
+        if call.tokens > 1 {
+            let toks = cube_tokens(call.tokens);
+            dense_gemv_tokens_kernel::launch(
                 &client,
                 CubeCount::Static(
                     l.rows.div_ceil(per_group) as u32,
-                    call.tokens.div_ceil(GEMV_TOKENS) as u32,
+                    call.tokens.div_ceil(toks) as u32,
                     1,
                 ),
                 CubeDim::new_1d(GEMV_GROUP as u32),
                 x.into_tensor_arg(),
                 pool.into_tensor_arg(),
+                tables.into_tensor_arg(),
                 out.clone().into_tensor_arg(),
                 l.rows as u32,
                 l.blocks_per_row() as u32,
                 l.scale_offset() as u32,
+                l.min_offset() as u32,
                 lanes as u32,
                 lanes.trailing_zeros(),
                 call.tokens as u32,
-                GEMV_TOKENS,
+                l.format.code(),
+                toks,
                 GEMV_GROUP,
             );
             return out;
@@ -2128,6 +2531,99 @@ impl MoeKernels for CubeBackend {
             lanes as u32,
             lanes.trailing_zeros(),
             l.format.code(),
+            GEMV_GROUP,
+        );
+        out
+    }
+
+    fn dense_gemv_parts(
+        x: CubeTensor,
+        pool0: CubeTensor,
+        pool1: CubeTensor,
+        pool2: CubeTensor,
+        pool3: CubeTensor,
+        tables: CubeTensor,
+        call: PartsCall,
+    ) -> CubeTensor {
+        let x = into_contiguous(x);
+        let ls = &call.layouts;
+        assert!((2..=GEMV_PARTS).contains(&ls.len()), "{} parts", ls.len());
+        let out = f32_tensor(&x, Shape::new([call.tokens, call.rows()]));
+        // Per part: rows, blocks per row, scale and min offsets, lanes,
+        // lane steps and cubes; a missing part is empty (never read).
+        let part = |l: &DenseLayout| {
+            let lanes = gemv_lanes(l.rows, l.blocks_per_row());
+            (
+                l.rows as u32,
+                l.blocks_per_row() as u32,
+                l.scale_offset() as u32,
+                l.min_offset() as u32,
+                lanes as u32,
+                lanes.trailing_zeros(),
+                l.rows.div_ceil(GEMV_GROUP / lanes) as u32,
+            )
+        };
+        let p0 = part(&ls[0]);
+        let p1 = part(&ls[1]);
+        let none = (0, 1, 0, 0, 1, 0, 0);
+        let p2 = ls.get(2).map_or(none, part);
+        let p3 = ls.get(3).map_or(none, part);
+        let f2 = ls.get(2).unwrap_or(&ls[1]).format.code();
+        let f3 = ls.get(3).unwrap_or(&ls[1]).format.code();
+        let toks = if call.tokens > 1 {
+            cube_tokens(call.tokens)
+        } else {
+            1
+        };
+        let client = x.client.clone();
+        dense_gemv_parts_kernel::launch(
+            &client,
+            CubeCount::Static(
+                p0.6 + p1.6 + p2.6 + p3.6,
+                call.tokens.div_ceil(toks) as u32,
+                1,
+            ),
+            CubeDim::new_1d(GEMV_GROUP as u32),
+            x.into_tensor_arg(),
+            pool0.into_tensor_arg(),
+            pool1.into_tensor_arg(),
+            pool2.into_tensor_arg(),
+            pool3.into_tensor_arg(),
+            tables.into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            p0.0,
+            p0.1,
+            p0.2,
+            p0.3,
+            p0.4,
+            p0.5,
+            p1.0,
+            p1.1,
+            p1.2,
+            p1.3,
+            p1.4,
+            p1.5,
+            p2.0,
+            p2.1,
+            p2.2,
+            p2.3,
+            p2.4,
+            p2.5,
+            p3.0,
+            p3.1,
+            p3.2,
+            p3.3,
+            p3.4,
+            p3.5,
+            p0.6,
+            p0.6 + p1.6,
+            p0.6 + p1.6 + p2.6,
+            call.tokens as u32,
+            ls[0].format.code(),
+            ls[1].format.code(),
+            f2,
+            f3,
+            toks,
             GEMV_GROUP,
         );
         out
@@ -2314,6 +2810,27 @@ pub(crate) fn dense_gemv(
     BTensor::from_dispatch(<Dispatch as MoeKernels>::dense_gemv(
         x.into_dispatch(),
         pool.into_dispatch(),
+        tables.into_dispatch(),
+        call.clone(),
+    ))
+}
+
+/// [`MoeKernels::dense_gemv_parts`] on tensors: `pools` and `call.layouts`
+/// are the parts', two to four of them.
+pub(crate) fn dense_gemv_parts(
+    x: BTensor<2>,
+    pools: &[BTensor<1, Int>],
+    tables: BTensor<1, Int>,
+    call: &PartsCall,
+) -> BTensor<2> {
+    assert_eq!(pools.len(), call.layouts.len());
+    let pool = |i: usize| pools.get(i).unwrap_or(&pools[1]).clone();
+    BTensor::from_dispatch(<Dispatch as MoeKernels>::dense_gemv_parts(
+        x.into_dispatch(),
+        pools[0].clone().into_dispatch(),
+        pools[1].clone().into_dispatch(),
+        pool(2).into_dispatch(),
+        pool(3).into_dispatch(),
         tables.into_dispatch(),
         call.clone(),
     ))
@@ -3256,7 +3773,12 @@ pub(crate) mod tests {
         sample: &[usize],
         slices: &[(usize, usize)],
     ) -> f64 {
-        let layout = DenseLayout::new(raw.dtype, rows, cols).unwrap();
+        let layout = if raw.dtype == GgufType::Ggml(GgmlDType::F32) {
+            DenseLayout::f32(rows, cols)
+        } else {
+            DenseLayout::new(raw.dtype, rows, cols)
+        }
+        .unwrap();
         let pool = upload_dense(device, &layout, raw.dtype, &raw.bytes);
         let tables = tables_tensor(device);
         let all: Vec<usize> = (0..rows).collect();
@@ -3290,6 +3812,22 @@ pub(crate) mod tests {
                     .collect();
                 let have: Vec<f32> = sample.iter().map(|&r| got[tok * rows + r]).collect();
                 assert_close(&have, &want, 1e-4, &format!("gemv {rows}x{cols} t={t}"));
+            }
+            // A row's sum is the same bits whatever rows share the launch.
+            for tok in [0, t / 2, t - 1] {
+                let one = BTensor::<2>::from_data(
+                    TensorData::new(x[tok * cols..(tok + 1) * cols].to_vec(), [1, cols]),
+                    device,
+                );
+                let call = DenseCall { tokens: 1, ..call };
+                let alone =
+                    read_f32(dense_gemv(one, pool.clone(), tables.clone(), &call), "gemv").unwrap();
+                assert_eq!(
+                    alone,
+                    got[tok * rows..(tok + 1) * rows],
+                    "{:?} gemv {rows}x{cols} t={t}: row {tok} alone",
+                    raw.dtype
+                );
             }
         }
         let like = BTensor::<1>::zeros([1], device);
@@ -3358,7 +3896,8 @@ pub(crate) mod tests {
 
     /// The dense kernels (matrix-vector and dequantizing) over every native
     /// format against the host, at odd row counts and widths of 3 and 1
-    /// blocks per row.
+    /// blocks per row, with one input row and with batches that fill a cube
+    /// of the token-blocked kernel, leave it short and take several.
     #[test]
     fn native_format_dense_kernels_match_the_host() {
         let Some(device) = kernel_test_device() else {
@@ -3371,7 +3910,7 @@ pub(crate) mod tests {
                     &device,
                     &raw,
                     (rows, cols),
-                    &[1, 3, 17],
+                    &[1, 3, 8, 17],
                     &[],
                     &[(0, rows), (rows / 3, rows / 2)],
                 );
@@ -3379,18 +3918,376 @@ pub(crate) mod tests {
         }
     }
 
+    /// The legacy formats and f32 words through the dense matrix-vector
+    /// kernel against the host, one input row and batches of up to 40.
+    #[test]
+    fn legacy_dense_kernels_match_the_host() {
+        let Some(device) = kernel_test_device() else {
+            return;
+        };
+        let f32_type = GgufType::Ggml(GgmlDType::F32);
+        for dtype in [
+            GgufType::Ggml(GgmlDType::Q4_0),
+            GgufType::Ggml(GgmlDType::Q4_1),
+            Q8_0,
+            f32_type,
+        ] {
+            for (rows, cols) in [(37usize, 768usize), (130, 256)] {
+                let raw = if dtype == f32_type {
+                    let mut rng = Rng(5);
+                    Raw {
+                        dtype,
+                        bytes: (0..rows * cols)
+                            .flat_map(|_| rng.unit().to_le_bytes())
+                            .collect(),
+                    }
+                } else {
+                    mma_raw(dtype, 5, rows, cols)
+                };
+                check_dense(&device, &raw, (rows, cols), &[1, 2, 8, 17, 40], &[], &[]);
+            }
+        }
+    }
+
+    /// The rows of a random `[rows, cols]` matrix of `dtype` for the fused
+    /// kernel tests: Q4_1's minimums finite, the native formats' scales
+    /// finite.
+    fn fused_raw(dtype: GgufType, rows: usize, cols: usize) -> Raw {
+        if dtype == Q8_0 || dtype == MXFP4 {
+            Raw::random(dtype, 7, rows, cols, 1.0)
+        } else {
+            mma_raw(dtype, 7, rows, cols)
+        }
+    }
+
+    /// A weight of parts of different formats in one launch: each part's
+    /// columns are its own launch's, bit for bit, for one input row and
+    /// batches.
+    #[test]
+    fn stacked_parts_equal_their_own_launches() {
+        let Some(device) = kernel_test_device() else {
+            return;
+        };
+        let cols = 512;
+        let q = |d| GgufType::Ggml(d);
+        let f32_ = q(GgmlDType::F32);
+        let sets: [&[(GgufType, usize)]; 4] = [
+            &[(q(GgmlDType::Q4K), 96), (Q8_0, 40), (f32_, 32)],
+            &[
+                (Q8_0, 48),
+                (q(GgmlDType::Q4K), 16),
+                (q(GgmlDType::Q6K), 16),
+                (f32_, 32),
+            ],
+            &[(Q8_0, 200), (q(GgmlDType::Q6K), 16)],
+            &[
+                (GgufType::Iq4Xs, 64),
+                (q(GgmlDType::Q4_0), 8),
+                (q(GgmlDType::Q5K), 72),
+            ],
+        ];
+        let tables = tables_tensor(&device);
+        for set in sets {
+            let mut layouts = Vec::new();
+            let mut pools = Vec::new();
+            for &(dtype, rows) in set {
+                let raw = if dtype == f32_ {
+                    Raw::random(dtype, 3, rows, cols, 1.0)
+                } else {
+                    fused_raw(dtype, rows, cols)
+                };
+                let layout = if dtype == f32_ {
+                    DenseLayout::f32(rows, cols)
+                } else {
+                    DenseLayout::new(dtype, rows, cols)
+                }
+                .unwrap();
+                pools.push(upload_dense(&device, &layout, raw.dtype, &raw.bytes));
+                layouts.push(layout);
+            }
+            let total: usize = layouts.iter().map(|l| l.rows).sum();
+            for t in [1usize, 3, 17] {
+                let x =
+                    BTensor::<2>::from_data(TensorData::new(random_x(t, cols), [t, cols]), &device);
+                let call = PartsCall {
+                    layouts: layouts.clone(),
+                    tokens: t,
+                };
+                let got = read_f32(
+                    dense_gemv_parts(x.clone(), &pools, tables.clone(), &call),
+                    "parts",
+                )
+                .unwrap();
+                let mut col0 = 0;
+                for (layout, pool) in layouts.iter().zip(&pools) {
+                    let call = DenseCall {
+                        layout: *layout,
+                        tokens: t,
+                        row0: 0,
+                        count: layout.rows,
+                    };
+                    let alone = read_f32(
+                        dense_gemv(x.clone(), pool.clone(), tables.clone(), &call),
+                        "part",
+                    )
+                    .unwrap();
+                    for tok in 0..t {
+                        let row = &got[tok * total + col0..tok * total + col0 + layout.rows];
+                        let want = &alone[tok * layout.rows..(tok + 1) * layout.rows];
+                        assert!(
+                            row.iter()
+                                .zip(want)
+                                .all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{:?} t={t} token {tok}: the stacked part differs",
+                            layout.format
+                        );
+                    }
+                    col0 += layout.rows;
+                }
+            }
+        }
+    }
+
+    /// `out[token, ...]` of a fused kernel call and of the same call on each
+    /// of its rows alone: every row the same bits.
+    fn assert_rows_alone(got: &[f32], alone: &[Vec<f32>], what: &str) {
+        let width = alone[0].len();
+        for (tok, one) in alone.iter().enumerate() {
+            assert_eq!(
+                one[..],
+                got[tok * width..(tok + 1) * width],
+                "{what}: row {tok} alone"
+            );
+        }
+    }
+
+    /// The fused gate/up and grouped kernels (`glu_gemv`, and
+    /// `grouped_gemv` in its three modes) against the host for one input
+    /// row and batches that fill a token cube, leave it short and take
+    /// several; a row's result is the same bits alone and in a batch.
+    #[test]
+    fn fused_kernels_match_the_host() {
+        use fused::{GluCall, GroupedCall, GroupedMode};
+        let Some(device) = kernel_test_device() else {
+            return;
+        };
+        let tables = tables_tensor(&device);
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+        let upload_x = |x: &[f32], t: usize, cols: usize| {
+            BTensor::<2>::from_data(TensorData::new(x.to_vec(), [t, cols]), &device)
+        };
+        for dtype in [
+            GgufType::Ggml(GgmlDType::Q4_0),
+            Q8_0,
+            MXFP4,
+            GgufType::Ggml(GgmlDType::Q4K),
+            GgufType::Ggml(GgmlDType::Q5K),
+            GgufType::Ggml(GgmlDType::Q6K),
+            GgufType::Iq4Xs,
+            GgufType::Ggml(GgmlDType::Q2K),
+        ] {
+            let cols = 512;
+            // Gate/up pairs, rows alternating.
+            let ff = 37;
+            let raw = fused_raw(dtype, 2 * ff, cols);
+            let layout = DenseLayout::new(dtype, 2 * ff, cols).unwrap();
+            let pool = upload_dense(&device, &layout, dtype, &raw.bytes);
+            let host = raw.dequantized(2 * ff, cols);
+            let row = |r: usize| &host[r * cols..(r + 1) * cols];
+            for t in [1usize, 3, 8, 17] {
+                let x = random_x(t, cols);
+                let run = |x: &[f32], t: usize| {
+                    let call = GluCall {
+                        layout,
+                        tokens: t,
+                        act: 0,
+                        clamp: 0.0,
+                    };
+                    read_f32(
+                        fused::glu_gemv(upload_x(x, t, cols), pool.clone(), tables.clone(), &call),
+                        "glu",
+                    )
+                    .unwrap()
+                };
+                let got = run(&x, t);
+                let what = format!("{dtype:?} glu t={t}");
+                for tok in 0..t {
+                    let xs = &x[tok * cols..(tok + 1) * cols];
+                    let want: Vec<f32> = (0..ff)
+                        .map(|i| silu(dot64(row(2 * i), xs)) * dot64(row(2 * i + 1), xs))
+                        .collect();
+                    assert_close(&got[tok * ff..(tok + 1) * ff], &want, 2e-3, &what);
+                }
+                let alone: Vec<Vec<f32>> = (0..t)
+                    .map(|tok| run(&x[tok * cols..(tok + 1) * cols], 1))
+                    .collect();
+                assert_rows_alone(&got, &alone, &what);
+            }
+            // Grouped weights: a site's down projection, a stream mix and a
+            // gate/up pair, rows grouped as `i + j * groups`.
+            let groups = 37;
+            for (g, mode) in [
+                (
+                    1usize,
+                    GroupedMode::SiteLo {
+                        split: 20,
+                        scale: 0.5,
+                    },
+                ),
+                (4, GroupedMode::Mix { scale: 0.75 }),
+                (2, GroupedMode::Glu { act: 0, clamp: 0.0 }),
+                (
+                    1,
+                    GroupedMode::Mul {
+                        act: 1,
+                        at: 0,
+                        stride: groups,
+                    },
+                ),
+            ] {
+                let rows = g * groups;
+                let raw = fused_raw(dtype, rows, cols);
+                let layout = DenseLayout::new(dtype, rows, cols).unwrap();
+                let pool = upload_dense(&device, &layout, dtype, &raw.bytes);
+                let host = raw.dequantized(rows, cols);
+                let row = |r: usize| &host[r * cols..(r + 1) * cols];
+                for t in [1usize, 3, 8, 17] {
+                    let x = random_x(t, cols);
+                    let aux = random_x(t, g * groups);
+                    let run = |x: &[f32], aux: &[f32], t: usize| {
+                        let call = GroupedCall {
+                            layout,
+                            tokens: t,
+                            g,
+                            mode,
+                        };
+                        let (a, b) = fused::grouped_gemv(
+                            upload_x(x, t, cols),
+                            pool.clone(),
+                            tables.clone(),
+                            upload_x(aux, t, g * groups),
+                            &call,
+                        );
+                        let mut a = read_f32(a, "grouped").unwrap();
+                        if let GroupedMode::SiteLo { .. } = mode {
+                            a.extend(read_f32(b, "grouped").unwrap());
+                        }
+                        a
+                    };
+                    let got = run(&x, &aux, t);
+                    let what = format!("{dtype:?} grouped {mode:?} t={t}");
+                    for tok in 0..t {
+                        let xs = &x[tok * cols..(tok + 1) * cols];
+                        let v = |i: usize, j: usize| dot64(row(i + j * groups), xs);
+                        match mode {
+                            GroupedMode::SiteLo { split, scale } => {
+                                let lo: Vec<f32> = (0..split)
+                                    .map(|i| {
+                                        let s = v(i, 0) * scale;
+                                        s * sigmoid(s)
+                                    })
+                                    .collect();
+                                let back: Vec<f32> = (split..groups)
+                                    .map(|i| 2.0 * sigmoid(v(i, 0) * scale))
+                                    .collect();
+                                assert_close(
+                                    &got[tok * split..(tok + 1) * split],
+                                    &lo,
+                                    2e-3,
+                                    &what,
+                                );
+                                let at = t * split + tok * (groups - split);
+                                assert_close(&got[at..at + groups - split], &back, 2e-3, &what);
+                            }
+                            GroupedMode::Mix { scale } => {
+                                let a = &aux[tok * g * groups..(tok + 1) * g * groups];
+                                let want: Vec<f32> = (0..groups)
+                                    .map(|i| {
+                                        scale
+                                            * (0..g)
+                                                .map(|j| sigmoid(v(i, j)) * a[i + j * groups])
+                                                .sum::<f32>()
+                                    })
+                                    .collect();
+                                assert_close(
+                                    &got[tok * groups..(tok + 1) * groups],
+                                    &want,
+                                    2e-3,
+                                    &what,
+                                );
+                            }
+                            GroupedMode::Glu { .. } => {
+                                let want: Vec<f32> =
+                                    (0..groups).map(|i| silu(v(i, 0)) * v(i, 1)).collect();
+                                assert_close(
+                                    &got[tok * groups..(tok + 1) * groups],
+                                    &want,
+                                    2e-3,
+                                    &what,
+                                );
+                            }
+                            GroupedMode::Mul { .. } => {
+                                // The tanh GELU of the dot times the aux row.
+                                let gelu = |x: f32| {
+                                    let z = 0.797_884_6 * (x + 0.044_715 * x * x * x);
+                                    0.5 * x * (1.0 + z.tanh())
+                                };
+                                let want: Vec<f32> = (0..groups)
+                                    .map(|i| gelu(v(i, 0)) * aux[tok * groups + i])
+                                    .collect();
+                                assert_close(
+                                    &got[tok * groups..(tok + 1) * groups],
+                                    &want,
+                                    2e-3,
+                                    &what,
+                                );
+                            }
+                        }
+                    }
+                    let alone: Vec<Vec<f32>> = (0..t)
+                        .map(|tok| {
+                            run(
+                                &x[tok * cols..(tok + 1) * cols],
+                                &aux[tok * g * groups..(tok + 1) * g * groups],
+                                1,
+                            )
+                        })
+                        .collect();
+                    match mode {
+                        // The two outputs, each row-major over the batch.
+                        GroupedMode::SiteLo { split, .. } => {
+                            let lo: Vec<Vec<f32>> =
+                                alone.iter().map(|a| a[..split].to_vec()).collect();
+                            let back: Vec<Vec<f32>> =
+                                alone.iter().map(|a| a[split..].to_vec()).collect();
+                            assert_rows_alone(&got[..t * split], &lo, &what);
+                            assert_rows_alone(&got[t * split..], &back, &what);
+                        }
+                        _ => assert_rows_alone(&got, &alone, &what),
+                    }
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------- matrix cores
 
     /// The file types of the formats [`mma::supports`] decodes.
-    const MMA: [GgufType; 9] = [
+    const MMA: [GgufType; 14] = [
         GgufType::Ggml(GgmlDType::Q4_0),
         GgufType::Ggml(GgmlDType::Q4_1),
+        GgufType::Ggml(GgmlDType::Q5_0),
+        GgufType::Ggml(GgmlDType::Q5_1),
         Q8_0,
         GgufType::Iq4Nl,
         MXFP4,
+        GgufType::Ggml(GgmlDType::Q2K),
+        GgufType::Ggml(GgmlDType::Q3K),
         GgufType::Ggml(GgmlDType::Q4K),
         GgufType::Ggml(GgmlDType::Q5K),
         GgufType::Ggml(GgmlDType::Q6K),
+        GgufType::Ggml(GgmlDType::Q8K),
         GgufType::Iq4Xs,
     ];
 

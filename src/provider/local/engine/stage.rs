@@ -463,6 +463,7 @@ impl Engine {
                     state: StateSlot(s.slot as usize),
                     want: s.want,
                     hidden: s.hidden,
+                    greedy: false,
                 })
                 .collect(),
             exact: call.exact,

@@ -4,18 +4,85 @@
 
 ### Changed
 
+- `provider-local`: speculative decoding pays off on a GPU. The governor compares each mode's
+  tokens over seconds of its recent rounds instead of an average of per-round speeds, so one
+  rejected draft no longer turns drafting off for dozens of rounds, and it re-tests a losing
+  drafter with three rounds at most every 256; with greedy decoding a GPU drafter (the in-trunk
+  heads, EAGLE, the Gemma 4 assistant, plain DFlash) picks its tokens on the card and reads back
+  a token and its probability per step instead of a row of logits; and a draft step whose draft
+  the round would drop whatever it proposed is no longer run. Qwen4-35B-A3B with its in-trunk
+  head (3 drafts, Radeon AI PRO R9700, Vulkan) went from 1.03x to 1.32-1.34x plain decoding,
+  Qwen 3.5 0.8B's head from 0.95-0.99x to 1.05-1.10x, the Gemma 4 E2B assistant from 0.85-0.95x
+  to 1.01-1.02x. Output still equals plain greedy decoding.
+- `provider-local`: on a GPU, a greedy request (temperature 0) picks its tokens on the card: after
+  the LM head one launch chooses the token of every logits row (the lowest id among the largest
+  values, the suppressed tokens excluded, as the host chose) and only the ids come back, for plain
+  steps and speculative verification alike, instead of a row of the whole vocabulary per token
+  (a megabyte for Qwen 4's 248,320 ids). Sampling with a temperature still reads the logits.
+- `provider-local`: the GPU decode step enqueues fewer operations: the residual-norm and
+  attention-prep launches no longer build placeholder views for the inputs a layer lacks, and the
+  query heads stay in the prep launch's layout down to the decode kernel (about 0.15 ms of host
+  time per step on Qwen3-0.6B).
+- `local_model` example: on a GPU it sends a short warm-up request before the timed one and
+  prints a `warm-up:` line, so `timing:` reports steady decoding. Its tokens per second used to
+  include the first decode steps' kernel compilation (about 1.7 s on Qwen4-35B-A3B, which read
+  72 instead of 98 tokens/s); the `timing:` line also says how many prompt tokens came from the
+  prefix cache.
 - `provider-local`: GPU prefill runs on the card's matrix cores. A prompt chunk of more than 64
   tokens decodes the quantized blocks into tiles and multiplies them with f16 inputs and f32
-  sums (Q4_0, Q4_1, Q8_0, IQ4_NL, MXFP4, Q4_K, Q5_K, Q6_K, IQ4_XS), groups a MoE layer's
+  sums (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K,
+  IQ4_XS), groups a MoE layer's
   token-expert pairs by expert, runs the delta rule of a hybrid model in three launches, and lets
   Qwen 4's sparse attention pick its positions on the card. Qwen4-35B-A3B on a Radeon AI PRO
   R9700 prefills about five times faster (Vulkan: 468 to about 2,350 tokens/s for 512 tokens,
   418 to about 2,200 for 4,096). Long prompts' logits now differ from token-by-token decoding by
   f16 rounding.
 - `provider-local`: on a GPU, a pass of 2 to 64 rows (a verification pass, a drafter's block,
-  several sequences decoding together) reads each Q8_0 weight once for up to 8 rows instead of
-  once per row; a row's result is unchanged. On a Radeon AI PRO R9700 (Vulkan) a [12288, 2048]
-  Q8_0 product of 8 rows went from 0.21 ms to 0.12 ms of GPU time.
+  several sequences decoding together) reads each block of a dense weight once for up to 4 rows
+  instead of once per row, in every format the kernels read, and so do a dense FFN's fused
+  gate/up launch and Qwen 4's site projections; Q4_0, Q4_1, Q8_0, IQ4_NL, MXFP4, f32, Q4_K, Q5_K,
+  Q6_K and IQ4_XS also decode the block once. A row's result is the same bits as alone. On a
+  Radeon AI PRO R9700 (Vulkan) a pass of 8 rows went from 7.3 to 5.2-5.7 ms of GPU time on
+  Qwen3.5-0.8B Q8_0 (4 rows: 4.3 to 3.7-3.9) and from 29.2 to 26.0 ms on Qwen4-35B-A3B
+  UD-Q4_K_M; a single row is unchanged. The expert kernels still read each token-expert pair's
+  weights alone: grouping a pass's pairs by expert measured no faster on that card, even with
+  every token routed to the same experts.
+- `provider-local`: a hybrid model's delta-net layers on a GPU run the recurrence of several
+  sequences (each at most 64 rows: a batched decode step, verification passes decoding together)
+  in one launch instead of one per sequence; each sequence's result is unchanged.
+- `provider-local`: a delta-net layer whose input projections come in several dtypes (a Qwen 3.5
+  Q4_K_M file's `attn_qkv`, `attn_gate`, `ssm_beta` and `ssm_alpha`) multiplies them in one GPU
+  launch for up to 64 rows; `[beta | alpha]` no longer goes through burn's f32 matmul (a float
+  one is held as f32 words for the matrix-vector kernel).
+- `provider-local`: GPU decoding takes fewer launches per layer on every model with plain layers
+  (all but Qwen 4 and DeepSeek-V4.1). A sub-block's residual add and the next RMS norm, the next
+  layer's included, are one launch; an attention layer's Q/K/V biases, Q/K norms (per head or
+  over the whole projection), RoPE, query scaling, Gemma 4's value norm and K/V writes are one
+  launch whatever the types of its projections, also for several sequences decoding together
+  (Qwen 4's attention layers too); a dense FFN's gate and up products and their activation are
+  one launch. On a Radeon AI PRO R9700 (Vulkan) one sequence decodes 6 to 46 % faster (Gemma 3 1B
+  4.85 to 2.63 ms per token, Gemma 4 E2B 8.81 to 4.78, OLMo 2 1B 3.78 to 2.22, Qwen 3.5 0.8B
+  3.80 to 2.80, Phi-4-mini 6.98 to 5.34) and four sequences together 10 to 55 % (Qwen4-35B-A3B
+  4 %). Outputs change by float rounding.
+- `provider-local`: the Gemma 4 assistant on a GPU keeps a step's input row (the drafted token's
+  embedding, decoded on the device from a tied head) and its hidden row on the device, reads back
+  only the step's logits, and holds its F16 head as Q8_0 as the CPU does (71 MB instead of
+  268 MB). A draft step on Gemma 4 E2B went from 1.41-1.46 ms to 1.04-1.05 ms on a Radeon AI PRO
+  R9700 (Vulkan); its proposals change by float rounding.
+- `provider-local`: Mistral Small 4's latent attention on a GPU takes four launches beside the
+  products instead of a chain of burn operations: `q_a` and `kv_a` are one product, one launch
+  norms the query and writes the new positions' latent rows into the cache, one absorbs `k_b`
+  into the query heads, and one applies `v_b`. A tiny `mistral4` model's GPU pass went from
+  0.69-0.73 ms to 0.19 ms (1 row) and from 0.72 to 0.21-0.26 ms (4 rows) on a Radeon AI PRO
+  R9700 (Vulkan).
+- `provider-local`: DeepSeek-V4.1 on a GPU collapses the hyper-connection streams and norms the
+  result in one launch, and the projections a compressed-attention layer reads from its normed
+  input are one product (a tiny model: 1.81-2.32 to 1.64-1.66 ms per pass).
+- `provider-local`: on a GPU, Gemma 4's per-layer input gate is one launch, and an attention
+  layer's `attn_gate` (Muse Glimmer) is stacked with its Q/K/V projections, also when the
+  projections come in up to four dtypes (a llama.cpp K-quant mix's Q6_K `v`). Gemma 4 E2B Q4_0
+  went from 4.57-4.62 to 4.45-4.48 ms per decode step and from 7.45 to 7.01 ms for 4 rows; a
+  tiny Muse Glimmer model from 0.237 to 0.190 ms.
 
 ### Added
 
@@ -33,6 +100,20 @@
   up to 7 tokens per pass; a selector walks the head's 16 best tokens per position with two
   low-rank codebooks (after Basalt's `dflash2` decoder, MIT License). It runs on the CPU and on
   the model's GPU (Vulkan, ROCm), and the replies equal plain greedy decoding.
+- `provider-local`: the in-trunk head of a Qwen 3.5 file drafts on a GPU (`drafter "in-trunk"`
+  with a GPU `device`), and so does the head of a `qwen35moe` file, whose experts the CPU head
+  does not run. On a Radeon AI PRO R9700 (Vulkan) a head step of Qwen3.5-0.8B takes 0.6-1.0 ms
+  (1.8-2.0 ms on the CPU); with three drafts the code prompt decoded 1.28x faster than plain
+  and the three test prompts 1.04x (76 % of drafts accepted).
+- `provider-local`: plain DFlash drafters (`DFlashDraftModel`, Muse Glimmer's) run on a GPU that
+  holds the whole target, with blocks that attend both ways, causally or both (`dflash.swa_causal`).
+- `provider-local`: `draft_vocab` lists apply to the Gemma 4 assistant on a GPU. By default the
+  assistant still ranks every token id: Gemma's ids are not numbered by frequency, and the
+  65,536-id prefix cut the accepted share of drafts on Gemma 4 E2B from 75 % to 45 %.
+- `provider-local`: the Gemma 4 mixture of experts (26B-A4B) runs on a GPU, with resident,
+  tiered or host experts; it does not split across `shards`. A GPU load used to fail.
+- `provider-local`: Mistral Small 4's EAGLE drafter runs on a GPU that holds the whole target.
+  It used to fail with `the EAGLE drafter runs on the CPU only`.
 
 ## 0.10.0 - 2026-11-19
 

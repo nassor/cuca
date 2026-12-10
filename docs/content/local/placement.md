@@ -237,7 +237,7 @@ cargo run --release --example local_model --features provider-local -- --config 
 - `gpu_layers` with tiered experts needs `device_bytes` above 0, because host-tiered experts serve a model on one device.
 - `shards` rejects tiered and host experts, `gpu_layers` and a `drafter`.
 - On the CPU, `tiered` needs `ram_bytes` above 0 and `device_bytes` at 0.
-- The Gemma 4 mixture of experts (26B-A4B) runs on the CPU only, with resident or RAM-tiered experts.
+- The Gemma 4 mixture of experts (26B-A4B) does not split across `shards`.
 - `deepseek41` takes `gpu_layers` at only a few values. See [Run DeepSeek-V4.1](@/local/deepseek-v41.md).
 
 Placement changes speed, not the answer. On the CPU, tiered experts give the resident load's output bit for bit. A placement that uses a GPU agrees with the one-GPU model to float rounding.

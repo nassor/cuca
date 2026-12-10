@@ -102,7 +102,7 @@ Found from the configuration alone:
 - `gpu_layers` with `shards`: ``gpu_layers cannot be combined with tensor parallelism (`shards`)``
 - `gpu_layers` with a `drafter`: ``gpu_layers cannot be combined with a `drafter` ``
 - `experts` `host` with a CPU device: `ExpertPlacement::Host keeps the experts on the CPU for a GPU device; ...`
-- `draft_vocab` other than `"prefix"` without a drafter: ``draft_vocab ... needs a drafter that ranks a vocabulary (`drafter "in-trunk"` or a DFlash 2 drafter)``
+- `draft_vocab` other than `"prefix"` without a drafter: ``draft_vocab ... needs a drafter that ranks a vocabulary (`drafter "in-trunk"`, a DFlash 2 drafter or the Gemma 4 assistant on a GPU)``
 
 Found once the file header is read:
 
@@ -114,17 +114,16 @@ Found once the file header is read:
 - A Qwen 4 layer stage on a GPU: ``layer stages of `qwen4exp` run on the CPU: set `device "cpu"` on this node``
 - `host` or `tiered` experts on a model without experts: ``host experts need a mixture-of-experts model; `<architecture>` has no experts``, or the same with `expert tiers need`
 
-- `draft_vocab` other than `"prefix"` with another drafter (the Gemma 4 assistant, EAGLE, DFlash, DSpine, DSpark): `draft_vocab ... needs a drafter that ranks a vocabulary (the in-trunk head or a DFlash 2 drafter), not <drafter>`
+- `draft_vocab` other than `"prefix"` with another drafter (the Gemma 4 assistant on the CPU, EAGLE, DFlash, DSpine, DSpark): `draft_vocab ... needs a drafter that ranks a vocabulary (the in-trunk head, a DFlash 2 drafter or the Gemma 4 assistant on a GPU), not <drafter>`
 
 `gpu_layers` combines with batching, with `tiered` and with `host`. `shards` combines with batching and prefix reuse.
 
-The EAGLE, DFlash, DSpine and DSpark drafters and the in-trunk head of a Qwen 3.5 file fail on a GPU device, each with its own message (the in-trunk head of a Qwen 4 file and the DFlash 2 drafter run there):
+The DSpine and DSpark drafters fail on a GPU device. The in-trunk head, EAGLE, DFlash and DFlash 2 run on a GPU that holds the whole model, and fail with `shards`. Each failure has its own message:
 
-- EAGLE, `CucaError::Config`: `the EAGLE drafter runs on the CPU only, not on <device>`
-- DFlash and DSpine, `CucaError::Config`: `the DFlash and DSpine drafters run on the CPU only: on a GPU only DFlash 2 runs`
-- DFlash 2 with `shards`, `CucaError::Config`: `the DFlash 2 drafter needs the whole model on one device`
-- DSpark, `CucaError::Provider`: `the DSpark drafter runs on the CPU only: use LocalDevice::Cpu`
-- Qwen 3.5 in-trunk head, `CucaError::Config`: ``the in-trunk head of `qwen35` runs on the CPU only: on a GPU only the gated-residual head of `qwen4exp` runs``
+- DSpine, `CucaError::Config`: `the DSpine drafter runs on the CPU only`
+- DSpark, `CucaError::Provider`: ``the DSpark drafter runs on the CPU only: use `LocalDevice::Cpu` ``
+- In-trunk head, EAGLE, DFlash or DFlash 2 with `shards`, `CucaError::Config`: `the in-trunk head needs the whole model on one device`, `the EAGLE drafter needs the whole model on one device`, `the DFlash drafter needs the whole model on one device`
+- In-trunk head, EAGLE or DFlash with `gpu_layers`, `CucaError::Config`: ``<drafter> runs on the CPU only: it cannot be combined with `gpu_layers` ``
 
 ## Errors
 
@@ -186,7 +185,7 @@ A checkpoint conversion that cannot run is a `CucaError::Config` that names the 
 | `local engine failed to initialize: <message>` | The GPU backend panicked during setup. The message carries the backend's text. |
 | `local engine thread exited during load` | The engine thread stopped before the model was ready. Read the error printed before it. |
 
-The Gemma 4 26B-A4B mixture of experts does not run on a GPU: a GPU load of it fails with a `CucaError::Provider` that says to use `LocalDevice::Cpu`.
+The Gemma 4 26B-A4B mixture of experts does not split across `shards`: such a load fails with a `CucaError::Config` that says to run it on one GPU.
 
 ### Request errors
 

@@ -111,19 +111,23 @@
 //! The first run waits for the download and the load; later runs only load.
 //! On the CPU generation is CPU-bound: figures vary with the model and the
 //! machine (see the local-provider docs page). On a GPU the first request is
-//! slow while CubeCL autotunes and compiles its kernels.
+//! slow while CubeCL autotunes and compiles its kernels, the prefill's and
+//! the first decode steps' (more than a second on Qwen4-35B-A3B), so the
+//! example first sends a short warm-up request that shares no prompt block
+//! with yours and prints a `warm-up:` line; the timing below is then steady
+//! decoding, not compilation.
 //!
-//! After the reply, stderr carries a `timing:` line: the prompt tokens and the
-//! time to the first block (prompt processing and the first token), the exact
-//! completion tokens the engine reports, and the tokens per second after the
-//! first block.
+//! After the reply, stderr carries a `timing:` line: the prompt tokens (and
+//! how many came from the prefix cache) and the time to the first block
+//! (prompt processing and the first token), the exact completion tokens the
+//! engine reports, and the tokens per second after the first block.
 
 use std::io::{Write, stdout};
 use std::path::Path;
 use std::time::Instant;
 
 use cuca::types::MessageContentBlock;
-use cuca::{DownloadProgressCallback, LocalModel, LocalModelConfig, UnifiedRequest};
+use cuca::{DownloadProgressCallback, LocalDevice, LocalModel, LocalModelConfig, UnifiedRequest};
 use tokio_stream::StreamExt;
 
 #[tokio::main(flavor = "current_thread")]
@@ -146,6 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|d| d.to_string())
         .collect::<Vec<_>>()
         .join(" + ");
+    let gpu = config.device != LocalDevice::Cpu;
     let started = Instant::now();
     let model = LocalModel::load(config).await?;
     eprintln!();
@@ -178,11 +183,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(t) => request.set_temperature(t.parse()?),
         None => request,
     };
-    let request = if arg("thinking").is_some_and(|v| v.eq_ignore_ascii_case("off")) {
-        request.disable_thinking()
-    } else {
-        request.enable_thinking(None)
+    let thinking = !arg("thinking").is_some_and(|v| v.eq_ignore_ascii_case("off"));
+    let think = |request: UnifiedRequest| {
+        if thinking {
+            request.enable_thinking(None)
+        } else {
+            request.disable_thinking()
+        }
     };
+    let request = think(request);
+
+    // On a GPU, a short warm-up request compiles the kernels first (its
+    // prompt shares no 16-token block with the request's, so the request
+    // still prefills its whole prompt), and the timing below measures the
+    // engine, not the compiler.
+    if gpu {
+        let warm = UnifiedRequest::new("local")
+            .add_user_message("Count from one to twenty.")
+            .set_max_tokens(8);
+        let warm = match request.temperature {
+            Some(t) => warm.set_temperature(t),
+            None => warm,
+        };
+        let warm_started = Instant::now();
+        let mut stream = model.generate(think(warm)).await?;
+        while let Some(chunk) = stream.next().await {
+            chunk?;
+        }
+        let tokens = stream.report().usage.map_or(0, |u| u.completion_tokens);
+        eprintln!(
+            "warm-up: {tokens} tokens in {:.2} s (kernel compilation, not timed below)",
+            warm_started.elapsed().as_secs_f64()
+        );
+    }
 
     // Stage 3: start the request on the model; `generate` is what a client
     // routes to (`CucaClient` with `with_local_model` reaches the same
@@ -221,8 +254,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let report = stream.report();
     if let (Some(first), Some(usage)) = (first, report.usage) {
         let rest = asked.elapsed().saturating_sub(first).as_secs_f64();
+        let cached = report.prompt_cache.map_or(0, |c| c.read_tokens);
         eprintln!(
-            "timing: {} prompt tokens, first block after {:.2} s (~{:.2} prompt tokens/s); {} completion tokens ({blocks} blocks), then {:.3} tokens/s after the first block",
+            "timing: {} prompt tokens ({cached} from the prefix cache), first block after {:.2} s (~{:.2} prompt tokens/s); {} completion tokens ({blocks} blocks), then {:.3} tokens/s after the first block",
             usage.prompt_tokens,
             first.as_secs_f64(),
             f64::from(usage.prompt_tokens) / first.as_secs_f64().max(f64::EPSILON),
