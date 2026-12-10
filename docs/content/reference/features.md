@@ -190,8 +190,8 @@ The `cuca::config` helpers `one_or_many`, `from_str`, `size`, `duration` and `Co
 
 ## Build notes
 
-- `provider-local` and every HTTP feature compile `aws-lc-sys`, the C library behind `aws-lc-rs`, so they need a C compiler (on ARM64 Windows, clang-cl). Every GPU feature also compiles C.
-- On Windows, the GPU features run the SDK resource compiler (`rc.exe`, or `windres` on the GNU target) in a build script.
+- `provider-local` and every HTTP feature compile `aws-lc-sys`, the C library behind `aws-lc-rs`, so they need a C compiler (on ARM64 Windows, clang-cl). `provider-local-vulkan` and `provider-local-metal` compile nothing more.
+- `provider-local-cuda` and `provider-local-rocm` also compile C++, so they need a C++ compiler.
 - `provider-local-cuda` and `provider-local-rocm` download a prebuilt LLVM on the first build, so they need network access once. The download is cached. `provider-local-vulkan` and `provider-local-metal` need no download.
 - docs.rs builds have no network, so the docs.rs feature list names every feature except those two: thirty-four of the thirty-six.
 - Publishing and CI use the same list, `ALL_NO_LLVM`. Do not build with `--all-features`; on Windows it fails to link.

@@ -27,10 +27,10 @@ A cargo feature is a build option. Each GPU brand has its own feature:
 
 | Your GPU | Feature | Status | Extra build needs |
 |---|---|---|---|
-| A GPU with a Vulkan driver (AMD, NVIDIA, Intel) | `provider-local-vulkan` | Verified: run by hand on Windows with an AMD RX 9070 XT | a C compiler; `rc.exe` on Windows |
-| Apple GPU | `provider-local-metal` | Compile-checked only, never run on Apple hardware | a C compiler; runs on Apple only |
-| NVIDIA GPU | `provider-local-cuda` | Compile-checked only | a prebuilt LLVM, downloaded on the first build |
-| AMD GPU | `provider-local-rocm` | Ran on Windows; compile-checked on Linux | the same LLVM download |
+| A GPU with a Vulkan driver (AMD, NVIDIA, Intel) | `provider-local-vulkan` | Verified: run by hand on Windows with an AMD RX 9070 XT | none |
+| Apple GPU | `provider-local-metal` | Compile-checked only, never run on Apple hardware | none; runs on Apple only |
+| NVIDIA GPU | `provider-local-cuda` | Compile-checked only | a C++ compiler and a prebuilt LLVM, downloaded on the first build |
+| AMD GPU | `provider-local-rocm` | Ran on Windows; compile-checked on Linux | the same as CUDA |
 
 If you are unsure, choose Vulkan. `provider-local-gpu` is the shared engine behind all four and selects no backend by itself. The GPU driver is a system library that loads when the program starts, for example the Vulkan loader. CI has no GPU, so every GPU run is manual. See [Support status and known limits](@/local/verification.md) for what ran. Build tools for each platform are on [Build requirements](@/local/build-and-tests.md).
 

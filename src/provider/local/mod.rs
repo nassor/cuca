@@ -3,9 +3,8 @@
 //! The engine is pure Rust: candle 0.11 on the CPU (the default), or burn
 //! 0.22 (CubeCL) on a GPU selected with [`LocalModelConfig::device`] and a
 //! `provider-local-{vulkan,metal,cuda,rocm}` feature. No llama.cpp, no FFI
-//! written by this crate, and no HTTP endpoint. (CubeCL's dependency tree
-//! compiles `simsimd` and `aegis`; cuca calls neither. The CUDA and ROCm
-//! backends link a prebuilt LLVM.) The model runs inside the
+//! written by this crate, and no HTTP endpoint. (The CUDA and ROCm backends
+//! link a prebuilt LLVM.) The model runs inside the
 //! application and is consumed through the library API only.
 //!
 //! `LocalModel::load` resolves and loads the GGUF file and starts one engine
@@ -2253,11 +2252,11 @@ struct LocalModelInner {
 /// candle selects its quantized SIMD kernels (Q4_0, Q8_0, ...) at compile
 /// time, so build for the host CPU, e.g. `RUSTFLAGS="-C target-cpu=native"
 /// cargo build --release --features provider-local`; generic builds are
-/// several times slower. A GPU device needs its backend feature. Every GPU
-/// feature compiles C through CubeCL's dependencies (as `provider-local`
-/// already does for candle) and, on Windows, runs the SDK resource compiler;
-/// `provider-local-cuda` and `provider-local-rocm` also download and link a
-/// prebuilt LLVM on the first build (ROCm on Linux and Windows). The first forward
+/// several times slower. A GPU device needs its backend feature.
+/// `provider-local-vulkan` and `provider-local-metal` compile no native code
+/// beyond `provider-local`'s; `provider-local-cuda` and `provider-local-rocm`
+/// also download and link a prebuilt LLVM on the first build (ROCm on Linux
+/// and Windows) and compile C++ against it, so they need a C++ compiler. The first forward
 /// pass of each new input shape on a GPU is slow while CubeCL autotunes and
 /// compiles its kernels.
 #[derive(Clone)]

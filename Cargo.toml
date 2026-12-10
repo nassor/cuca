@@ -109,13 +109,14 @@ provider-lmstudio = ["dep:reqwest", "dep:tokio-stream", "reqwest/rustls-no-provi
 provider-local = ["config-kdl", "dep:candle-core", "dep:candle-nn", "dep:half", "dep:minijinja", "dep:minijinja-contrib", "dep:reqwest", "dep:sha2", "dep:fs4", "dep:tokio", "tokio/net", "dep:tokenizers", "dep:unicode-general-category", "dep:wide", "reqwest/rustls-no-provider", "dep:rustls", "serde_json/preserve_order"]
 # provider-local GPU backends (burn 0.22 / CubeCL). provider-local-gpu is the shared
 # engine; it selects no backend by itself and is enabled by each backend feature.
-# The graphics backends are Rust (wgpu: SPIR-V for vulkan, MSL for metal), but
-# CubeCL's runtime pulls an embedded store (turso) that compiles C (simsimd, aegis;
-# provider-local already needs a C compiler) and, on Windows, runs the SDK resource
-# compiler (rc.exe; windres on GNU) in a build script.
+# The graphics backends are Rust (wgpu: SPIR-V for vulkan, MSL for metal) and add no
+# native build beyond provider-local's aws-lc-sys: burn and cubecl keep their default
+# features off, so cubecl-runtime's `persistence` (the turso store, which compiles C
+# and runs rc.exe on Windows) stays out of the tree.
 # cuda/rocm link a prebuilt LLVM that tracel-llvm-bundler downloads on first build
 # (network required; excluded from docs.rs and from the CI all-features jobs; rocm
-# also builds and runs on Windows, see docs/content/providers/local/gpu.md).
+# also builds and runs on Windows, see docs/content/local/gpu.md) and compile C++
+# shims against it (cubecl-llvm), so they also need a C++ compiler.
 provider-local-gpu = ["provider-local", "dep:burn", "dep:burn-cubecl", "dep:cubecl", "dep:tracing"]
 provider-local-vulkan = ["provider-local-gpu", "burn/vulkan"]
 provider-local-metal = ["provider-local-gpu", "burn/metal"]

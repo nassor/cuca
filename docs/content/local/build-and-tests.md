@@ -10,7 +10,7 @@ weight = 13
 
 <dl class="page-facts">
 <dt>In one line</dt>
-<dd><code>provider-local</code> needs a C compiler and a build for your own CPU. Each GPU feature adds a few more build needs, and the GPU driver is a system library the program loads when it runs.</dd>
+<dd><code>provider-local</code> needs a C compiler and a build for your own CPU. Vulkan and Metal need nothing more to build; CUDA and ROCm add a C++ compiler and a one-time download. The GPU driver is a system library the program loads when it runs.</dd>
 <dt>You need</dt>
 <dd>Rust 1.100, a C compiler and the <code>provider-local</code> feature.</dd>
 <dt>Read this if</dt>
@@ -22,12 +22,12 @@ weight = 13
 | Feature | Needed at build time |
 |---|---|
 | `provider-local` | a C compiler |
-| `provider-local-vulkan`<br>`provider-local-metal` | a C compiler; on Windows also the SDK resource compiler `rc.exe` (`windres` on the GNU target) |
-| `provider-local-cuda`<br>`provider-local-rocm` | the same as Vulkan and Metal, and network access on the first build to download a prebuilt LLVM |
+| `provider-local-vulkan`<br>`provider-local-metal` | nothing beyond `provider-local` |
+| `provider-local-cuda`<br>`provider-local-rocm` | a C++ compiler as well as the C compiler, and network access on the first build to download a prebuilt LLVM |
 
 - `provider-local` needs a C compiler because its dependency tree builds `aws-lc-sys`, the C library behind `aws-lc-rs`, the TLS crypto provider of the download client. On x86_64 and ARM64 Linux and macOS and on x86_64 Windows a C compiler is all it needs: no CMake, and no NASM, because x86_64 Windows uses prebuilt NASM objects. ARM64 Windows also needs clang-cl, the "C++ Clang Compiler for Windows" component of the Visual Studio Build Tools. The engine, the tokenizer and the chat templates are Rust.
-- Every GPU feature also needs a C compiler, because the GPU runtime pulls in a store that builds C code. On Windows a dependency's build script runs `rc.exe`.
-- `provider-local-cuda` and `provider-local-rocm` download and link a prebuilt LLVM on the first build. `provider-local-rocm` builds on Linux and on Windows.
+- `provider-local-vulkan` and `provider-local-metal` add no native code to the build: the graphics backends are Rust.
+- `provider-local-cuda` and `provider-local-rocm` download and link a prebuilt LLVM on the first build and compile a few C++ files against it, so they need a C++ compiler: `g++` or `clang++` on Linux; the Visual Studio Build Tools and the Xcode command-line tools already include one. The download is cached. The CUDA toolkit and the ROCm SDK are not needed to build. `provider-local-rocm` builds on Linux and on Windows.
 - Do not build with `--all-features`. On Windows it fails to link. The feature set to use instead is on [The feature matrix](@/reference/features.md).
 - The crate has no default provider, so every `cargo` command that builds the engine names its feature, for example `--features provider-local`.
 

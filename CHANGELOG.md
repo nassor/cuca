@@ -137,6 +137,10 @@
   serves nothing). An unknown model is now a 404 only when every upstream has completed a poll
   and at least one is healthy; before that, and while no upstream is healthy, it is a 503
   `no_healthy_upstream`, with the message `no healthy upstream` when none is healthy.
+- Docs: the build requirements of the GPU features. `provider-local-vulkan` and
+  `provider-local-metal` need nothing beyond `provider-local`'s C compiler (no CubeCL store that
+  compiles C, no `rc.exe` on Windows); `provider-local-cuda` and `provider-local-rocm` also need a
+  C++ compiler besides the one-time LLVM download.
 
 ## 0.10.0 - 2026-11-19
 
