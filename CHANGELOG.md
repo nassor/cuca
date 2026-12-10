@@ -4,6 +4,14 @@
 
 ### Changed
 
+- TLS: the rustls crypto provider is now `aws-lc-rs` instead of `ring`, and the key exchange
+  prefers the post-quantum hybrid X25519MLKEM768. `cuca::tls::ensure_crypto_provider` installs
+  `aws-lc-rs` as the process default and still leaves an application's own provider alone; rustls
+  0.23.48 or newer is required. Every HTTP feature and `provider-local` now compile `aws-lc-sys`
+  (C) instead of `ring`: a C compiler is still all a build needs on x86_64 and ARM64 Linux and
+  macOS and on x86_64 Windows (no CMake, and no NASM: x86_64 Windows uses prebuilt NASM objects);
+  ARM64 Windows needs clang-cl, as it did for `ring`. A clean `cargo build --features
+  provider-openai` takes about 6.3 s instead of 4.1 s on 24 cores.
 - `provider-local`: speculative decoding pays off on a GPU. The governor compares each mode's
   tokens over seconds of its recent rounds instead of an average of per-round speeds, so one
   rejected draft no longer turns drafting off for dozens of rounds, and it re-tests a losing

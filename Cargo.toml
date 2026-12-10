@@ -77,7 +77,7 @@ doctest = false
 #   (plugin-memory + plugin-cost), sha2 (provider-anthropic + service-prompt-cache +
 #   provider-local), and reqwest/rustls-no-provider + rustls (providers + plugin-web-search +
 #   provider-local). reqwest is built with default-features = false; HTTPS users explicitly
-#   enable its rustls backend, with ring as the crypto provider (src/tls.rs).
+#   enable its rustls backend, with aws-lc-rs as the crypto provider (src/tls.rs).
 # - opentelemetry_sdk is optional under plugin-telemetry (used only by that plugin's tests).
 # - jsonschema is built with default-features = false: guardrails.rs only compiles inline
 #   (in-document) schemas via validator_for/iter_errors and needs no $ref retrieval
@@ -133,7 +133,7 @@ plugin-guardrails = ["dep:jsonschema", "dep:tracing"]
 plugin-subagent = ["dep:tokio"]
 plugin-hitl = ["dep:tokio"]
 # Self-contained HTTPS: reqwest is built with default-features = false, so this feature
-# enables the TLS backend and its ring provider itself (no provider feature needed for
+# enables the TLS backend and its aws-lc-rs provider itself (no provider feature needed for
 # HTTPS web search).
 plugin-web-search = ["dep:reqwest", "dep:tokio", "reqwest/rustls-no-provider", "dep:rustls"]
 # Reusable agent skills: SKILL.md instructions + skill/skill_read/skill_search tools (agentskills.io).
@@ -217,10 +217,13 @@ memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "stream", "form"] }
-# TLS crypto provider: ring. reqwest's `rustls` feature would compile aws-lc-sys (C, cmake,
-# NASM), the slowest unit of every HTTP build; `src/tls.rs` installs ring as the process
-# default when none is set.
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
+# TLS crypto provider: aws-lc-rs (aws-lc-sys builds AWS-LC from C with the cc crate; the
+# feature turns on prebuilt NASM objects for x86_64 Windows). `src/tls.rs` installs it as
+# the process default when none is set; reqwest stays on `rustls-no-provider`, so that one
+# install is the only provider choice and an application's own default wins. From 0.23.48
+# the default key exchange prefers the post-quantum hybrid X25519MLKEM768 and
+# `prefer-post-quantum` has no effect, so it stays off.
+rustls = { version = "0.23.48", optional = true, default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "time", "macros", "sync", "process"] }
 tokio-stream = { version = "0.1", optional = true }
 # Optional (dep:) dependencies, compiled only when their feature is enabled.

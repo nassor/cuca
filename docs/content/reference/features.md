@@ -127,7 +127,7 @@ Eight features: seven HTTP adapters and one in-process engine. [Providers](@/pro
 | `provider-lmstudio` | LM Studio | `reqwest`, `tokio-stream` |
 | `provider-local` | Inference inside your process on the CPU, from a GGUF file or a Hugging Face safetensors checkpoint, no HTTP and no llama.cpp | `config-kdl`, `candle-core`, `candle-nn`, `half`, `minijinja`, `minijinja-contrib`, `reqwest`, `rustls`, `sha2`, `fs4`, `tokio`, `tokenizers`, `unicode-general-category`, `wide` |
 
-Every `reqwest` entry turns on its `rustls` TLS backend with `ring` as the crypto provider, so no feature needs OpenSSL or CMake. `cuca::tls::ensure_crypto_provider` installs `ring` as the process default before cuca builds a client; an application that builds its own `reqwest` client first, without a TLS feature of its own, calls it at startup. `provider-local` uses `reqwest` only to download model files, `sha2` to check them, and `fs4` to check free disk space when it converts a checkpoint.
+Every `reqwest` entry turns on its `rustls` TLS backend with `aws-lc-rs` as the crypto provider, so no feature needs OpenSSL, and on 64-bit Linux, macOS and Windows none needs CMake or NASM. `cuca::tls::ensure_crypto_provider` installs `aws-lc-rs` as the process default before cuca builds a client; an application that builds its own `reqwest` client first, without a TLS feature of its own, calls it at startup. `provider-local` uses `reqwest` only to download model files, `sha2` to check them, and `fs4` to check free disk space when it converts a checkpoint.
 
 ## Local GPU features
 
@@ -190,7 +190,7 @@ The `cuca::config` helpers `one_or_many`, `from_str`, `size`, `duration` and `Co
 
 ## Build notes
 
-- `provider-local` and every HTTP feature compile `ring`, which has C and assembly parts, so they need a C compiler. Every GPU feature also compiles C.
+- `provider-local` and every HTTP feature compile `aws-lc-sys`, the C library behind `aws-lc-rs`, so they need a C compiler (on ARM64 Windows, clang-cl). Every GPU feature also compiles C.
 - On Windows, the GPU features run the SDK resource compiler (`rc.exe`, or `windres` on the GNU target) in a build script.
 - `provider-local-cuda` and `provider-local-rocm` download a prebuilt LLVM on the first build, so they need network access once. The download is cached. `provider-local-vulkan` and `provider-local-metal` need no download.
 - docs.rs builds have no network, so the docs.rs feature list names every feature except those two: thirty-four of the thirty-six.
