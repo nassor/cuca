@@ -142,6 +142,16 @@
   `provider-local-metal` need nothing beyond `provider-local`'s C compiler (no CubeCL store that
   compiles C, no `rc.exe` on Windows); `provider-local-cuda` and `provider-local-rocm` also need a
   C++ compiler besides the one-time LLVM download.
+- `provider-local-rocm` (and `provider-local-cuda`, the same CubeCL code, not measured): decoding
+  slowed down with every distinct request a model served, while device memory stayed flat. Gemma 4
+  E2B Q4_0 on a Radeon AI PRO R9700 fell from about 180 to 27 tokens/s within 30 requests of
+  shuffled prompt lengths; a repeated prompt stayed at 185 and Vulkan at 207. CubeCL 0.11's HIP and
+  CUDA runtimes keep up to 4,096 launch info buffers (shapes, strides, scalars; new ones for every
+  prompt length and position) in the same pool as every small tensor, and each allocation there
+  walks all of them: at 43 tokens/s a 23 ms decode step held 4.9 ms of device work. On those
+  devices the engine now empties that cache every 32 passes; the same 40 requests decode at
+  176-181 tokens/s throughout, replies are unchanged byte for byte, and a repeated prompt costs
+  about 1.5% (183 instead of 186). Vulkan and Metal are not affected.
 
 ## 0.10.0 - 2026-11-19
 

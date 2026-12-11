@@ -155,6 +155,9 @@
 //!   and returns the freed pages to the driver (`Device::memory_cleanup`);
 //!   burn otherwise keeps freed pages in its pools, which starves a model
 //!   loaded later in the same process.
+//! - On ROCm and CUDA every 32nd pass first empties the runtime's cache of
+//!   launch info buffers, which lives among the tensors and slows every
+//!   allocation as it fills (see [`LaunchInfo`]).
 //!
 //! # Batched steps
 //!
@@ -3048,6 +3051,8 @@ pub(crate) struct GpuTransformer {
     mirror: Vec<usize>,
     /// Counters and heat of the expert tiers, with `ExpertPlacement::Tiered`.
     tiers: Option<Arc<TierShared>>,
+    /// The launch-info trim of the load's HIP and CUDA devices.
+    launch_info: LaunchInfo,
 }
 
 /// Wait for `device`'s queued work, then hand the pages no live tensor uses
@@ -3058,6 +3063,72 @@ fn return_device_memory(device: &Device) {
     // Best effort: a lost device fails the wait, and dropping must not fail.
     let _ = device.sync();
     device.memory_cleanup();
+}
+
+/// Passes between two trims of [`LaunchInfo`]. With 32, Gemma 4 E2B Q4_0 on a
+/// Radeon AI PRO R9700 (ROCm) decodes requests of shuffled prompt lengths at
+/// a flat 176-181 tokens/s (about 176 with 64, 172 with 128); the trims cost
+/// about 1.5% when every request repeats one prompt (183 instead of 186).
+const LAUNCH_INFO_PASSES: u32 = 32;
+
+/// Empties the launch-info cache of the devices whose runtime keeps it among
+/// the tensors, every [`LAUNCH_INFO_PASSES`] passes.
+///
+/// CubeCL 0.11's HIP and CUDA runtimes keep the info buffer (shapes, strides,
+/// scalars) of every distinct launch for reuse, up to 4,096 per stream,
+/// evicted least recently used, in the pool that also serves every
+/// allocation of at most 64 KiB, so every decode activation. Every new prompt
+/// length and every new position adds entries, and each reservation in that
+/// pool coalesces and scans all the slices of its page: with a page full of
+/// cached entries the host spends more time there than the device computes.
+/// On ROCm, Gemma 4 E2B decoding fell from about 180 to under 30 tokens/s
+/// within 20 requests of distinct prompt lengths; at 43 tokens/s a 23 ms
+/// step held 4.9 ms of device work. `Device::memory_cleanup` empties the
+/// cache and returns the pages no tensor uses. wgpu (Vulkan, Metal) keeps
+/// launch info in a memory of its own, at most 512 entries, and is left
+/// alone. CubeCL's main branch moves the info out of the tensor pools
+/// (tracel-ai/cubecl#2420), which makes this unnecessary.
+struct LaunchInfo {
+    /// The HIP and CUDA devices of the load, each once.
+    devices: Vec<Device>,
+    /// Passes since the last trim.
+    passes: u32,
+}
+
+impl LaunchInfo {
+    /// The trim of the devices of `locals` (opened as `devices`, in the same
+    /// order) that run on HIP or CUDA.
+    fn new(locals: &[LocalDevice], devices: &[Device]) -> Self {
+        let mut trimmed: Vec<Device> = Vec::new();
+        for (local, device) in locals.iter().zip(devices) {
+            if matches!(local, LocalDevice::Rocm(_) | LocalDevice::Cuda(_))
+                && !trimmed.contains(device)
+            {
+                trimmed.push(device.clone());
+            }
+        }
+        Self {
+            devices: trimmed,
+            passes: 0,
+        }
+    }
+
+    /// Count a pass, emptying the caches at every [`LAUNCH_INFO_PASSES`]th.
+    /// Called before the pass enqueues its work, so the cleanup's wait for
+    /// the stream finds at most the previous pass's tail.
+    fn pass(&mut self) {
+        if self.devices.is_empty() {
+            return;
+        }
+        self.passes += 1;
+        if self.passes < LAUNCH_INFO_PASSES {
+            return;
+        }
+        self.passes = 0;
+        for device in &self.devices {
+            device.memory_cleanup();
+        }
+    }
 }
 
 impl Drop for GpuTransformer {
@@ -3812,6 +3883,7 @@ impl GpuTransformer {
                 Some(store) => Some(Arc::clone(store.shared())),
                 None => tiers.map(|(_, plan)| Arc::clone(plan.store.shared())),
             },
+            launch_info: LaunchInfo::new(&locals, &devices),
         })
     }
 
@@ -3897,6 +3969,7 @@ impl GpuTransformer {
         batch: &Batch<'_>,
         input: Option<Carry>,
     ) -> Result<StageOut, CucaError> {
+        self.launch_info.pass();
         let (tokens, segs) = self.plan_batch(batch)?;
         let ran = match (self.range.first, input) {
             (0, None) => {
