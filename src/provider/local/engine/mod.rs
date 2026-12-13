@@ -500,14 +500,15 @@ impl Rate {
 /// probes.
 ///
 /// It measures plain decoding first (two rounds after a discarded warm-up),
-/// then speculation. While plain decoding is faster it re-probes with
-/// `PROBE_ROUNDS` speculative rounds after `probe_every` plain rounds,
-/// doubling the interval after every failed probe up to `MAX_PROBE_EVERY`,
-/// so a text that never benefits costs about `PROBE_ROUNDS /
-/// MAX_PROBE_EVERY` of the speculative round cost; while speculation is
-/// faster it refreshes the plain estimate with two plain rounds every
-/// `REFRESH_EVERY` rounds. State: two [`Rate`]s and four counters per
-/// concurrency class.
+/// then speculation, dropping at most `OUTLIER_SKIPS` speculative rounds
+/// slower than `OUTLIER` times plain decoding as compiles. While plain
+/// decoding is faster it re-probes with `PROBE_ROUNDS` speculative rounds
+/// every `PROBE_EVERY` rounds, doubling the interval after every failed probe
+/// (not after the first measurement) up to `MAX_PROBE_EVERY`, so a text that
+/// never benefits costs about `PROBE_ROUNDS / MAX_PROBE_EVERY` of the
+/// speculative round cost; while speculation is faster it refreshes the plain
+/// estimate with two plain rounds every `REFRESH_EVERY` rounds. State: two
+/// [`Rate`]s and five counters per concurrency class.
 #[cfg(feature = "provider-local-drafters")]
 #[derive(Debug, Clone, Default)]
 struct Governor {
@@ -519,6 +520,8 @@ struct Governor {
     /// Rounds since the last probe (plain mode) or refresh (speculative mode).
     since: u32,
     probe_every: u32,
+    /// Speculative rounds dropped as outliers, at most `OUTLIER_SKIPS`.
+    outliers: u32,
     /// Test-only: every round drafts once `forced` is spent.
     #[cfg(test)]
     always: bool,
@@ -537,6 +540,9 @@ impl Governor {
     /// Slowdown factor beyond which an early speculative round counts as a
     /// compile, not a measurement.
     const OUTLIER: f64 = 6.0;
+    /// Outlier rounds dropped before slow rounds count: a drafter that is
+    /// always that slow must still turn off.
+    const OUTLIER_SKIPS: u32 = 2;
 
     /// Whether the next round should draft.
     fn want_spec(&mut self) -> bool {
@@ -584,15 +590,21 @@ impl Governor {
         if secs <= 0.0 {
             return;
         }
-        let was_probe = spec && self.spec.value() < self.plain.value() * Self::MARGIN;
+        // A round of the first measurement is not a probe.
+        let was_probe = spec
+            && self.spec.n >= Self::MIN_SAMPLES
+            && self.spec.value() < self.plain.value() * Self::MARGIN;
         // A round more than `OUTLIER` times slower than plain decoding is a
         // first-shape compile (GPU autotune, shader build), not a cost the
-        // next rounds will pay: keep it out of the estimate.
+        // next rounds will pay: keep it out of the estimate, up to
+        // `OUTLIER_SKIPS` times.
         if spec
             && self.plain.n >= Self::MIN_SAMPLES
             && self.spec.n < Self::MIN_SAMPLES
+            && self.outliers < Self::OUTLIER_SKIPS
             && tokens as f64 / secs * Self::OUTLIER < self.plain.value()
         {
+            self.outliers += 1;
             return;
         }
         self.plain.age();
@@ -2581,6 +2593,55 @@ mod tests {
         assert!(spec_rounds < 120, "{spec_rounds}");
     }
 
+    /// A drafter 7x slower than plain decoding on every round (not only the
+    /// first-shape compiles the outlier rule drops) turns off.
+    #[test]
+    #[cfg(feature = "provider-local-drafters")]
+    fn governor_turns_off_speculation_slower_than_the_outlier_bound() {
+        let (tokens, secs, spec_rounds) = simulate(1, 7.0, 2000);
+        assert!(spec_rounds < 40, "{spec_rounds}");
+        let speed = tokens as f64 / secs;
+        assert!(speed > 0.85, "{speed}");
+    }
+
+    /// A losing drafter is probed every 16 rounds after its first
+    /// measurement, the interval doubling after each failed probe up to 256.
+    #[test]
+    #[cfg(feature = "provider-local-drafters")]
+    fn governor_probe_interval_doubles_from_sixteen() {
+        let mut g = Governor::default();
+        // Round indices at which a speculative run starts.
+        let mut starts = Vec::new();
+        let mut last = false;
+        for round in 0..2000 {
+            let spec = g.want_spec();
+            if spec && !last {
+                starts.push(round);
+            }
+            last = spec;
+            if spec {
+                g.record(true, 1, 2.5);
+            } else {
+                g.record(false, 1, 1.0);
+            }
+        }
+        // The first run is the measurement; each probe starts `interval`
+        // rounds after the previous run ended (that run's rounds not counted).
+        let gaps: Vec<usize> = starts
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| {
+                let run = if i == 0 {
+                    3
+                } else {
+                    Governor::PROBE_ROUNDS as usize
+                };
+                w[1] - w[0] - run + 1
+            })
+            .collect();
+        assert_eq!(gaps[..6], [16, 32, 64, 128, 256, 256], "{starts:?}");
+    }
+
     #[test]
     #[cfg(feature = "provider-local-drafters")]
     fn governor_recovers_when_the_text_becomes_predictable() {
@@ -3165,9 +3226,23 @@ mod tests {
         ctx: usize,
         device: LocalDevice,
     ) -> Engine {
+        gpu_engine_with(model, ctx, device, 0.0, None, 1)
+    }
+
+    /// [`gpu_engine`] at `temperature` with `seed`, serving `max_sequences`
+    /// sequences.
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
+    fn gpu_engine_with(
+        model: &crate::provider::local::model::tiny::TinyModel,
+        ctx: usize,
+        device: LocalDevice,
+        temperature: f32,
+        seed: Option<u64>,
+        max_sequences: usize,
+    ) -> Engine {
         use crate::provider::local::model::gpu::GpuTransformer;
         let content = gguf::Content::open(&model.path).unwrap();
-        let (sizing, step) = testing::tiny_sizing(ctx, 1, None, None);
+        let (sizing, step) = testing::tiny_sizing(ctx, max_sequences, None, None);
         let gpu = GpuTransformer::load_placed(
             &content,
             ctx,
@@ -3178,7 +3253,118 @@ mod tests {
             &super::super::EngramCache::default(),
         )
         .unwrap();
-        testing::engine_over(Model::Gpu(gpu), ctx, 0.0, None, sizing, step)
+        testing::engine_over(Model::Gpu(gpu), ctx, temperature, seed, sizing, step)
+    }
+
+    /// A greedy and a sampled (seeded) request decoding together on a GPU,
+    /// whose steps then read logits back instead of device picks: each reply
+    /// equals the request's own solo run on the same GPU.
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
+    #[test]
+    fn gpu_greedy_and_sampled_requests_decode_together_as_alone() {
+        let Some(device) = test_gpu() else {
+            return;
+        };
+        let sampling = |seed: u64| {
+            move |job: &mut Job| {
+                job.temperature = Some(1.0);
+                job.seed = Some(seed);
+            }
+        };
+        let (greedy_prompt, sampled_prompt): (&[u32], &[u32]) =
+            (&PROMPT, &[2, 13, 12, 11, 10, 9, 13]);
+        for (label, model) in [
+            ("gemma4", write_tiny_model()),
+            ("qwen35", write_qwen35(&TinyQwen35::default())),
+        ] {
+            let greedy_alone = run(
+                &mut gpu_engine_with(&model, 32, device, 0.0, None, 1),
+                greedy_prompt,
+                Some(12),
+            );
+            // The first seed whose reply outlasts one token, so the two
+            // requests share decode steps.
+            let (seed, sampled_alone) = (1..=16)
+                .map(|seed| {
+                    let mut e = gpu_engine_with(&model, 32, device, 0.0, None, 1);
+                    (
+                        seed,
+                        run_with(&mut e, sampled_prompt, Some(12), sampling(seed)),
+                    )
+                })
+                .find(|(_, out)| completion_tokens(out) > Some(1))
+                .expect("a seed whose sampled reply decodes");
+            let sampled = sampling(seed);
+            let mut e = gpu_engine_with(&model, 32, device, 0.0, None, 2);
+            let mut client = |prompt: &[u32], edit: &dyn Fn(&mut Job)| {
+                let (tx, rx) = mpsc::channel(1024);
+                let meta = ResponseMetadataHandle::empty();
+                let mut job = super::testing::job(prompt, Some(12), tx, meta.clone());
+                edit(&mut job);
+                e.submit(job);
+                (rx, meta)
+            };
+            let clients = [
+                client(greedy_prompt, &|_| {}),
+                client(sampled_prompt, &sampled),
+            ];
+            e.run_until_idle();
+            let [greedy_together, sampled_together] = clients.map(|(mut rx, meta)| {
+                let mut items = Vec::new();
+                while let Ok(item) = rx.try_recv() {
+                    items.push(item);
+                }
+                Outcome {
+                    items,
+                    metadata: meta.take(),
+                }
+            });
+            assert_same_reply(&greedy_together, &greedy_alone, &format!("{label} greedy"));
+            assert_same_reply(
+                &sampled_together,
+                &sampled_alone,
+                &format!("{label} sampled"),
+            );
+            assert!(
+                completion_tokens(&greedy_together).unwrap() > 1
+                    && completion_tokens(&sampled_together).unwrap() > 1,
+                "{label}: both requests decode: {:?} {:?}",
+                greedy_together.items,
+                sampled_together.items
+            );
+        }
+    }
+
+    /// The Qwen 3.5 in-trunk head on a GPU drafting for a sampled request
+    /// (its steps hand `pick` the logits, over the whole vocabulary or a
+    /// list's ranked rows): a fixed seed reproduces the reply, its usage and
+    /// the draft counters.
+    #[cfg(all(feature = "provider-local-gpu", feature = "provider-local-drafters"))]
+    #[test]
+    fn gpu_in_trunk_head_with_sampling_is_reproducible_for_a_seed() {
+        use super::super::DraftVocab;
+        use crate::provider::local::model::tiny::VOCAB;
+        let Some(device) = test_gpu() else {
+            return;
+        };
+        let model = write_qwen35(&TinyQwen35::default());
+        let content = gguf::Content::open(&model.path).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "cuca-engine-gpu-sampled-vocab-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("# n_vocab={VOCAB}\n2 9 10 11 12\n8 13 14\n")).unwrap();
+        for vocab in [DraftVocab::Prefix, DraftVocab::File(path.clone())] {
+            seeded_run_is_reproducible(|| {
+                let mut e = gpu_engine_with(&model, 32, device, 1.0, Some(5), 1);
+                let drafter = Drafter::open_in_trunk(&content, &e.model, &vocab).unwrap();
+                e.set_drafter(drafter);
+                e.draft_tokens = 3;
+                e.force_speculation();
+                e
+            });
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Greedy output of `model` on the GPU `device` (`ctx` positions, at most

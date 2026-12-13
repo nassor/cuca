@@ -70,7 +70,8 @@ These items are reached by path, not from the root:
 
 | Needs | Items |
 |---|---|
-| `provider-local` | `BatchingConfig`, `ConvertConfig`, `DownloadProgress`, `DownloadProgressCallback`, `DraftStats`, `DrafterSource`, `EngramCache`, `EngramQuant`, `EngramStats`, `ExpertHeat`, `ExpertPlacement`, `ExpertTierStats`, `ExpertTiers`, `GenerationReport`, `GpuAdapter`, `GpuInfo`, `LocalCapabilities`, `LocalDevice`, `LocalGeneration`, `LocalModel`, `LocalModelConfig`, `ModelPart`, `ModelPreset`, `ModelSource`, `ModelTemplate`, `PresetPart`, `PresetTemplate`, `SamplingConfig`, `ServingStats`, `WeightQuant` |
+| `provider-local` | `BatchingConfig`, `CarryDtype`, `ConvertConfig`, `DownloadProgress`, `DownloadProgressCallback`, `DraftStats`, `DraftVocab`, `DrafterSource`, `EngramCache`, `EngramQuant`, `EngramStats`, `ExpertHeat`, `ExpertPlacement`, `ExpertTierStats`, `ExpertTiers`, `GenerationReport`, `GpuAdapter`, `GpuInfo`, `KvExportConfig`, `LocalCapabilities`, `LocalDevice`, `LocalGeneration`, `LocalModel`, `LocalModelConfig`, `ModelPart`, `ModelPreset`, `ModelSource`, `ModelTemplate`, `PresetPart`, `PresetTemplate`, `PromptTokens`, `RemoteStage`, `SamplingConfig`, `ServingStats`, `StageRange`, `WeightQuant` |
+| `provider-local-distributed` | `KvExport`, `KvImport`, `MAX_STAGE_FRAME_BYTES`, `MAX_STAGE_STREAMS`, `STAGE_COMPUTE_HEADER`, `STAGE_STREAM_UPGRADE`, `StageReply`, `StageStats`, `StageStreamSlot` |
 
 ### Plugins
 

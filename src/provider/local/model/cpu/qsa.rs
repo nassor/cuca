@@ -148,33 +148,48 @@ fn angles(rope: &CosSin, pos: usize) -> (&[f32], &[f32]) {
 pub(super) type Runs = Vec<Vec<(usize, usize)>>;
 
 impl Transformer {
-    /// Write the raw keys of the rows of `calls` (all one sparse-attention
-    /// layer's) and the pooled keys of the groups they complete, then return
-    /// per call `None` (every row dense) or one run list per row. `h` is the
-    /// layer's input over every call's rows.
+    /// [`Transformer::index_write`] then [`Transformer::index_select`] over
+    /// `h`, the layer's input over every call's rows.
     pub(super) fn index_rows(
         &self,
         calls: &[AttnCall<'_>],
         ix: &Indexer,
         h: &Tensor,
     ) -> candle_core::Result<Vec<Option<Runs>>> {
-        let Some(first) = calls.first() else {
-            return Ok(Vec::new());
-        };
-        let spec = ix.spec;
-        let (dim, ratio) = (spec.dim, spec.ratio);
-        let rope = first
-            .spec
+        let n_embd = h.dim(2)?;
+        let rows = h.flatten_all()?.to_vec1::<f32>()?;
+        self.index_write(calls, ix, &rows, n_embd)?;
+        self.index_select(calls, ix, &rows, n_embd)
+    }
+
+    /// The rotary table of the sparse-attention layer `call` belongs to.
+    fn index_rope(&self, call: &AttnCall<'_>) -> candle_core::Result<&CosSin> {
+        call.spec
             .rope
             .and_then(|r| self.host_ropes.get(r))
             .ok_or_else(|| {
                 candle_core::Error::msg("a sparse-attention layer needs its rotary table")
-            })?;
-        let n_embd = h.dim(2)?;
-        let rows = h.flatten_all()?.to_vec1::<f32>()?;
-        let raw = mm(&ix.k_proj, &rows, n_embd)?;
+            })
+    }
+
+    /// Write the raw keys of the rows of `calls` (all one sparse-attention
+    /// layer's) and the pooled keys of the groups they complete; `rows` is
+    /// the layer's input over every call's rows, `n_embd` floats each.
+    pub(super) fn index_write(
+        &self,
+        calls: &[AttnCall<'_>],
+        ix: &Indexer,
+        rows: &[f32],
+        n_embd: usize,
+    ) -> candle_core::Result<()> {
+        let Some(first) = calls.first() else {
+            return Ok(());
+        };
+        let spec = ix.spec;
+        let (dim, ratio) = (spec.dim, spec.ratio);
+        let rope = self.index_rope(first)?;
+        let raw = mm(&ix.k_proj, rows, n_embd)?;
         let eps = self.hp.eps as f32;
-        let mut out = Vec::with_capacity(calls.len());
         for call in calls {
             let access = call.index.ok_or_else(|| {
                 candle_core::Error::msg("a sparse-attention layer needs its index rows")
@@ -211,6 +226,30 @@ impl Transformer {
                 let at = store.at(rank)?;
                 store.rows_mut()[at + dim..at + 2 * dim].copy_from_slice(&pooled);
             }
+        }
+        Ok(())
+    }
+
+    /// Per call of `calls` (whose index rows [`Transformer::index_write`]
+    /// wrote), `None` when every row attends densely, else one run list per
+    /// row; `rows` is the layer's input over every call's rows, `n_embd`
+    /// floats each.
+    pub(super) fn index_select(
+        &self,
+        calls: &[AttnCall<'_>],
+        ix: &Indexer,
+        rows: &[f32],
+        n_embd: usize,
+    ) -> candle_core::Result<Vec<Option<Runs>>> {
+        let Some(first) = calls.first() else {
+            return Ok(Vec::new());
+        };
+        let spec = ix.spec;
+        let (dim, ratio) = (spec.dim, spec.ratio);
+        let rope = self.index_rope(first)?;
+        let eps = self.hp.eps as f32;
+        let mut out = Vec::with_capacity(calls.len());
+        for call in calls {
             if (0..call.t).all(|i| spec.dense(call.start + i)) {
                 out.push(None);
                 continue;
@@ -228,10 +267,13 @@ impl Transformer {
                     qsa::rotate(head, cos, sin);
                 }
             }
+            let access = call.index.ok_or_else(|| {
+                candle_core::Error::msg("a sparse-attention layer needs its index rows")
+            })?;
+            let store = &Store::open(access, &spec);
             let picks: Vec<Mutex<Vec<(usize, usize)>>> =
                 (0..call.t).map(|_| Mutex::new(Vec::new())).collect();
             let failed = Mutex::new(None);
-            let store = &store;
             for_each(call.t, call.t > 1, Vec::new, |scores: &mut Vec<f32>, i| {
                 let rank = call.start + i;
                 let visible = spec.visible(rank);

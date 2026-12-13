@@ -1,12 +1,12 @@
 [package]
 name = "cuca"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Compact Universal Client for Agents: an asynchronous LLM client that parses multi-modal SSE streams into typed blocks behind one unified request/response abstraction."
 repository = "https://github.com/nassor/cuca"
 homepage = "https://nassor.github.io/cuca/"
-license = "Apache-2.0"
+license = "Apache-2.0 AND MIT"
 authors = ["Nassor Frazier-Silva <nassor@gmail.com>"]
 
 # docs.rs builds with default features; default = [] would trip the lib.rs
@@ -83,7 +83,8 @@ doctest = false
 #   the info line naming the adapter a device opened), tiktoken-rs
 #   (plugin-memory + plugin-cost), sha2 (provider-anthropic + service-prompt-cache +
 #   provider-local-download + provider-local-convert), and reqwest/rustls-no-provider + rustls
-#   (providers + plugin-web-search + provider-local-download + provider-local-distributed).
+#   (providers + plugin-web-search + plugin-mcp + provider-local-download +
+#   provider-local-distributed).
 #   reqwest is built with default-features = false; HTTPS users explicitly
 #   enable its rustls backend, with aws-lc-rs as the crypto provider (src/tls.rs).
 # - opentelemetry_sdk is optional under plugin-telemetry (used only by that plugin's tests).
@@ -120,8 +121,9 @@ provider-local = ["config-kdl", "dep:candle-core", "dep:candle-nn", "dep:half", 
 # rustls; sha2 verifies each downloaded file).
 provider-local-download = ["provider-local", "dep:reqwest", "reqwest/rustls-no-provider", "dep:rustls", "dep:sha2"]
 # Safetensors checkpoint to GGUF (`ModelSource::Checkpoint`, `Dir`): fs4 answers the
-# free-space preflight, tokenizers supplies the Engram token-map normalizers, sha2 keys
-# a directory's cached conversion.
+# free-space preflight, tokenizers supplies the Engram token-map normalizers of
+# DeepSeek-V4.1 checkpoints (used only with provider-local-deepseek41; candle-core
+# compiles it anyway), sha2 keys a directory's cached conversion.
 provider-local-convert = ["provider-local", "dep:fs4", "dep:tokenizers", "dep:sha2"]
 # Speculative decoding: every drafter, the governor, `draft_vocab`.
 provider-local-drafters = ["provider-local"]
@@ -151,7 +153,11 @@ provider-local-rocm = ["provider-local-gpu", "burn/rocm"]
 # Essential agentic & infrastructural capability plugins: each implements CucaPlugin
 # and runs on the request pipeline. The tier is flat — no plugin feature enables
 # another plugin feature, and none may name a service-* feature.
-plugin-mcp = ["dep:rmcp", "dep:tokio"]
+# Self-contained HTTPS like plugin-web-search: rmcp's `reqwest-tls-no-provider` turns on
+# reqwest's rustls backend, and the Streamable HTTP transport installs the aws-lc-rs
+# provider (src/tls.rs) before rmcp builds its client. The direct reqwest (the one rmcp
+# already pulls in) is what src/tls.rs's client helpers name.
+plugin-mcp = ["dep:rmcp", "dep:tokio", "dep:reqwest", "rmcp/reqwest-tls-no-provider", "dep:rustls"]
 # plugin-sandbox: enables wasmtime's `wat` feature so the tests pass WAT text, and reuses
 # the optional base64 for the `wasm` tool-call argument decoding.
 plugin-sandbox = ["dep:wasmtime", "dep:base64", "wasmtime/wat"]
@@ -267,9 +273,9 @@ rmcp = { version = "3.13", optional = true, features = ["client", "transport-chi
 # epochs, StoreLimits). Off: cache (zstd-sys), component model, wit-parser,
 # compile-time-builtins, async fibers, profiling (ittapi), coredump,
 # debug-builtins, addr2line, demangle, pooling allocator.
-wasmtime = { version = "51", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "gc", "gc-drc", "gc-null", "gc-copying", "threads", "parallel-compilation", "backtrace"] }
+wasmtime = { version = "51.0.1", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "gc", "gc-drc", "gc-null", "gc-copying", "threads", "parallel-compilation", "backtrace"] }
 tiktoken-rs = { version = "0.12", optional = true }
-jsonschema = { version = "0.65", optional = true, default-features = false }
+jsonschema = { version = "0.66", optional = true, default-features = false }
 opentelemetry = { version = "0.33", optional = true }
 # `testing` provides InMemoryMetricExporter; `metrics` is its signal feature.
 # The plain `PeriodicReader` runs its export loop on a dedicated OS thread (no Tokio
@@ -282,7 +288,7 @@ kdl = { version = "6.7", optional = true, default-features = false, features = [
 # this crate pins stable 1.100, forbids `unsafe` and reaches the vector units
 # through it): `f32x8` for the vector store's cosine scan, and the i16 multiply-add
 # and f32 lanes of provider-local's row-batched quantized matmul (`model/qmm.rs`).
-wide = { version = "1.7", optional = true }
+wide = { version = "1.8", optional = true }
 # provider-local: candle for CPU tensors and float matmuls (every quantized matmul runs
 # on the crate's own row-batched kernel, model/qmm.rs); half for f16 block scales;
 # minijinja (+pycompat for the chat templates' Python string methods).

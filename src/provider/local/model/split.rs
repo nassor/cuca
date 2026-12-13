@@ -719,6 +719,13 @@ mod model {
             self.back.reset_slot(slot);
         }
 
+        /// Whether the rows of the pools can move between nodes: as the GPU
+        /// half's (the CPU half's always can).
+        #[cfg(feature = "provider-local-distributed")]
+        pub(crate) fn transfers_kv(&self) -> bool {
+            self.back.transfers_kv()
+        }
+
         /// See [`Model::export_rows`](super::super::Model::export_rows): the
         /// CPU half's entries (the layers before the cut) and the GPU half's
         /// (the layers from it on), merged in layout order. The GPU half does
@@ -866,6 +873,29 @@ mod tests {
                 "{e:?}"
             );
         }
+    }
+
+    /// `qwen4exp` runs on one device: `gpu_layers` places it whole on the CPU
+    /// or the GPU and refuses every cut between them, and the legal values
+    /// are those two.
+    #[test]
+    #[cfg(feature = "provider-local-qwen4")]
+    fn a_gated_residual_model_is_not_split() {
+        let hp = hparams(&super::super::tiny::write_qwen4(
+            &super::super::tiny::TinyQwen4::default(),
+        ));
+        let n = hp.n_layer;
+        assert!(n >= 2, "the tiny Qwen4 has several layers");
+        assert_eq!(plan(&hp, 0).unwrap(), Placement::Cpu);
+        assert_eq!(plan(&hp, n).unwrap(), Placement::Gpu);
+        for k in 1..n {
+            let e = plan(&hp, k).unwrap_err();
+            assert!(
+                matches!(&e, CucaError::Config(m) if m.contains(&format!("gpu_layers {k}: `qwen4exp` runs on one device"))),
+                "{e:?}"
+            );
+        }
+        assert_eq!(legal_gpu_layers(&hp), vec![0, n]);
     }
 
     /// `Model::load` checks `gpu_layers` once the file is read and before a

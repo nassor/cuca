@@ -39,7 +39,7 @@ In `Cargo.toml`:
 
 ```toml,name=A provider and two plugins
 [dependencies]
-cuca = { version = "0.10", default-features = false, features = ["provider-openai", "plugin-memory", "plugin-guardrails"] }
+cuca = { version = "0.11", default-features = false, features = ["provider-openai", "plugin-memory", "plugin-guardrails"] }
 ```
 
 In a cargo command, name the features every time:
@@ -128,7 +128,7 @@ Eight features: seven HTTP adapters and one in-process engine. [Providers](@/pro
 | `provider-lmstudio` | LM Studio | `reqwest`, `tokio-stream` |
 | `provider-local` | The core of the in-process engine: a GGUF file (a path, or a Hugging Face file already in the cache) on the CPU, plain decoding, batching, prefix cache and tiered experts, for 17 of the 21 architectures as main models (DeepSeek-V4.1 and Qwen4 need their features, the drafter architectures `gemma4-assistant` and `mistral4-eagle` need `provider-local-drafters`); no HTTP, no llama.cpp, no C build | `config-kdl`, `candle-core`, `candle-nn`, `half`, `minijinja`, `minijinja-contrib`, `tokio`, `unicode-general-category`, `wide` |
 
-Every `reqwest` entry turns on its `rustls` TLS backend with `aws-lc-rs` as the crypto provider, so no feature needs OpenSSL, and on 64-bit Linux, macOS and Windows none needs CMake or NASM. `cuca::tls::ensure_crypto_provider` installs `aws-lc-rs` as the process default before cuca builds a client; an application that builds its own `reqwest` client first, without a TLS feature of its own, calls it at startup. `provider-local` itself pulls in none of `reqwest`, `rustls`, `sha2` or `fs4`; the part features below do. `tokenizers` is in every `provider-local` tree through `candle-core` (pure Rust); `provider-local-convert` adds cuca's own direct use of it.
+Every `reqwest` entry turns on its `rustls` TLS backend with `aws-lc-rs` as the crypto provider, so no feature needs OpenSSL, and on 64-bit Linux, macOS and Windows none needs CMake or NASM. `cuca::tls::ensure_crypto_provider` installs `aws-lc-rs` as the process default before cuca builds a client; an application that builds its own `reqwest` client first, without a TLS feature of its own, calls it at startup. `provider-local` itself pulls in none of `reqwest`, `rustls`, `sha2` or `fs4`; the part features below do. `tokenizers` is in every `provider-local` tree through `candle-core` (pure Rust); `provider-local-convert` adds cuca's own direct use of it, which only converting a DeepSeek-V4.1 checkpoint (with `provider-local-deepseek41`) exercises: its Engram token-map normalizers.
 
 ## Local part features
 
@@ -137,7 +137,7 @@ Seven features add parts to the `provider-local` core. Every configuration key e
 | Feature | What it adds | Pulls in |
 |---|---|---|
 | `provider-local-download` | Fetching model files, split parts and pinned chat templates from Hugging Face (a preset not yet in the cache) | `provider-local`, `reqwest`, `rustls`, `sha2` |
-| `provider-local-convert` | Converting a safetensors checkpoint to GGUF (`ModelSource::Checkpoint`, `Dir`); a checkpoint not yet fetched also needs `provider-local-download` | `provider-local`, `fs4`, `tokenizers` (direct use; also in the core through `candle-core`), `sha2` |
+| `provider-local-convert` | Converting a safetensors checkpoint to GGUF (`ModelSource::Checkpoint`, `Dir`); a checkpoint not yet converted also needs `provider-local-download` | `provider-local`, `fs4`, `tokenizers` (direct use for DeepSeek-V4.1 checkpoints only; also in the core through `candle-core`), `sha2` |
 | `provider-local-drafters` | Speculative decoding: every drafter, the governor, `draft_vocab` (`draft_vocab "qwen4"` also needs `provider-local-qwen4`) | `provider-local` |
 | `provider-local-distributed` | Layer stages (`stage`, `remote_stage`) and K/V transfer (`kv_export`), with the `LocalModel` methods that drive them (`kv_export`, `kv_hit`, `stage_call`, `stage_stats`, `is_stage`) | `provider-local`, `reqwest`, `rustls` |
 | `provider-local-deepseek41` | Architecture `deepseek41`, the DSpark drafter, converting a DeepSeek-V4.1 checkpoint | `provider-local` |
@@ -254,7 +254,7 @@ There are 24 examples in `examples/`. Run one with `cargo run --example <name> -
 
 | Field | Value |
 |---|---|
-| Package | `cuca`, version `0.10.0` |
+| Package | `cuca`, version `0.11.0` |
 | Edition | `2024` |
 | Minimum Rust | `1.100`; `rust-toolchain.toml` pins `1.100.0` |
 | License | `Apache-2.0` |

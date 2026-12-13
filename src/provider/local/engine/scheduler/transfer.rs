@@ -105,14 +105,15 @@ impl Engine {
     }
 
     /// Whether the engine can take blocks it did not compute: the prefix
-    /// store is on, and no drafter that observes every position would
-    /// replay the prompt over them.
+    /// store is on, no drafter that observes every position would replay the
+    /// prompt over them, and the model can write transferred rows
+    /// ([`Model::transfers_kv`](crate::provider::local::model::Model::transfers_kv)).
     pub(crate) fn imports_kv(&self) -> bool {
         #[cfg(feature = "provider-local-drafters")]
         let observes = self.observes();
         #[cfg(not(feature = "provider-local-drafters"))]
         let observes = false;
-        self.batching.prefix_cache && !observes
+        self.batching.prefix_cache && !observes && self.model.transfers_kv()
     }
 
     /// How many leading tokens of `ids` a request would read from the prefix
@@ -363,7 +364,7 @@ impl Engine {
     ) -> Result<u64, CucaError> {
         if !self.imports_kv() {
             return Err(local_err(
-                "this model replays a prompt for its drafter or keeps no prefix store: it takes no imported K/V",
+                "this model replays a prompt for its drafter, keeps no prefix store or cannot write transferred rows on its device: it takes no imported K/V",
             ));
         }
         // A peer that dropped its handle since the last turn has its blocks

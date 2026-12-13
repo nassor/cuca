@@ -49,8 +49,9 @@ pub(crate) enum Outcome {
     Ok = 0,
     /// The prompt is too short beyond the local cache to be worth a transfer.
     Skipped = 1,
-    /// The model's drafter replays the prompt, so imported rows would be
-    /// computed again.
+    /// The model takes no imported K/V (`LocalModel::imports_kv`): its
+    /// drafter replays the prompt, its prefix store is off, or its device
+    /// cannot write transferred rows.
     Drafter = 2,
     /// The named peer is not in the model's `kv_import.peers`.
     Unlisted = 3,

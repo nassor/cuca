@@ -5,7 +5,8 @@
 //! (see [`cpu::dflash`](super::cpu::dflash)) with two additions. The
 //! arithmetic follows Basalt's port of it (`src/models/qwen4exp/decode/
 //! dflash2.cpp` and `src/kernels/cuda/dense_ops.cu` of
-//! <https://github.com/jesdga95/basalt>, MIT License).
+//! <https://github.com/jesdga95/basalt>, MIT License, Copyright (c) 2026
+//! Jesús Gulfo; the notice ships as `draft_vocab/LICENSE-basalt`).
 //!
 //! - **Convolutions.** Each layer wraps its attention and its SwiGLU MLP in
 //!   a two-tap grouped dynamic convolution along the block's rows: the

@@ -63,11 +63,17 @@
 //!   (DeepSeek-V4.1's DSpark stages live in the target's own checkpoint: the
 //!   same `repo:revision` as `source` converts to the drafter's file next to
 //!   the model's), or `file="..."`/`dir="..."`, enabling self-speculative
-//!   decoding on the CPU; the acceptance counters print at the end. A preset
-//!   or path is the separate multi-token-prediction drafter of a Gemma 4
-//!   model (`gemma4-e2b-mtp-f16`); `"in-trunk"` uses the prediction head
-//!   inside the model's own file, which a Qwen 3.5 `*-MTP` GGUF carries (for
-//!   example `unsloth/Qwen3.5-0.8B-MTP-GGUF`; set `source file=...` to it).
+//!   decoding on the CPU or a GPU; it needs `--features
+//!   provider-local-drafters`, and the request's acceptance counters print at
+//!   the end. A preset or path is the separate multi-token-prediction drafter
+//!   of a Gemma 4 model (`gemma4-e2b-mtp-f16`); `"in-trunk"` uses the
+//!   prediction head inside the model's own file, which a Qwen 3.5 `*-MTP`
+//!   GGUF carries (for example `unsloth/Qwen3.5-0.8B-MTP-GGUF`; set `source
+//!   file=...` to it).
+//! - `draft_vocab`: the token ids a drafter that ranks a vocabulary (the
+//!   in-trunk head, a DFlash 2 drafter or the Gemma 4 assistant on a GPU)
+//!   drafts from: `"prefix"` (the default), `"full"`, the Qwen 4 list
+//!   `"qwen4"` or a list `file="ids.txt"` (see `DraftVocab`).
 //! - `device`: where the model runs: `cpu` (default), `vulkan`, `vulkan:<n>`,
 //!   `metal`, `cuda[:<n>]` or `rocm[:<n>]` (see `LocalDevice`). A GPU needs
 //!   its feature, e.g. `--features provider-local-vulkan`. `shards` lists
@@ -221,7 +227,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // routes to (`CucaClient` with `with_local_model` reaches the same
     // engine) and also reports the exact token counts when the stream ends.
     // Stage 4: drain the stream. Flushing after every chunk makes the streaming
-    // visible even when piped.
+    // visible even when piped. The drafter counters are totals since load:
+    // the snapshot leaves the warm-up's rounds out.
+    let drafted_before = model.draft_stats();
     let asked = Instant::now();
     let mut stream = model.generate(request).await?;
     let mut in_thinking = false;
@@ -265,13 +273,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let stats = model.draft_stats();
-    if let Some(rate) = stats.acceptance_rate() {
+    let (accepted, drafted, rounds) = (
+        stats.accepted - drafted_before.accepted,
+        stats.drafted - drafted_before.drafted,
+        stats.rounds - drafted_before.rounds,
+    );
+    if drafted > 0 {
         eprintln!(
-            "drafter: {} of {} drafted tokens accepted ({:.0}%) in {} rounds",
-            stats.accepted,
-            stats.drafted,
-            rate * 100.0,
-            stats.rounds
+            "drafter: {accepted} of {drafted} drafted tokens accepted ({:.0}%) in {rounds} rounds",
+            accepted as f64 / drafted as f64 * 100.0,
         );
     }
     if let Some(tiers) = model.expert_tier_stats() {

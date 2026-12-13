@@ -105,7 +105,7 @@ Memory reports its use on every request. A `ContextUsageObserver` receives a `Co
 
 `provider-local` allocates its K/V memory up front and bounds its queues. The K/V cache is the memory where a model keeps what it has already read, so it does not recompute it for each new token. [Limits and errors](@/local/limits-and-errors.md) has the full table.
 
-- K/V block pool: `BatchingConfig::kv_tokens` positions per full-attention group, default twice `context_length` on the CPU and `context_length` plus at most 4,096 on a GPU and on any node of a layer-stage chain, in blocks of 16. At the cap the least recently used unreferenced block is evicted. A running request that needs a block preempts the youngest one. Read it with `LocalModel::kv_cache_bytes()` and `serving_stats()`.
+- K/V block pool: `BatchingConfig::kv_tokens` positions per full-attention group, default twice `context_length` on the CPU and `context_length` plus at most 4,096 on a GPU and on any node of a layer-stage chain, in blocks of 16. Qwen 4's sparse-attention layers also keep an index row per position in a pool of the same size, counted in `kv_cache_bytes()`. At the cap the least recently used unreferenced block is evicted. A running request that needs a block preempts the youngest one. Read it with `LocalModel::kv_cache_bytes()` and `serving_stats()`.
 - Prefix store: the unreferenced full 16-position blocks of the same pool, least recently used first. At the cap the least recently used block is evicted, first when an allocation finds no free block. Read it with `ServingStats` (free and cached blocks, prefix hits).
 - Recurrent snapshots (hybrid models): `max_sequences + 4`. At the cap the least recently used snapshot is evicted. Read it with `ServingStats`.
 - Running sequences: `BatchingConfig::max_sequences`, 1 to 64, default 4. At the cap later requests wait. Read it with `ServingStats`.
@@ -114,11 +114,11 @@ Memory reports its use on every request. A `ContextUsageObserver` receives a `Co
 - Step rows: `BatchingConfig::max_step_tokens`, at most 2048, default the prefill chunk. At the cap decode rows come first and prompts prefill in the rest. No usage reading.
 - Tiered experts, RAM: `ExpertTiers::ram_bytes`. At the cap the coolest expert the pass no longer needs is evicted. Read it with `LocalModel::expert_tier_stats()`.
 - Tiered experts, device: `ExpertTiers::device_bytes`, GPU only. Same policy as the RAM tier. Read it with `LocalModel::expert_tier_stats()`.
-- Engram row cache (DeepSeek-V4.1): `EngramCache::ram_bytes`, 1 MiB to 1 TiB, default 4 GiB. A cached row counts its bytes plus 48 bytes of bookkeeping. At the cap the least recently used row is evicted, and a row evicted before its pass uses it is read again. Read it with `LocalModel::engram_stats()`.
+- Engram row cache (DeepSeek-V4.1's Engram table, Qwen 4's n-gram table): `EngramCache::ram_bytes`, 1 MiB to 1 TiB, default 4 GiB. A cached row counts its bytes plus 48 bytes of bookkeeping. At the cap the least recently used row is evicted, and a row evicted before its pass uses it is read again. Read it with `LocalModel::engram_stats()`.
 
 The K/V pool never grows. Only the oldest request, alone in a pool smaller than it needs, fails with a `CucaError::Provider`. The queues make callers wait and refuse nothing, which suits one in-process caller that can wait. See [Local configuration](@/local/configuration.md) and [Tiered experts](@/local/expert-tiers.md).
 
-The Engram table of a DeepSeek-V4.1 model stays in the model file. Reader threads (`EngramCache::reader_threads`, 1 to 64, default 16) fetch the distinct rows of each pass. The cache only decides how many rows are read twice.
+The Engram table of a DeepSeek-V4.1 model and the n-gram table of a Qwen 4 model stay in the model file. Reader threads (`EngramCache::reader_threads`, 1 to 64, default 16) fetch the distinct rows of each pass. The cache only decides how many rows are read twice.
 
 Converting a checkpoint to GGUF is bounded too. It streams one tensor at a time. DeepSeek-V4.1 streams blocks of rows through two buffers of at most 32 MiB of `f32`. See [Model files and downloads](@/local/model-sources.md).
 

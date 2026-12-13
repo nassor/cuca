@@ -29,8 +29,9 @@ impl LocalModel {
 
     /// Whether the engine takes imported K/V: false when its drafter
     /// observes every position (it would replay the imported prompt to feed
-    /// the drafter, so the rows would be computed twice) or the prefix store
-    /// is off.
+    /// the drafter, so the rows would be computed twice), the prefix store
+    /// is off, or the model cannot write transferred rows (layer stages,
+    /// tensor parallelism, `qwen4exp` on a GPU).
     pub fn imports_kv(&self) -> bool {
         self.inner.imports_kv
     }

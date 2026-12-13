@@ -174,8 +174,8 @@ Gemini nests all four fields under `generationConfig`, for example `generationCo
 
 - `ProviderEndpoint::Local` selects it, and `CucaClientBuilder::with_local_model` attaches the model. `build` fails when the selected provider is `Local` and no model is attached.
 - The CPU is the default device. `provider-local-vulkan`, `provider-local-metal`, `provider-local-cuda` and `provider-local-rocm` add a GPU engine that `LocalModelConfig::device` selects.
-- It does not use `tokio-stream`. It uses `reqwest` only for the one-time model download.
-- The engine is pure Rust. The one C crate in its dependency tree is `aws-lc-sys`, the C library behind `aws-lc-rs`, the TLS crypto provider of the download client.
+- It does not use `tokio-stream`. The core `provider-local` has no HTTP client and builds no C.
+- `provider-local-download` (model downloads) and `provider-local-distributed` (the layer-stage and K/V transport) add `reqwest` over rustls with `aws-lc-rs`, whose `aws-lc-sys` is the one C crate they bring. See [Build requirements](@/local/build-and-tests.md).
 
 See [Local (in-process)](@/local/_index.md) for a first run, [Choose a model](@/local/models.md) for the supported architectures and presets, and [Configuration](@/local/configuration.md) for every setting.
 

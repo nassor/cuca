@@ -197,7 +197,7 @@ An upstream is healthy when its last `/health` answered 200 within three interva
 The candidates are the healthy upstreams whose last `/v1/models` lists the model.
 
 - A request with no `model` works when the healthy upstreams all serve the same single model. Otherwise it is a 400 `invalid_request` with `param: "model"`.
-- A model no upstream has reported is a 404 `model_not_found` once every upstream has completed a poll and at least one is healthy. Otherwise the answer is a 503 `no_healthy_upstream`: before the first polls end (a failed poll counts, as for a server still loading), while no upstream is healthy, and for a model that only unhealthy upstreams list. While no upstream is healthy its message is `no healthy upstream`, as on `GET /health`.
+- A model no upstream has reported is a 404 `model_not_found` once every upstream has answered a poll and at least one is healthy. Otherwise the answer is a 503 `no_healthy_upstream`: while some upstream has never answered a poll (a server still loading, which may serve it), while no upstream is healthy, and for a model that only unhealthy upstreams list. While no upstream is healthy its message is `no healthy upstream`, as on `GET /health`.
 
 ## Policies
 

@@ -127,16 +127,17 @@ All fields are public. `LocalModel::load` checks the configuration before it sta
 | `experts` | `resident` | where a mixture of experts model keeps its experts |
 | `drafter` | none | a draft model for speculative decoding; see [Speculative decoding](@/local/drafting.md) |
 | `draft_tokens` | 5 | most tokens the drafter proposes per round, 1 to 16 |
+| `draft_vocab` | `"prefix"` | the token ids a drafter's draft steps rank; see [Draft vocabulary](@/local/drafting.md#draft-vocabulary) |
 | `convert` | `quant` `q8_0`, `engram_quant` `q8_0` | precision of a converted checkpoint |
 | `batching` | see [BatchingConfig](#batchingconfig) | how concurrent requests share the engine |
-| `engram` | 4 GiB, 16 threads | the row cache of an Engram table; see [Engram cache](#engram-cache) |
+| `engram` | 4 GiB, 16 threads | the row cache of an Engram or n-gram table; see [Engram cache](#engram-cache) |
 | `kv_export` | none | serve a prompt's K/V rows to a decode node; see below |
 | `remote_stage` | none | a worker that runs the first layers of the model; one node per worker |
 | `stage` | none | makes this model a worker that holds only some layers |
 | `shard_dirs` | none | extra directories searched for the parts of a split GGUF |
 | `on_download_progress` | none | download and conversion progress observer; Rust only |
 
-Some keys need a part feature: `drafter` and `draft_vocab` need `provider-local-drafters`; `kv_export`, `stage` and `remote_stage` need `provider-local-distributed`; `convert` applies only with `provider-local-convert`. With its feature off, `drafter`, `kv_export`, `stage` and `remote_stage` fail the load with `CucaError::Config` naming the feature (`draft_vocab` is refused without a `drafter` in every build). See [The feature matrix](@/reference/features.md#local-part-features).
+Some keys need a part feature: `drafter` and `draft_vocab` need `provider-local-drafters`, and `draft_vocab "qwen4"` also needs `provider-local-qwen4`; `kv_export`, `stage` and `remote_stage` need `provider-local-distributed`; `convert` applies only with `provider-local-convert`. With its feature off, `drafter`, `kv_export`, `stage` and `remote_stage` fail the load with `CucaError::Config` naming the feature (`draft_vocab` is refused without a `drafter` in every build). See [The feature matrix](@/reference/features.md#local-part-features).
 
 - `context_length`: an explicit value must be at least 1 and at most the model's own maximum, or the load fails with `context_length N exceeds the model maximum M`. The K/V memory it costs depends on the model; see [Limits and errors](@/local/limits-and-errors.md#how-much-memory-a-model-needs).
 - `device`: `cpu`, `vulkan`, `vulkan:<n>` (the n-th discrete GPU), `vulkan:integrated:<n>`, `metal` in the same three forms, `cuda` or `cuda:<n>`, `rocm` or `rocm:<n>`. Plain `vulkan` or `metal` is the adapter wgpu prefers for high performance, usually a discrete GPU. A GPU needs its cargo feature, or the load fails with `CucaError::Config` naming the feature. The load logs which adapter it took. See [Run on a GPU](@/local/gpu.md).
@@ -151,7 +152,7 @@ Some keys need a part feature: `drafter` and `draft_vocab` need `provider-local-
 - `drafter`: `drafter "in-trunk"` uses the prediction head inside the model's own file, on the CPU or a GPU (a `qwen35moe` head on a GPU only). Any source form of `source` names a separate drafter file. The pairings and limits are on [Speculative decoding](@/local/drafting.md).
 - `draft_vocab`: which token ids the draft steps of an in-trunk head or a DFlash 2 drafter rank: `"prefix"` (default), `"full"`, `"qwen4"` or `file="ids.txt"`. It needs one of those two drafters, or, as a list, the Gemma 4 assistant on a GPU (which otherwise ranks every id). See [Draft vocabulary](@/local/drafting.md#draft-vocabulary).
 - `chat_template` also replaces a template a preset pins, and it wins over `chat_template_file`.
-- `convert` applies to checkpoint sources only: `source dir=".."`, `source { checkpoint ..; }` and the `"repo:revision"` string. `quant` is `f16`, `q8_0`, `q4_0`, `q4_k_s`, `q4_k_m`, `q5_k_m` or `q6_k`. `engram_quant` is `q8_0`, `q4_0` or `bf16` and applies to DeepSeek-V4.1's Engram table only. A non-default value converts and caches next to the default one. See [Model files and downloads](@/local/model-sources.md) and [Run DeepSeek-V4.1](@/local/deepseek-v41.md).
+- `convert` applies to checkpoint sources only: `source dir=".."`, `source { checkpoint ..; }` and the `"repo:revision"` string. `quant` is `f16`, `q8_0`, `q4_0`, `q4_k_s`, `q4_k_m`, `q5_k_m` or `q6_k`. `engram_quant` is `q8_0`, `q4_0` or `bf16` and applies to DeepSeek-V4.1's Engram table and Qwen 4's n-gram embedding table only. A non-default value converts and caches next to the default one. See [Model files and downloads](@/local/model-sources.md) and [Run DeepSeek-V4.1](@/local/deepseek-v41.md).
 - `shard_dirs`: searched after the directory of the named first part, for a split GGUF whose parts sit on different volumes. See [Model files and downloads](@/local/model-sources.md).
 - `Debug` for `LocalModelConfig` prints `hf_token` as `<redacted>`.
 
@@ -247,7 +248,7 @@ batching kv_tokens=16384
 
 ## Engram cache
 
-Only DeepSeek-V4.1 has an Engram table. It is too large for memory, so the engine reads the rows it needs from the model file with a pool of reader threads and keeps the recently used rows in a cache. A model without an Engram table ignores this setting. In KDL: `engram ram_bytes="8g" reader_threads=32`, any subset.
+DeepSeek-V4.1 has an Engram table, and Qwen 4 an n-gram embedding table (11.52 GB in the `qwen4-35b-a3b-*` presets) read the same way. Such a table stays in the model file: the engine reads the rows it needs with a pool of reader threads and keeps the recently used rows in a cache. A model without one ignores this setting. In KDL: `engram ram_bytes="8g" reader_threads=32`, any subset.
 
 | Field | Default | Range |
 |---|---|---|
@@ -285,6 +286,6 @@ $env:RUSTFLAGS = "-C target-cpu=native"
 cargo run --release --example local_model --features provider-local-download -- --config examples/configs/local_model.kdl --prompt "Say hi"
 ```
 
-On stderr the example prints `load: <seconds> s` and `loaded on <device>` before the reply, and a `timing:` line after it with the prompt tokens, the time to the first block and the tokens per second. The reply text goes to stdout and depends on the model.
+On stderr the example prints `load: <seconds> s` and `loaded on <device>` before the reply; on a GPU it then sends a short warm-up request and prints a `warm-up:` line. After the reply a `timing:` line gives the prompt tokens, how many of them came from the prefix cache, the time to the first block and the tokens per second. The reply text goes to stdout and depends on the model.
 
 To run the live tests against a model, see [Integration tests](@/guides/integration-tests.md).

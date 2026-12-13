@@ -154,10 +154,9 @@ fn greedy_kernel(
     }
     let pinf = f32::reinterpret(0x7F80_0000u32);
 
-    let mut p = max - max;
+    let mut p = 0.0f32;
     if comptime![prob] {
-        let zero = max - max;
-        let mut sum = zero;
+        let mut sum = 0.0f32;
         if max > ninf {
             for k in 0..iters {
                 let c = k * units + u;
@@ -192,8 +191,8 @@ fn greedy_kernel(
         }
         let total = vals[0];
         // `max` finite (below +inf too) and a finite, positive sum.
-        if max > ninf && max < pinf && total > zero && total < pinf {
-            p = (zero + 1.0f32) / total;
+        if max > ninf && max < pinf && total > 0.0f32 && total < pinf {
+            p = 1.0f32 / total;
         }
     }
     if u == 0usize {

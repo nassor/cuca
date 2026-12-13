@@ -34,11 +34,13 @@
 //!   word padding adds at most 3 bytes per 256-value block). Up to
 //!   [`GEMV_ROWS`] input rows (decode, batched decode, verification) the
 //!   matrix-vector kernel of [`mk::dense_gemv`] dots the blocks with the
-//!   input in f32 (a Q8_0 block, read once, with up to 8 rows); more rows (prefill) multiply on the device's matrix cores
-//!   ([`mk::mma`]: the blocks decoded into shared-memory tiles, f16 operands,
-//!   f32 sums) when the kernel decodes the format (the 32-value legacy
-//!   formats, Q4_K, Q5_K, Q6_K, IQ4_XS), else dequantize slices of the
-//!   weight to f32 ([`mk::dense_dequant`]) for burn's float matmul. burn's
+//!   input in f32 (each block read once for up to `GEMV_TOKENS` (4) rows);
+//!   more rows (prefill) multiply on the device's matrix cores ([`mk::mma`]:
+//!   the blocks decoded into shared-memory tiles, f16 operands, f32 sums)
+//!   when the kernel decodes the format ([`mk::mma::supports`]: Q4_0, Q4_1,
+//!   Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K and
+//!   IQ4_XS), else dequantize slices of the weight to f32
+//!   ([`mk::dense_dequant`]) for burn's float matmul. burn's
 //!   own quantized matmul is not used by any weight (see [`linear`]). The
 //!   lookup tables of the I-quants are one device tensor per reader
 //!   ([`mk::tables_tensor`]) shared by every weight and expert bank of the
@@ -3081,8 +3083,8 @@ const LAUNCH_INFO_PASSES: u32 = 32;
 /// length and every new position adds entries, and each reservation in that
 /// pool coalesces and scans all the slices of its page: with a page full of
 /// cached entries the host spends more time there than the device computes.
-/// On ROCm, Gemma 4 E2B decoding fell from about 180 to under 30 tokens/s
-/// within 20 requests of distinct prompt lengths; at 43 tokens/s a 23 ms
+/// On ROCm, Gemma 4 E2B decoding fell from about 180 to 27 tokens/s
+/// within 30 requests of distinct prompt lengths; at 43 tokens/s a 23 ms
 /// step held 4.9 ms of device work. `Device::memory_cleanup` empties the
 /// cache and returns the pages no tensor uses. wgpu (Vulkan, Metal) keeps
 /// launch info in a memory of its own, at most 512 entries, and is left
@@ -3117,18 +3119,24 @@ impl LaunchInfo {
     /// Called before the pass enqueues its work, so the cleanup's wait for
     /// the stream finds at most the previous pass's tail.
     fn pass(&mut self) {
-        if self.devices.is_empty() {
+        if self.devices.is_empty() || !count_pass(&mut self.passes) {
             return;
         }
-        self.passes += 1;
-        if self.passes < LAUNCH_INFO_PASSES {
-            return;
-        }
-        self.passes = 0;
         for device in &self.devices {
             device.memory_cleanup();
         }
     }
+}
+
+/// Count a pass in `passes`: true, with the count back at 0, at every
+/// [`LAUNCH_INFO_PASSES`]th.
+fn count_pass(passes: &mut u32) -> bool {
+    *passes += 1;
+    if *passes < LAUNCH_INFO_PASSES {
+        return false;
+    }
+    *passes = 0;
+    true
 }
 
 impl Drop for GpuTransformer {
@@ -4793,6 +4801,26 @@ const SNAPSHOT_MISMATCH: &str = "the snapshot does not fit this model's recurren
 /// and their window pool is one tensor whose row is the key and the value.
 #[cfg(feature = "provider-local-distributed")]
 impl GpuTransformer {
+    /// Whether the rows of the pools can move between nodes: not with tensor
+    /// parallelism or sparse-attention index pools.
+    pub(crate) fn transfers_kv(&self) -> bool {
+        self.weights.len() == 1 && !self.indexed()
+    }
+
+    /// Whether a pool holds sparse-attention index rows.
+    fn indexed(&self) -> bool {
+        #[cfg(feature = "provider-local-qwen4")]
+        let indexed = self
+            .kv
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|p| p.index.is_some());
+        #[cfg(not(feature = "provider-local-qwen4"))]
+        let indexed = false;
+        indexed
+    }
+
     /// The weights of the one device the model runs on.
     ///
     /// # Errors
@@ -5021,13 +5049,7 @@ impl GpuTransformer {
     /// [`CucaError::Config`] for such a model.
     #[cfg(feature = "provider-local-qwen4")]
     fn refuse_transfer(&self) -> Result<(), CucaError> {
-        let indexed = self
-            .kv
-            .iter()
-            .flatten()
-            .flatten()
-            .any(|p| p.index.is_some());
-        if indexed {
+        if self.indexed() {
             return Err(CucaError::Config(format!(
                 "K/V transfer of `{}` is available on the CPU only",
                 self.arch().name()
@@ -8168,8 +8190,9 @@ const DEQUANT_SLICE_BYTES: usize = 64 << 20;
 
 /// `x [t, in]` times the `[out, in]` weight `w`, transposed: `[t, out]`.
 /// A weight in several row chunks runs one product per chunk and
-/// concatenates the outputs, except a weight of two or three packed chunks
-/// (formats may differ: a delta-net layer's projections of several dtypes)
+/// concatenates the outputs, except a weight of two to [`mk::GEMV_PARTS`] (4)
+/// packed chunks (formats may differ: a delta-net layer's projections of
+/// several dtypes)
 /// with at most [`GEMV_ROWS`] input rows, which is one launch of
 /// [`mk::dense_gemv_parts`], each chunk's columns the same bits as its own
 /// launch.
@@ -10306,8 +10329,9 @@ mod tests {
         );
 
         // The end of the cache is retained as is; any length inside it has
-        // no state (the GPU keeps no checkpoint and no verify record), so
-        // both engines fall back to the zero state.
+        // no state (the GPU keeps no checkpoint, and the last call was no
+        // verification, so it left no verify record), so both engines fall
+        // back to the zero state.
         assert_eq!(gpu.truncate_cache(99), cpu.truncate_cache(99), "{label}");
         assert_eq!(gpu.cache_len(), n, "{label}: the end of the cache");
         assert_eq!(gpu.truncate_cache(9), cpu.truncate_cache(9), "{label}");
@@ -10975,11 +10999,133 @@ mod tests {
                 &EngramCache::default(),
             )
             .unwrap();
+            assert!(!sharded.transfers_kv());
             let tables = vec![vec![0u32]; sharded.kv_layout().groups.len()];
             let e = sharded.export_rows(&tables, 0, 16, 16).unwrap_err();
             assert!(e.to_string().contains("tensor parallelism"), "{e}");
             let e = sharded.import_rows(&tables, 0, 16, 16, &[]).unwrap_err();
             assert!(e.to_string().contains("tensor parallelism"), "{e}");
+        }
+    }
+
+    /// A `qwen4exp` model on a GPU refuses what only the CPU engine serves
+    /// with [`CucaError::Config`]: `kv_export` at open and a layer stage at
+    /// load, and its engine takes no imported K/V (a decode node never
+    /// pulls rows its pools cannot hold), while the CPU engine of the same
+    /// file does.
+    #[test]
+    #[cfg(all(
+        feature = "provider-local-qwen4",
+        feature = "provider-local-distributed"
+    ))]
+    fn gpu_qwen4_refuses_stages_and_kv_transfer() {
+        use crate::provider::local::engine::{Engine, testing};
+        use crate::provider::local::{KvExportConfig, LocalModelConfig};
+        let Some(device) = test_device() else {
+            return;
+        };
+        let model = write_qwen4(&TinyQwen4::default());
+        let config = LocalModelConfig {
+            context_length: Some(Q4_CONTEXT),
+            device,
+            kv_export: Some(KvExportConfig::default()),
+            ..LocalModelConfig::default()
+        };
+        match Engine::open(&model.path, None, Arc::default(), &config, None) {
+            Err(CucaError::Config(m)) => assert!(
+                m.contains("K/V transfer of `qwen4exp` is available on the CPU only"),
+                "{m}"
+            ),
+            Err(e) => panic!("kv_export: not a configuration error: {e}"),
+            Ok(_) => panic!("kv_export: opened on {device:?}"),
+        }
+
+        let content = content_of(&model);
+        let sizing = Sizing::single(Q4_CONTEXT);
+        let stage = Model::load_stage(
+            &content,
+            Q4_CONTEXT,
+            device,
+            &ExpertPlacement::Resident,
+            &sizing,
+            &EngramCache::default(),
+            LayerRange { first: 0, end: 1 },
+        );
+        match stage {
+            Err(CucaError::Config(m)) => {
+                assert!(
+                    m.contains("layer stages of `qwen4exp` run on the CPU"),
+                    "{m}"
+                )
+            }
+            Err(e) => panic!("stage: not a configuration error: {e}"),
+            Ok(_) => panic!("stage: loaded on {device:?}"),
+        }
+
+        let engine =
+            |model: Model| testing::engine_over(model, Q4_CONTEXT, 0.0, None, sizing, Q4_CONTEXT);
+        let gpu = GpuTransformer::load(&content, Q4_CONTEXT, device).unwrap();
+        assert!(!gpu.transfers_kv());
+        assert!(!engine(Model::Gpu(gpu)).imports_kv());
+        let cpu = Transformer::load_dequantized(&content, Q4_CONTEXT).unwrap();
+        assert!(engine(Model::Cpu(cpu)).imports_kv());
+    }
+
+    /// The launch-info trim fires on the [`LAUNCH_INFO_PASSES`]th pass and
+    /// every one after, and on no other.
+    #[test]
+    fn launch_info_trims_every_launch_info_passes() {
+        let mut passes = 0;
+        let fired: Vec<u32> = (1..=3 * LAUNCH_INFO_PASSES)
+            .filter(|_| count_pass(&mut passes))
+            .collect();
+        assert_eq!(
+            fired,
+            vec![
+                LAUNCH_INFO_PASSES,
+                2 * LAUNCH_INFO_PASSES,
+                3 * LAUNCH_INFO_PASSES
+            ]
+        );
+        assert_eq!(passes, 0);
+    }
+
+    /// On a device whose runtime caches launch info among the tensors (HIP,
+    /// CUDA), more than [`LAUNCH_INFO_PASSES`] passes of distinct prompt
+    /// lengths, so trims in between, give the logits of a fresh load.
+    #[test]
+    fn launch_info_trims_leave_the_logits_unchanged() {
+        let Some(device) = test_device() else {
+            return;
+        };
+        if !matches!(device, LocalDevice::Rocm(_) | LocalDevice::Cuda(_)) {
+            println!("SKIP: {device:?} keeps no launch info among the tensors");
+            return;
+        }
+        let model = write_spec(&TinySpec {
+            context: 64,
+            ..TinySpec::llama()
+        });
+        let content = content_of(&model);
+        let ids = stream(0, 64);
+        let lengths = 1..=LAUNCH_INFO_PASSES as usize + 8;
+        let mut gpu = GpuTransformer::load(&content, 64, device).unwrap();
+        assert_eq!(gpu.launch_info.devices.len(), 1, "the device is trimmed");
+        let trimmed: Vec<Vec<f32>> = lengths
+            .clone()
+            .map(|n| {
+                gpu.truncate_cache(0);
+                gpu.forward(&ids[..n], 0, Want::Last).unwrap().unwrap()
+            })
+            .collect();
+        drop(gpu);
+        for (n, got) in lengths.zip(&trimmed).skip(LAUNCH_INFO_PASSES as usize - 2) {
+            let fresh = GpuTransformer::load(&content, 64, device)
+                .unwrap()
+                .forward(&ids[..n], 0, Want::Last)
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, &fresh, "{n} tokens");
         }
     }
 

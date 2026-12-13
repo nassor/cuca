@@ -1246,6 +1246,22 @@ impl Model {
         on_model!(self, m => m.is_hybrid())
     }
 
+    /// Whether this model's K/V rows can move between nodes
+    /// ([`Model::export_rows`], [`Model::import_rows`]): not with layer
+    /// stages, tensor parallelism or a GPU engine whose pools hold
+    /// sparse-attention index rows (`qwen4exp`).
+    #[cfg(feature = "provider-local-distributed")]
+    pub(crate) fn transfers_kv(&self) -> bool {
+        match self {
+            Model::Cpu(_) => true,
+            #[cfg(feature = "provider-local-gpu")]
+            Model::Gpu(m) => m.transfers_kv(),
+            #[cfg(feature = "provider-local-gpu")]
+            Model::Split(m) => m.transfers_kv(),
+            Model::Chain(_) => false,
+        }
+    }
+
     /// Most rows of one `Want::All` forward call after which every
     /// intermediate length can still be returned to with
     /// [`Model::rewind`]: unbounded unless the model is hybrid

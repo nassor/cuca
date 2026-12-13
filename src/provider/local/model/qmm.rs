@@ -112,7 +112,7 @@ fn interleave(h: &Halves) -> Quants {
         lanes[2 * l] = h[0][l];
         lanes[2 * l + 1] = h[1][l];
     }
-    Quants::new(lanes)
+    Quants::from_array(lanes)
 }
 
 /// The 16 nibble bytes of a block as 32 bytes `[lo0, hi0, lo1, hi1, ...]`:
@@ -121,7 +121,7 @@ fn interleave(h: &Halves) -> Quants {
 #[inline(always)]
 fn nibble_pairs(nibbles: &[u8]) -> i8x32 {
     let bytes: [i8; LANES] = std::array::from_fn(|i| nibbles[i] as i8);
-    let wide = i16x16::from_i8x16(i8x16::new(bytes)) & i16x16::splat(0xFF);
+    let wide = i16x16::from_i8x16(i8x16::from_array(bytes)) & i16x16::splat(0xFF);
     let pairs = (wide & i16x16::splat(0x0F)) | ((wide & i16x16::splat(0xF0)) << 4u32);
     i8x32::from_ne_bytes(pairs.to_ne_bytes())
 }
@@ -394,7 +394,7 @@ const INTERLEAVE: u8x32 = {
         at[2 * l + 1] = (l + LANES) as u8;
         l += 1;
     }
-    u8x32::new(at)
+    u8x32::from_array(at)
 };
 
 /// `d: f16`, then 32 signed bytes.
@@ -426,7 +426,7 @@ impl Legacy for Q8_0 {
     #[inline(always)]
     fn decode(block: &Self::Block) -> Quants {
         let bytes: [i8; QK] = std::array::from_fn(|i| block[2 + i] as i8);
-        Quants::from_i8x32(i8x32::new(bytes).shuffle(INTERLEAVE))
+        Quants::from_i8x32(i8x32::from_array(bytes).shuffle(INTERLEAVE))
     }
 }
 
@@ -439,7 +439,7 @@ const fn byte_table(values: &[i8; 16]) -> i8x32 {
         t[i] = values[i % 16];
         i += 1;
     }
-    i8x32::new(t)
+    i8x32::from_array(t)
 }
 
 /// The doubled E2M1 values an MXFP4 nibble selects (ggml's `kvalues_mxfp4`).
@@ -657,7 +657,8 @@ superblock!(
 /// 16 bytes as 16 lanes holding `0..=255`.
 #[inline(always)]
 fn bytes16(bytes: &[u8]) -> i16x16 {
-    i16x16::from_i8x16(i8x16::new(std::array::from_fn(|i| bytes[i] as i8))) & i16x16::splat(0xFF)
+    i16x16::from_i8x16(i8x16::from_array(std::array::from_fn(|i| bytes[i] as i8)))
+        & i16x16::splat(0xFF)
 }
 
 /// The quants of an entry whose elements `l` and `l + 16` are lane `l` of `a`
@@ -672,7 +673,7 @@ fn pair_lanes(a: i16x16, b: i16x16) -> Quants {
 /// (even lanes of [`Quants`]), `hi` for the elements `16..32` (odd lanes).
 #[inline(always)]
 fn pair_scale(lo: i16, hi: i16) -> Quants {
-    Quants::new(std::array::from_fn(|i| if i % 2 == 0 { lo } else { hi }))
+    Quants::from_array(std::array::from_fn(|i| if i % 2 == 0 { lo } else { hi }))
 }
 
 /// The 6-bit scale and min of sub-block `j` (0 to 7) out of the 12 packed
@@ -877,7 +878,7 @@ const SIGN_BYTES: [u64; 256] = {
 #[inline(always)]
 fn join_groups(groups: [u64; 4]) -> i8x32 {
     let [g0, g1, g2, g3] = groups;
-    i8x32::from_ne_bytes(u64x4::new([g0, g2, g1, g3]).to_ne_bytes())
+    i8x32::from_ne_bytes(u64x4::from_array([g0, g2, g1, g3]).to_ne_bytes())
 }
 
 /// Byte `i` of a half of [`join_groups`]' output that goes to byte `i` of the
@@ -890,7 +891,7 @@ const PAIR_BYTES: i8x32 = {
         at[i] = (i % 16 / 2 + 8 * (i % 2)) as i8;
         i += 1;
     }
-    i8x32::new(at)
+    i8x32::from_array(at)
 };
 
 /// 32 values of [`join_groups`] as [`Quants`].
@@ -921,7 +922,9 @@ fn signed(grid: i8x32, mask: i8x32) -> Quants {
 /// Eight grid words of 4 values as 32 bytes in [`join_groups`] order.
 #[inline(always)]
 fn join_words(w: [u32; 8]) -> i8x32 {
-    i8x32::from_ne_bytes(u32x8::new([w[0], w[1], w[4], w[5], w[2], w[3], w[6], w[7]]).to_ne_bytes())
+    i8x32::from_ne_bytes(
+        u32x8::from_array([w[0], w[1], w[4], w[5], w[2], w[3], w[6], w[7]]).to_ne_bytes(),
+    )
 }
 
 /// Byte `k` of [`join_groups`]' output belongs to the group whose sign byte is
@@ -933,7 +936,7 @@ const SIGN_OF: i8x32 = {
         at[k] = [0, 2, 1, 3][k / 8];
         k += 1;
     }
-    i8x32::new(at)
+    i8x32::from_array(at)
 };
 
 /// Bit `k % 8` as a byte: the sign bit of value `k` within its group.
@@ -944,7 +947,7 @@ const SIGN_BIT: i8x32 = {
         at[k] = (1u8 << (k % 8)) as i8;
         k += 1;
     }
-    i8x32::new(at)
+    i8x32::from_array(at)
 };
 
 /// The mask ([`signed`]) of four sign bytes (little-endian in `signs`), one per
@@ -1142,7 +1145,7 @@ fn decode_tq1_0(b: &[u8; iq::TQ1_0_BYTES], dst: &mut Dst) {
     for k in 0..2 {
         dst.quants[5 + k] = pair_lanes(trit(x, 2 * k), trit(x, 2 * k + 1)) - one;
     }
-    let tail = i16x16::new(std::array::from_fn(|l| {
+    let tail = i16x16::from_array(std::array::from_fn(|l| {
         let q = (i32::from(b[48 + l % 4]) * i32::from(POW3[l / 4])) & 0xFF;
         ((q * 3) >> 8) as i16
     }));
@@ -1247,7 +1250,7 @@ fn quantise_block(src: &[f32; QK], min: u8) -> Quantised {
         halves = [lo as f32 * d, hi as f32 * d];
     }
     Quantised {
-        quants: Quants::new(lanes),
+        quants: Quants::from_array(lanes),
         scale: d16.to_f32(),
         sum,
         halves,
@@ -1401,7 +1404,7 @@ impl Decoded {
 fn scale_products<const M: usize>(d: f32, sc: &[f32]) -> [f32; M] {
     let mut s = [0f32; M];
     if M == MR {
-        let four = f32x4::splat(d) * f32x4::new([sc[0], sc[1], sc[2], sc[3]]);
+        let four = f32x4::splat(d) * f32x4::from_array([sc[0], sc[1], sc[2], sc[3]]);
         s.copy_from_slice(&four.to_array());
     } else {
         for (p, &x) in s.iter_mut().zip(sc) {

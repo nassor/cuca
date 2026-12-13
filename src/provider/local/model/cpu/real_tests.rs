@@ -16,7 +16,8 @@
 //! ```
 //!
 //! ```sh
-//! RUSTFLAGS="-C target-cpu=native" cargo test --release --lib --features provider-local \
+//! RUSTFLAGS="-C target-cpu=native" cargo test --release --lib \
+//!   --features provider-local-convert,provider-local-deepseek41 \
 //!   real_model -- --nocapture
 //! ```
 //!

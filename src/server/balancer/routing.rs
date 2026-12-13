@@ -105,22 +105,22 @@ pub enum NoCandidate {
     /// the same single one.
     MissingModel,
     /// No upstream, healthy or not, has reported this model, while every
-    /// upstream has completed a poll and at least one is healthy.
+    /// upstream has answered a poll at least once and at least one is healthy.
     UnknownModel(String),
     /// No healthy upstream serves the model: it is listed only by unhealthy
-    /// upstreams, no upstream is healthy, or not every upstream has completed
-    /// a poll yet (the model lists are not all known).
+    /// upstreams, no upstream is healthy, or some upstream has never answered
+    /// a poll (the model lists are not all known).
     NoneHealthy,
 }
 
 /// The model of a request and the indexes of the healthy upstreams serving
 /// it, in upstream order.
 ///
-/// `warmed_up` says every upstream has completed a poll round (either
-/// result). An unknown model is a 404 only when the balancer has warmed up
-/// and at least one upstream is healthy, so that its model list is current;
-/// otherwise it is a 503 (the answer may simply not have arrived, or every
-/// upstream that could serve it is down).
+/// `warmed_up` says every upstream has answered a poll at least once, so that
+/// every model list is known. An unknown model is a 404 only when the
+/// balancer has warmed up and at least one upstream is healthy; otherwise it
+/// is a 503 (an upstream still loading may serve it, or every upstream that
+/// could serve it is down).
 ///
 /// # Errors
 ///
@@ -570,8 +570,7 @@ mod tests {
             resolve_model(Some("zzz"), &up, false),
             Err(NoCandidate::NoneHealthy)
         );
-        // With no upstream healthy (a failed first poll counts as a poll),
-        // an unknown name is a 503, never a 404.
+        // With no upstream healthy, an unknown name is a 503, never a 404.
         let all_down = [view("a", false, &a), view("b", false, &b)];
         assert_eq!(
             resolve_model(Some("zzz"), &all_down, true),

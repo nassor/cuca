@@ -92,8 +92,8 @@ struct Health {
     failures: u32,
     /// The last failure.
     error: Option<String>,
-    /// A poll round (either result) has completed.
-    polled: bool,
+    /// A poll has succeeded at least once, so the model list is known.
+    listed: bool,
     models: Arc<[String]>,
     model_info: Vec<UpstreamModel>,
     /// `Some(false)` once the upstream answered 404 to the stats route.
@@ -192,10 +192,10 @@ impl Upstream {
         self.health().model_info.clone()
     }
 
-    /// Whether a poll round has completed, so that its models are known or
-    /// known to be unreachable.
-    pub fn polled(&self) -> bool {
-        self.health().polled
+    /// Whether a poll has ever succeeded, so that its model list is known. A
+    /// failed poll does not count: a server still loading lists nothing yet.
+    pub fn listed(&self) -> bool {
+        self.health().listed
     }
 
     /// Whether the upstream is known to have no stats API.
@@ -242,7 +242,7 @@ impl Upstream {
         h.down_since = None;
         h.failures = 0;
         h.error = None;
-        h.polled = true;
+        h.listed = true;
         // An empty answer (a failed `/v1/models`) keeps the last list.
         if !models.is_empty() || h.model_info.is_empty() {
             h.models = models.iter().map(|m| m.id.clone()).collect();
@@ -281,7 +281,7 @@ impl Upstream {
     pub(crate) fn force_healthy(&self, models: &[&str]) {
         let mut h = self.health();
         h.last_ok = Some(Instant::now() + Duration::from_secs(3600));
-        h.polled = true;
+        h.listed = true;
         h.models = models.iter().map(|m| (*m).to_string()).collect();
         h.model_info = models
             .iter()
@@ -297,7 +297,6 @@ impl Upstream {
         h.down_since.get_or_insert_with(Instant::now);
         h.failures = h.failures.saturating_add(1);
         h.error = Some(error);
-        h.polled = true;
         h.failures
     }
 }
@@ -429,12 +428,16 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_poll_marks_the_round_complete_and_counts_failures() {
+    fn only_a_successful_poll_lists_the_models_and_failures_are_counted() {
         let u = upstream();
-        assert!(!u.polled());
+        assert!(!u.listed());
         assert_eq!(u.poll_failed("refused".into()), 1);
         assert_eq!(u.poll_failed("refused".into()), 2);
-        assert!(u.polled());
+        assert!(!u.listed(), "a failed poll lists nothing");
+        u.poll_succeeded(vec![], None);
+        assert!(u.listed());
+        u.poll_failed("refused".into());
+        assert!(u.listed(), "the last list stays known");
     }
 
     #[test]

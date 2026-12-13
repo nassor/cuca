@@ -77,6 +77,7 @@ pub(crate) mod provider;
     feature = "provider-local-download",
     feature = "provider-local-distributed",
     feature = "plugin-web-search",
+    feature = "plugin-mcp",
 ))]
 pub mod tls;
 

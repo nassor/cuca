@@ -18,7 +18,9 @@
 //! `llama` (Llama-style models), `qwen2`, `qwen3`, `phi3`
 //! (Phi 4-mini and compatible), `smollm3`, `granite`, `qwen3moe`,
 //! `olmoe`, `olmo2`, `ernie4_5`, `muse-glimmer`, `mistral3`, `mistral4`,
-//! `qwen35` or `qwen35moe` runs: the loader reads every
+//! `qwen35` or `qwen35moe` runs, and so do `qwen4exp` (with the
+//! `provider-local-qwen4` feature) and `deepseek41` (with
+//! `provider-local-deepseek41`): the loader reads every
 //! dimension (layers, widths, per-layer head counts and head dimensions,
 //! FFN widths or experts, vocabulary, RoPE variants) from the file's
 //! metadata and tensor shapes, handles biases, QK-norm, fused QKV and
@@ -171,9 +173,9 @@
 //! `draft_tokens` 5 (128-token replies, quiet development machine, speed
 //! against plain decoding on the same device): CPU 1.32x on a code prompt,
 //! 1.31x on a list, 1.01x on prose. On a Radeon AI PRO R9700 (Vulkan,
-//! plain decoding 191 tok/s) the three prompts gave 0.95x at one draft
-//! (77 % of drafts accepted), 0.90x at three and 0.92x at five: an assistant
-//! step costs about 1 ms and a verification pass of two rows 5.6 to 7 ms
+//! plain decoding 182-194 tok/s) the three prompts gave 1.05x at one draft
+//! (68 % of drafts accepted), 0.98x at three and 1.00x at five: an assistant
+//! step costs about 1 ms and a verification pass of two rows about 7 ms
 //! against 5 ms for one, so the governor keeps drafting mostly off. On a GPU
 //! the assistant's input and hidden rows stay on the device and its float
 //! head is held as Q8_0, as on the CPU. A step ranks every token id (a
@@ -198,9 +200,9 @@
 //! 1.37x, 0.99x and 1.32x. A draft step costs about 1 ms against a 19-22 ms
 //! trunk step because it ranks only the first 65,536 of the 248,320 token ids:
 //! 5x cheaper than the whole vocabulary for 4 % fewer accepted tokens per
-//! round. On a Radeon AI PRO R9700 (Vulkan, plain decoding 328 tok/s) the head
-//! steps cost 0.6 to 1.0 ms on the GPU and the three prompts gave 1.02x at
-//! three drafts (code 1.17x, 87 % accepted).
+//! round. On a Radeon AI PRO R9700 (Vulkan, plain decoding 324 tok/s) the head
+//! steps cost 0.6 to 1.0 ms on the GPU and the three prompts gave 1.04x at
+//! three drafts (code 1.28x, 76 % accepted).
 //!
 //! A Qwen 4 file (`qwen4exp`) carries an in-trunk head with experts and
 //! gated sites; it drafts on the model's device, the CPU or a GPU, from the
@@ -211,17 +213,18 @@
 //! tokens the list lacks. Verification always uses the whole LM head, so the
 //! choice changes the cost of a draft and how often one is accepted, never
 //! the greedy output. Measured on Qwen4-35B-A3B UD-Q4_K_M on a Radeon AI PRO
-//! R9700 (128-token replies, plain decoding 95-97 tok/s, three prompts
-//! together): on Vulkan 1.02x-1.11x with the prefix and 1.07x-1.14x with the
-//! Qwen 4 list over one to four drafts per round (code alone up to 1.39x),
-//! on ROCm 0.99x-1.05x and 0.99x-1.10x; 66 %-84 % of drafted tokens
-//! accepted. Each extra row of a verification pass reads other experts, so
+//! R9700 (128-token replies, plain decoding 94-100 tok/s, three prompts
+//! together): on Vulkan 1.05x-1.14x with the prefix and 1.08x-1.16x with the
+//! Qwen 4 list over one to four drafts per round (code alone up to 1.44x),
+//! on ROCm 1.08x-1.13x and 1.00x-1.16x (code up to 1.50x); 68 %-86 % of
+//! drafted tokens accepted. Each extra row of a verification pass reads other experts, so
 //! the mixture-of-experts target gains less than a dense one.
 //!
 //! A [`DrafterSource::File`] checkpoint source that names Mistral Small 4's
 //! EAGLE drafter (`mistralai/Mistral-Small-4-119B-2603-eagle`, Mistral-format
 //! `params.json` and FP8 `consolidated.safetensors`) is converted to a
-//! `mistral4-eagle` GGUF and drafts for a `mistral4` target on the CPU: two
+//! `mistral4-eagle` GGUF and drafts for a `mistral4` target on the CPU or on a
+//! GPU that holds the whole target: two
 //! latent-attention layers over a dense FFN reading
 //! `fc(cat(embed(t[j+1]), h[j]))` with the target's embedding and LM head, a
 //! K/V cache of its own over every position (one per state slot, like the
@@ -1401,23 +1404,28 @@ pub enum DrafterSource {
     /// (`mistralai/Mistral-Small-4-119B-2603-eagle`), a checkpoint source
     /// (`"mistralai/Mistral-Small-4-119B-2603-eagle:<revision>"`) that is
     /// converted once to a GGUF at [`LocalModelConfig::convert`]'s precision,
-    /// pairs with a `mistral4` target on the CPU, and keeps a K/V cache of its
-    /// own (2.5 KB per context position).
+    /// pairs with a `mistral4` target on the CPU or on a GPU that holds the
+    /// whole target, and keeps a K/V cache of its own (2.5 KB per context
+    /// position); or a DFlash or DFlash 2 block drafter (DSpark and DSpine
+    /// too), which runs on the CPU or, except DSpark and DSpine, on a GPU
+    /// that holds the whole target.
     File(ModelSource),
     /// The prediction head embedded in the main model's own GGUF file:
     /// Qwen 3.5 `*-MTP` files (for example `unsloth/Qwen3.5-0.8B-MTP-GGUF`)
     /// carry one extra block after their trunk that predicts the token after
     /// the next. It loads from the same file (nothing more to download),
     /// keeps a K/V cache of its own per running sequence (4 KB per context
-    /// position for the 0.8B model) and runs on the CPU. A Qwen 4 file
-    /// (`qwen4exp`) carries such a head too, with experts and gated sites;
-    /// it runs on the model's device, the CPU or a GPU. A model whose file
-    /// has no such block fails to load with an error that says so, and so
-    /// does a Qwen 3.5 head on a GPU.
+    /// position for the 0.8B model) and runs on the model's device, the CPU
+    /// or a GPU that holds the whole model (a `qwen35moe` head, whose block
+    /// has experts, on a GPU only). A Qwen 4 file (`qwen4exp`) carries such
+    /// a head too, with experts and gated sites, on the same devices. A
+    /// model whose file has no such block fails to load with an error that
+    /// says so.
     InTrunk,
 }
 
-/// The token ids the draft steps of an in-trunk prediction head rank
+/// The token ids the draft steps of an in-trunk prediction head, a DFlash 2
+/// drafter or (as a list) the Gemma 4 assistant on a GPU rank
 /// ([`LocalModelConfig::draft_vocab`]). A draft is only a proposal: the
 /// target verifies every one with its whole LM head, so greedy output is the
 /// same whatever the head ranks, and sampling keeps the target's
@@ -1550,7 +1558,8 @@ impl std::str::FromStr for WeightQuant {
 }
 
 /// Storage type of DeepSeek-V4.1's Engram tables (`per_layer_token_embd`, 196.6
-/// billion values read one row at a time), [`ConvertConfig::engram_quant`].
+/// billion values read one row at a time) and of Qwen 4's n-gram embedding
+/// table, [`ConvertConfig::engram_quant`]. The sizes below are DeepSeek-V4.1's.
 /// Parses from a string (`str::parse`, ASCII case-insensitive): `q8_0`, `q4_0`
 /// or `bf16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1603,8 +1612,9 @@ pub struct ConvertConfig {
     /// precision but `f16`, which stores them (and everything else) exactly as
     /// half floats.
     pub quant: WeightQuant,
-    /// Storage type of DeepSeek-V4.1's Engram tables; ignored by every other
-    /// architecture. A conversion with another value than the default is
+    /// Storage type of DeepSeek-V4.1's Engram tables and Qwen 4's n-gram
+    /// table; ignored by every other architecture. A conversion with another
+    /// value than the default is
     /// cached next to the default one.
     pub engram_quant: EngramQuant,
 }
@@ -1732,14 +1742,16 @@ impl Default for ExpertTiers {
 /// phrase, prompt or conversation prefix reads fewer rows the second time.
 /// The cache holds the rows as the file stores them and counts a per-row
 /// overhead of 48 bytes against the budget; at the bound it evicts the least
-/// recently used row. Its memory is allocated as it fills, so a short session
+/// recently used row. Qwen 4's n-gram embedding table (11.52 GB in the
+/// `qwen4-35b-a3b-*` presets) is read through the same cache. Its memory is
+/// allocated as it fills, so a short session
 /// does not pay for the bound. A cache smaller than the distinct rows of one
 /// forward pass still gives correct output: rows evicted before use are read
 /// again.
 ///
 /// The values do not change the model's output, only how fast it runs.
 /// [`LocalModel::engram_stats`] reports the lookups, hits and reads. A model
-/// without an Engram table ignores the setting.
+/// without an Engram or n-gram table ignores the setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EngramCache {
@@ -1999,10 +2011,11 @@ pub struct LocalModelConfig {
     /// verification cost, measured on the running device; a run with a fixed
     /// `seed` and a temperature above 0 always drafts exactly `draft_tokens`.
     pub draft_tokens: usize,
-    /// The token ids an in-trunk head's draft steps rank ([`DraftVocab`]);
-    /// [`DraftVocab::Prefix`] by default. Anything else needs
-    /// `drafter` [`DrafterSource::InTrunk`], or [`LocalModel::load`] fails
-    /// with [`CucaError::Config`]; so does a list made for another
+    /// The token ids a drafter's draft steps rank ([`DraftVocab`]);
+    /// [`DraftVocab::Prefix`] by default. Anything else needs a drafter that
+    /// ranks a vocabulary ([`DrafterSource::InTrunk`], a DFlash 2 drafter or,
+    /// as a list, the Gemma 4 assistant on a GPU), or [`LocalModel::load`]
+    /// fails with [`CucaError::Config`]; so does a list made for another
     /// vocabulary.
     pub draft_vocab: DraftVocab,
     /// Optional download progress observer; no KDL form.
@@ -2060,7 +2073,8 @@ pub struct LocalModelConfig {
     /// (neither combines with offload), or, once the file is read, when the
     /// count exceeds the model's layer count.
     pub gpu_layers: Option<usize>,
-    /// The row cache and reader threads of an Engram table (DeepSeek-V4.1);
+    /// The row cache and reader threads of an Engram table (DeepSeek-V4.1)
+    /// or n-gram table (Qwen 4);
     /// ignored by a model without one. See [`EngramCache`].
     pub engram: EngramCache,
     /// Directories searched, after the one next to the model file, for the
@@ -2565,7 +2579,8 @@ impl LocalModel {
 
     /// The counters of the Engram table's row cache (lookups, hits, rows and
     /// bytes read, resident rows), cumulative since load; `None` unless the
-    /// model has an Engram table (DeepSeek-V4.1). See [`EngramCache`].
+    /// model has an Engram table (DeepSeek-V4.1) or n-gram table (Qwen 4).
+    /// See [`EngramCache`].
     pub fn engram_stats(&self) -> Option<EngramStats> {
         self.inner.engram.as_ref().map(|c| c.snapshot())
     }

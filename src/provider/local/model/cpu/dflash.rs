@@ -501,7 +501,7 @@ impl DflashNet {
         check_target(&geo, t.n_embd, t.n_layer, target.vocab, t.gated.is_some())?;
         if geo.dflash2.is_none() && *vocab != DraftVocab::Prefix {
             return Err(CucaError::Config(format!(
-                "draft_vocab {vocab:?} needs a drafter that ranks a vocabulary (the in-trunk head or a DFlash 2 drafter), not this DFlash drafter"
+                "draft_vocab {vocab:?} needs a drafter that ranks a vocabulary (the in-trunk head, a DFlash 2 drafter or the Gemma 4 assistant on a GPU), not this DFlash drafter"
             )));
         }
         if target.embed.is_none() {

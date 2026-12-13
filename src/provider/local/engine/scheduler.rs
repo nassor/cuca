@@ -2037,6 +2037,115 @@ mod tests {
         (0..n).map(|i| 9 + ((i + salt) * 3 % 7) as u32).collect()
     }
 
+    /// `more()` stops a per-step drafter before it runs a step, so it must
+    /// say no only when that step's draft would be dropped whatever its
+    /// probability: whenever `!more()`, a greedy draft of probability 1 is
+    /// not kept, over trained cost models (verification slopes, drafter-step
+    /// costs, calibrations, block acceptances), chains of proposals and both
+    /// acceptance rules.
+    #[test]
+    #[cfg(feature = "provider-local-drafters")]
+    fn chooser_more_never_stops_a_draft_pick_would_keep() {
+        use crate::provider::local::MAX_DRAFT_TOKENS;
+        // Verification `0.01 + slope (rows - 1)` s, drafter steps `draft` s
+        // each, `accepted` of the drafts accepted against `predicted`.
+        let trained = |slope: f64, draft: f64, predicted: f64, accepted: usize| {
+            let mut c = CostModel::default();
+            for _ in 0..3 {
+                for rows in 1..=MAX_DRAFT_TOKENS + 1 {
+                    let drafts = rows - 1;
+                    c.record_round(
+                        rows,
+                        0.01 + slope * drafts as f64,
+                        drafts,
+                        draft * drafts as f64,
+                        predicted,
+                        accepted.min(drafts),
+                    );
+                }
+            }
+            c
+        };
+        let models = [
+            CostModel::default(),
+            trained(0.0005, 0.0002, 2.0, 1),
+            trained(0.002, 0.001, 1.0, 1),
+            trained(0.004, 0.004, 1.0, 3),
+            trained(0.01, 0.0, 3.0, 0),
+            trained(0.0, 0.003, 0.5, 2),
+        ];
+        let chains: [&[f32]; 4] = [
+            &[1.0; MAX_DRAFT_TOKENS],
+            &[0.9, 0.95, 0.8, 0.99, 0.7, 0.9, 0.85, 0.6],
+            &[0.5, 0.3, 0.9, 0.2, 0.8],
+            &[0.99, 0.05, 1.0, 1.0, 0.4],
+        ];
+        // Logits whose greedy choice (id 0) has probability `q`: `n` other
+        // ids share the rest, each below `q`.
+        let logits = |q: f32| -> Vec<f32> {
+            let n = ((1.0 - q) / q).ceil() as usize;
+            let rest = if n == 0 {
+                f32::NEG_INFINITY
+            } else {
+                ((1.0 - q) / (n as f32 * q)).ln()
+            };
+            std::iter::once(0.0)
+                .chain(std::iter::repeat_n(rest, n))
+                .collect()
+        };
+        let (mut stops, mut continues) = (0, 0);
+        for cost in &models {
+            for block in [false, true] {
+                for chain in chains {
+                    let (mut q_dists, mut predicted) = (Vec::new(), 0.0);
+                    let (mut scratch, mut rng) = (Scratch::default(), SplitMix64(7));
+                    let mut chooser = Chooser {
+                        greedy: true,
+                        adaptive: true,
+                        block,
+                        cost,
+                        kappa: cost.calibration(),
+                        step_secs: cost.draft_secs(),
+                        chained: 1.0,
+                        expected: 1.0,
+                        steps: 0,
+                        q_dists: &mut q_dists,
+                        predicted: &mut predicted,
+                        scratch: &mut scratch,
+                        suppressed: &[],
+                        temperature: 0.0,
+                        top_k: 0,
+                        top_p: 1.0,
+                        rng: &mut rng,
+                    };
+                    let mut probs = chain.iter().copied().cycle();
+                    let mut l = logits(probs.next().unwrap());
+                    assert!(chooser.pick(Proposal::Logits(&mut l)).is_some());
+                    for j in 2..=MAX_DRAFT_TOKENS {
+                        if !chooser.more() {
+                            stops += 1;
+                            let kept = chooser.pick(Proposal::Logits(&mut logits(1.0)));
+                            assert!(
+                                kept.is_none(),
+                                "draft {j} dropped by more() would be kept: block {block}, chain {chain:?}, cost {cost:?}"
+                            );
+                            break;
+                        }
+                        continues += 1;
+                        let mut l = logits(probs.next().unwrap());
+                        if chooser.pick(Proposal::Logits(&mut l)).is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            stops > 0 && continues > 0,
+            "{stops} stops, {continues} continues"
+        );
+    }
+
     /// One request of a test: the stream, and what the engine reported.
     struct Client {
         rx: mpsc::Receiver<Item>,

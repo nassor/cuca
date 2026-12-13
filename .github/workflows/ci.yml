@@ -9,7 +9,9 @@ concurrency:
 # Every feature except provider-local-cuda and provider-local-rocm, whose builds
 # download a prebuilt LLVM bundle (checked alone in local_gpu_llvm). The same
 # list is the docs.rs feature set in Cargo.toml. Matrix values reference it as
-# $ALL_NO_LLVM, which the run step's shell expands.
+# $ALL_NO_LLVM, which the run step's shell expands. Every job installs the
+# rust-toolchain.toml channel (1.100.0); fmt and clippy jobs add the component
+# they run.
 env:
   ALL_NO_LLVM: "provider-openai,provider-anthropic,provider-gemini,provider-deepseek,provider-llamacpp,provider-vllm,provider-lmstudio,provider-local,provider-local-gpu,provider-local-vulkan,provider-local-metal,plugin-mcp,plugin-sandbox,plugin-memory,plugin-guardrails,plugin-subagent,plugin-hitl,plugin-web-search,plugin-skills,plugin-telemetry,plugin-session-log,plugin-redaction,plugin-cost,service-entity-extraction,service-prompt-cache,service-rate-limit,service-replay,service-scheduler,service-speculative,service-vector-store,sysmon,server,server-tui,config-kdl,provider-local-download,provider-local-convert,provider-local-drafters,provider-local-distributed,provider-local-deepseek41,provider-local-qwen4,provider-local-full"
 jobs:
@@ -17,7 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
   clippy:
@@ -27,14 +31,16 @@ jobs:
         features: ["--no-default-features --features provider-openai", "--no-default-features --features $ALL_NO_LLVM"]
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets ${{ matrix.features }} -- -D warnings
   no_provider:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - run: if cargo check --no-default-features; then echo "expected provider selection to fail"; exit 1; fi
   test:
     runs-on: ubuntu-latest
@@ -50,14 +56,14 @@ jobs:
         features: ["--no-default-features --features provider-openai", "--no-default-features --features $ALL_NO_LLVM"]
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo test ${{ matrix.features }}
   doc:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --no-deps --no-default-features --features "$ALL_NO_LLVM"
   local_gpu_llvm:
@@ -67,12 +73,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets --no-default-features --features provider-local-cuda,provider-local-rocm,provider-local-full
   local_features:
-    # provider-local is a core plus additive features: every part alone, and
-    # with the GPU engine, builds warning-free (unused items show up only here).
+    # provider-local is a core plus additive features: every part alone, with
+    # the GPU engine, in the pairs that share code, and all together builds
+    # warning-free (unused items show up only here). The plugin-mcp leg checks
+    # that plugin's HTTPS on a provider that brings no TLS of its own.
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -89,11 +97,32 @@ jobs:
           - provider-local-vulkan,provider-local-distributed
           - provider-local-vulkan,provider-local-deepseek41
           - provider-local-vulkan,provider-local-qwen4
+          - provider-local-download,provider-local-convert
+          - provider-local-drafters,provider-local-deepseek41
+          - provider-local-drafters,provider-local-qwen4
+          - provider-local-full
+          - provider-local,plugin-mcp
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --no-default-features --features ${{ matrix.features }} -- -D warnings
+  local_refusals:
+    # A provider-local build without one of its additive features refuses that
+    # feature's configuration with CucaError::Config; those tests run only with
+    # the feature off, which the all-features test job never builds. Debug info
+    # off for the same disk reason as the test job.
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - run: "cargo test --no-default-features --features provider-local --lib provider::local::"
+      - run: "cargo test --no-default-features --features provider-local-download,provider-local-convert,provider-local-drafters,provider-local-distributed --lib provider::local::"
   plugin_solo:
     runs-on: ubuntu-latest
     strategy:
@@ -113,7 +142,7 @@ jobs:
           - plugin-redaction
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets --no-default-features --features provider-openai,${{ matrix.plugin }}
   service_solo:
@@ -130,7 +159,7 @@ jobs:
           - service-scheduler
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets --no-default-features --features provider-openai,${{ matrix.service }}
   server_solo:
@@ -148,7 +177,7 @@ jobs:
           - provider-openai,sysmon
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets --no-default-features --features ${{ matrix.feature }}
   plugin_layering:

@@ -1,14 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 - 2026-12-13
 
 ### Changed
 
-- **Breaking:** `provider-local` is now a minimal core: it opens a GGUF file (a path, or a Hugging Face file already in the cache) and runs it on the CPU with plain decoding, continuous batching, the prefix cache and tiered experts, for 17 of the 21 architectures as main models (DeepSeek-V4.1 and Qwen4 need their features, the drafter architectures `gemma4-assistant` and `mistral4-eagle` need `provider-local-drafters`), without `reqwest`, `rustls`, `aws-lc-sys`, `sha2` or `fs4` (no C build; `tokenizers` stays through `candle-core`, pure Rust, and `provider-local-convert` adds cuca's direct use of it). New additive features bring the rest back: `provider-local-download`, `provider-local-convert`, `provider-local-drafters`, `provider-local-distributed`, `provider-local-deepseek41`, `provider-local-qwen4`, and `provider-local-full` for all six (`server` enables it). Every config field still exists; a part whose feature is off fails `LocalModel::load` with `CucaError::Config` naming the feature. The K/V transfer and stage API (`LocalModel::kv_export`, `kv_hit`, `stage_call`, `stage_stats`, `is_stage`, `KvExport`, `KvImport`, `StageReply`, `StageStats`, ...) exists only with `provider-local-distributed`. Use `--features provider-local-full` for the previous behaviour.
-- TLS: the rustls crypto provider is now `aws-lc-rs` instead of `ring`, and the key exchange
+- **Breaking:** `provider-local` is now a minimal core: it opens a GGUF file (a path, or a Hugging Face file already in the cache) and runs it on the CPU with plain decoding, continuous batching, the prefix cache and tiered experts, for 17 of the 21 architectures as main models (DeepSeek-V4.1 and Qwen4 need their features, the drafter architectures `gemma4-assistant` and `mistral4-eagle` need `provider-local-drafters`), without `reqwest`, `rustls`, `aws-lc-sys`, `sha2` or `fs4` (no C build; `tokenizers` stays through `candle-core`, pure Rust, and `provider-local-convert` adds cuca's direct use of it, for converting DeepSeek-V4.1 checkpoints). New additive features bring the rest back: `provider-local-download`, `provider-local-convert`, `provider-local-drafters`, `provider-local-distributed`, `provider-local-deepseek41`, `provider-local-qwen4`, and `provider-local-full` for all six (`server` enables it). Every config field still exists; a part whose feature is off fails `LocalModel::load` with `CucaError::Config` naming the feature. The K/V transfer and stage API exists only with `provider-local-distributed`: the `LocalModel` methods `kv_export`, `kv_import`, `kv_hit`, `fingerprint`, `stage_call`, `stage_stats` and `is_stage`, and the root items `KvExport`, `KvImport`, `MAX_STAGE_FRAME_BYTES`, `MAX_STAGE_STREAMS`, `STAGE_COMPUTE_HEADER`, `STAGE_STREAM_UPGRADE`, `StageReply`, `StageStats` and `StageStreamSlot`. `cuca::tls` now exists only with a feature that makes HTTPS calls (an HTTP provider, `provider-local-download`, `provider-local-distributed`, `plugin-web-search`, `plugin-mcp`), no longer with `provider-local` alone. Use `--features provider-local-full` for the previous behaviour.
+- The frame wire version is 5 (a forward call can ask for a stage's residual rows): stage coordinators and workers, and K/V export and import peers, of 0.10 and 0.11 refuse each other at `open` and at K/V import.
+- **Breaking:** TLS: the rustls crypto provider is now `aws-lc-rs` instead of `ring`, and the key exchange
   prefers the post-quantum hybrid X25519MLKEM768. `cuca::tls::ensure_crypto_provider` installs
   `aws-lc-rs` as the process default and still leaves an application's own provider alone; rustls
-  0.23.48 or newer is required. Every HTTP feature and `provider-local` now compile `aws-lc-sys`
+  0.23.48 or newer is required, and an application that called `rustls::crypto::ring` through
+  cuca's rustls features must enable ring itself. Every HTTP feature, `plugin-mcp`,
+  `provider-local-download` and `provider-local-distributed` now compile `aws-lc-sys`
   (C) instead of `ring`: a C compiler is still all a build needs on x86_64 and ARM64 Linux and
   macOS and on x86_64 Windows (no CMake, and no NASM: x86_64 Windows uses prebuilt NASM objects);
   ARM64 Windows needs clang-cl, as it did for `ring`. A clean `cargo build --features
@@ -19,10 +22,14 @@
   drafter with three rounds at most every 256; with greedy decoding a GPU drafter (the in-trunk
   heads, EAGLE, the Gemma 4 assistant, plain DFlash) picks its tokens on the card and reads back
   a token and its probability per step instead of a row of logits; and a draft step whose draft
-  the round would drop whatever it proposed is no longer run. Qwen4-35B-A3B with its in-trunk
-  head (3 drafts, Radeon AI PRO R9700, Vulkan) went from 1.03x to 1.32-1.34x plain decoding,
-  Qwen 3.5 0.8B's head from 0.95-0.99x to 1.05-1.10x, the Gemma 4 E2B assistant from 0.85-0.95x
-  to 1.01-1.02x. Output still equals plain greedy decoding.
+  the round would drop whatever it proposed is no longer run. A losing drafter is re-tested 16
+  rounds after its first measurement, the interval doubling after each failed probe up to 256,
+  and at most two speculative rounds slower than six times plain decoding are dropped as kernel
+  compiles, so a drafter that is always that slow turns off. On a Radeon AI PRO R9700 (Vulkan;
+  the three prompts of the drafting guide, 128-token replies) Qwen4-35B-A3B with its in-trunk
+  head at 3 drafts decodes 1.08-1.11x plain over the three prompts (code prompt 1.33-1.41x),
+  Qwen 3.5 0.8B's head 1.04x (code 1.28x), the Gemma 4 E2B assistant 0.98-1.05x. Output still
+  equals plain greedy decoding.
 - `provider-local`: on a GPU, a greedy request (temperature 0) picks its tokens on the card: after
   the LM head one launch chooses the token of every logits row (the lowest id among the largest
   values, the suppressed tokens excluded, as the host chose) and only the ids come back, for plain
@@ -92,15 +99,33 @@
   projections come in up to four dtypes (a llama.cpp K-quant mix's Q6_K `v`). Gemma 4 E2B Q4_0
   went from 4.57-4.62 to 4.45-4.48 ms per decode step and from 7.45 to 7.01 ms for 4 rows; a
   tiny Muse Glimmer model from 0.237 to 0.190 ms.
-- Dependencies raised to their latest releases: `wasmtime` 51 (`plugin-sandbox`; fixes ways a
-  guest could abort the host process, among them a stale GC heap base pointer), `jsonschema`
-  0.65 (`plugin-guardrails`: some `issues` read differently, e.g. `additionalProperties: false`
+- Dependencies raised to their latest releases: `wasmtime` 51.0.1 (`plugin-sandbox`; 51.0.0 is
+  no longer accepted; fixes ways a guest could abort the host process, among them a stale GC heap
+  base pointer, and the fuel and Spectre-guard advisories of 51.0.0), `jsonschema` 0.66
+  (`plugin-guardrails`: some `issues` read differently, e.g. `additionalProperties: false`
   without `properties` reports one issue naming every unexpected property, and an empty `enum` is
-  named as such) and `rmcp` 3.13 (`plugin-mcp`). Every other dependency was already at its latest
-  release; `burn` 0.22, `cubecl` 0.11 and `candle` `=0.11.1` are unchanged.
+  named as such), `rmcp` 3.13 (`plugin-mcp`), `wide` 1.8, and in the lock file `aws-lc-rs` 1.20
+  and `aws-lc-sys` 0.48 (an AES-128/192 key-schedule fix), `rustls` 0.23.49 and `tokio` 1.54.2.
+  `.cargo/audit.toml` ignores the `zip` 0.6 and `zstd-safe` 5 advisories: those crates reach the
+  lock file only through `burn-tch`, which no feature enables. `burn` 0.22, `cubecl`
+  0.11 and `candle` `=0.11.1` are unchanged.
+- `plugin-mcp` brings its own TLS (reqwest's rustls backend and `rustls`, as `plugin-web-search`
+  does): `provider-local` plus `plugin-mcp` no longer fails to compile, and the Streamable HTTP
+  transport no longer depends on another feature for HTTPS.
+- The package license is `Apache-2.0 AND MIT`: the DFlash 2 selector and the `qwen4` draft list
+  are derived from Basalt (MIT License, notice in `model/draft_vocab/LICENSE-basalt`).
 
 ### Added
 
+- `provider-local-qwen4`: the `qwen4exp` architecture (Qwen4-35B-A3B), on the CPU and on a GPU:
+  a hybrid delta-net mixture of experts with gated residual streams (low-rank gated sites mix
+  several streams instead of norms), QSA sparse attention (an indexer picks the best 4-position
+  groups plus the tail; its index rows live in a pool of the K/V pool's size), and a hashed
+  n-gram embedding read from the file through the Engram cache (`engram_quant` sets its converted
+  type). The presets `qwen4-35b-a3b-q4_k_m`, `qwen4-35b-a3b-iq4_xs` and `qwen4-35b-a3b-iq2_xxs`
+  (the model plus an 11.52 GB n-gram table); conversion of `Qwen4MoeForCausalLM` checkpoints
+  (`provider-local-convert`); the `qwen4` pre-tokenizer; the template's reasoning-effort levels.
+  On a GPU it takes no `gpu_layers` split, no layer stages and no K/V transfer.
 - `provider-local`: the in-trunk head of a Qwen 4 file (`qwen4exp`) drafts on a GPU
   (`drafter "in-trunk"` with a GPU `device`). A hybrid model on a GPU now keeps the record of a
   verification pass, so a rejected draft rolls back as on the CPU.
@@ -132,16 +157,30 @@
 
 ### Fixed
 
-- Balancer: for about a second after it started, before an upstream had answered a poll, a chat
-  request naming a model answered 404 `model_not_found` while `GET /health` answered 503 (a
-  failed first poll, such as a colocated server still loading, counted as knowing the upstream
-  serves nothing). An unknown model is now a 404 only when every upstream has completed a poll
-  and at least one is healthy; before that, and while no upstream is healthy, it is a 503
+- Balancer: before an upstream had answered a poll, a chat request naming a model answered 404
+  `model_not_found` while `GET /health` answered 503 (a failed poll, such as a colocated server
+  still loading, counted as knowing the upstream serves nothing), also when another upstream was
+  healthy: with A serving `m1` and B still loading, a request for B's model was a 404. An
+  unknown model is now a 404 only once every upstream has answered a poll and at least one is
+  healthy; while some upstream has never answered, and while no upstream is healthy, it is a 503
   `no_healthy_upstream`, with the message `no healthy upstream` when none is healthy.
+- `provider-local`: Qwen 3.5 MoE checkpoint conversion squeezes `shared_expert_gate` to one
+  row, as the GGUF layout expects.
+- `provider-local`: the speculation governor no longer drafts forever when every speculative
+  round is more than six times slower than plain decoding (it dropped each as a compile), and its
+  first probe of a losing drafter comes 16 rounds after the measurement, not 32.
+- `provider-local`: on a GPU, a greedy draft step whose row had no finite maximum (every id
+  `-inf`, NaN or suppressed) reported a NaN probability on ROCm and CUDA, which poisoned the
+  governor's acceptance estimate; it is 0, as on the host.
+- `provider-local`: a GPU `qwen4exp` node no longer asks a peer for K/V it cannot import
+  (`imports_kv` is false): a long prompt used to fetch the rows, fail the import and prefill
+  locally with a warning.
+- `provider-local-convert`: a Qwen4 checkpoint whose `output_gate_type` is not `sigmoid` is
+  refused with `CucaError::Config` instead of converting to a model with wrong output.
 - Docs: the build requirements of the GPU features. `provider-local-vulkan` and
-  `provider-local-metal` need nothing beyond `provider-local`'s C compiler (no CubeCL store that
-  compiles C, no `rc.exe` on Windows); `provider-local-cuda` and `provider-local-rocm` also need a
-  C++ compiler besides the one-time LLVM download.
+  `provider-local-metal` need nothing beyond Rust (no CubeCL store that compiles C, no `rc.exe`
+  on Windows); `provider-local-cuda` and `provider-local-rocm` also need a C++ compiler besides
+  the one-time LLVM download.
 - `provider-local-rocm` (and `provider-local-cuda`, the same CubeCL code, not measured): decoding
   slowed down with every distinct request a model served, while device memory stayed flat. Gemma 4
   E2B Q4_0 on a Radeon AI PRO R9700 fell from about 180 to 27 tokens/s within 30 requests of

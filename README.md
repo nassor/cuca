@@ -154,9 +154,9 @@ Qwen4-35B-A3B on the same card:
 
 - Decode on ROCm 7.15 (`rocm:0`): 96.9 tokens/s, the same method.
 - Prefill: llama.cpp pp512 is 2,887 tokens/s. No cuca figure: the example's time to first token includes kernel compilation for a long prompt.
-- Speculative decoding (`tests/provider_local_mtp.rs`, 3 prompts of 128 tokens, output identical to plain greedy): the in-trunk head with `draft_vocab "qwen4"` gives 125.7 tokens/s at 3 draft tokens and 135.1 at 4, against 99.7 plain (1.26x, 1.36x); the DFlash 2 drafter at 5 gives 114.5 against 97.9 (1.17x).
+- Speculative decoding on Vulkan (`tests/provider_local_mtp.rs`, 3 prompts of 128 tokens, output identical to plain greedy): the in-trunk head with `draft_vocab "qwen4"` gives 125.7 tokens/s at 3 draft tokens and 135.1 at 4, against 99.7 plain (1.26x, 1.36x); the DFlash 2 drafter at 5 gives 114.5 against 97.9 (1.17x). The tables on the [drafting page](https://nassor.github.io/cuca/local/drafting/) come from another run with other prompts (a function, a list, a story): 1.08x and 1.15x over the three, 1.33x and 1.44x on the code prompt.
 
-These are single-machine figures, and runs of one model spread by about 10 %. Replies end at the model's end of turn (33 to 258 tokens) while tg128 always generates 128 tokens, so the columns measure related but not identical work. cuca is slower on Qwen3 0.6B and 1.7B, Gemma 4 E2B and OLMoE. The [GPU page](https://nassor.github.io/cuca/local/gpu/) has the details.
+These are single-machine figures, and runs of one model spread by about 10 %. Replies end at the model's end of turn (33 to 258 tokens) while tg128 always generates 128 tokens, so the columns measure related but not identical work. cuca is slower on Qwen3 0.6B and 1.7B, Gemma 4 E2B and OLMoE, and on SmolLM3 3B within that spread. The [GPU page](https://nassor.github.io/cuca/local/gpu/) has the same table and older CPU and split-model figures.
 
 ## Quick start
 

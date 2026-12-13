@@ -1,0 +1,27 @@
+# zip 0.6.6 and its zstd-safe 5.0.2 reach Cargo.lock only through burn-tch
+# (burn-dispatch -> burn-tch -> tch/torch-sys), and no cuca feature enables
+# burn-tch: `cargo tree --target all -i zip@0.6.6` prints nothing for every
+# feature set. The zip cuca does build (9.x, through candle-core) is patched.
+[advisories]
+ignore = [
+    # zip < 9
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+    # zstd-safe < 7.4
+    "RUSTSEC-2026-0395",
+    "RUSTSEC-2026-0396",
+    "RUSTSEC-2026-0397",
+    "RUSTSEC-2026-0398",
+    "RUSTSEC-2026-0399",
+    "RUSTSEC-2026-0400",
+    "RUSTSEC-2026-0401",
+    "RUSTSEC-2026-0402",
+    "RUSTSEC-2026-0403",
+    "RUSTSEC-2026-0404",
+    "RUSTSEC-2026-0405",
+    "RUSTSEC-2026-0406",
+]

@@ -11,7 +11,8 @@
 //! - the attention projections are the engine's [`linear`] over the
 //!   quantized weights, those of the normed input (`q_a`, `kv`, the
 //!   compressor's `kv` and gate, the indexer's projection) stacked into one
-//!   weight (`GCsa::h_proj`, a part per dtype) and split with views;
+//!   weight (`GCsa::h_proj`: one part when the tensors share a dtype, else a
+//!   part per tensor) and split with views;
 //!   [`csa_kernel`] rotates the tail of every head, writes
 //!   the new window rows and the compressed rows into the paged pools and
 //!   attends over the window and the picked compressed rows with the sink;
@@ -56,8 +57,9 @@ use crate::error::CucaError;
 pub(super) struct GCsa {
     /// Every projection of the layer's normed input stacked, `[q_a | kv |
     /// compressor kv | compressor gate | indexer weights]` (the last three
-    /// when the layer has them): one matrix-vector launch per step (one
-    /// part, or a part per tensor of another dtype).
+    /// when the layer has them): one part when the tensors share a dtype,
+    /// else a part per tensor, one matrix-vector launch per step while there
+    /// are at most [`GEMV_PARTS`](super::super::moe_kernel::GEMV_PARTS) packed parts.
     h_proj: Weight,
     /// Where each projection's columns start in [`GCsa::h_proj`]'s output.
     at: HProj,

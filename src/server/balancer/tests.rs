@@ -474,7 +474,10 @@ async fn an_unknown_model_is_a_404_only_while_an_upstream_is_healthy() {
     let (ua, a) = Mock::new("a", &["m"]).spawn().await;
     a.healthy.store(false, Ordering::Relaxed);
     let h = balancer(&[ua], Options::default()).await;
-    h.until("the first poll", BalancerState::warmed_up).await;
+    h.until("the first poll failed", |s| {
+        s.upstreams[0].error().is_some()
+    })
+    .await;
     for model in ["m", "zzz"] {
         let (status, error) = error_of(h.chat(body(model, "x")).await).await;
         assert_eq!(
@@ -502,6 +505,57 @@ async fn an_unknown_model_is_a_404_only_while_an_upstream_is_healthy() {
         assert_eq!(error["message"], "no healthy upstream");
     }
     assert_eq!(h.get("/health").await.status(), 503);
+}
+
+#[tokio::test]
+async fn a_model_unknown_to_the_healthy_upstreams_is_a_503_while_another_never_answered() {
+    // `b` is still loading: every poll fails, so its models are not known.
+    let (ua, _) = Mock::new("a", &["m1"]).spawn().await;
+    let (ub, b) = Mock::new("b", &["m2"]).spawn().await;
+    b.healthy.store(false, Ordering::Relaxed);
+    let h = balancer(&[ua, ub], Options::default()).await;
+    h.until("a healthy and b failing", |s| {
+        s.healthy_count() == 1 && s.upstreams[1].error().is_some()
+    })
+    .await;
+    assert_eq!(answered_by(h.chat(body("m1", "x")).await).await, "a");
+    let (status, error) = error_of(h.chat(body("m2", "x")).await).await;
+    assert_eq!(
+        (status, &error["code"]),
+        (503, &json!("no_healthy_upstream"))
+    );
+    assert_eq!(
+        error["message"],
+        "no healthy upstream serves the model `m2`"
+    );
+}
+
+#[tokio::test]
+async fn every_upstream_ejected_after_a_connect_error_is_a_503() {
+    let dead = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let h = balancer(
+        &[],
+        Options {
+            forced: vec![(dead(), "m"), (dead(), "m")],
+            ..Options::default()
+        },
+    )
+    .await;
+    // Both are tried and ejected.
+    let status = h.chat(body("m", "x")).await.status();
+    assert!(status.is_server_error(), "{status}");
+    assert_eq!(h.state.healthy_count(), 0);
+    for model in ["m", "zzz"] {
+        let (status, error) = error_of(h.chat(body(model, "x")).await).await;
+        assert_eq!(
+            (status, &error["code"]),
+            (503, &json!("no_healthy_upstream"))
+        );
+        assert_eq!(error["message"], "no healthy upstream");
+    }
 }
 
 #[tokio::test]

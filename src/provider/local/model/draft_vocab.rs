@@ -270,6 +270,16 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "provider-local-qwen4"))]
+    fn the_qwen4_list_is_refused_naming_its_feature() {
+        let err = DraftList::resolve(&DraftVocab::Qwen4, 248_320).unwrap_err();
+        assert!(
+            matches!(&err, CucaError::Config(m) if m.contains("provider-local-qwen4")),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn a_list_rejects_ids_outside_the_vocabulary_and_unordered_tiers() {
         assert!(DraftList::parse("# n_vocab=10\n1 2 3", 10, "t").is_ok());
         assert!(DraftList::parse("1 2 30", 10, "t").is_err());

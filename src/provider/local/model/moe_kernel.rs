@@ -4313,6 +4313,63 @@ pub(crate) mod tests {
         );
     }
 
+    /// [`mma::dense_mm`] of `rows x cols` weights of `dtype` against the
+    /// host for each token count of `ts` (descending), every `step`th output
+    /// row checked; a token's rows equal those of a pass with more tokens.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the geometry of one checked product"
+    )]
+    fn check_dense_mm(
+        device: &Device,
+        tables: &BTensor<1, Int>,
+        dtype: GgufType,
+        rows: usize,
+        cols: usize,
+        ts: &[usize],
+        step: usize,
+        what: &str,
+    ) {
+        let raw = mma_raw(dtype, 5, rows, cols);
+        let layout = DenseLayout::new(dtype, rows, cols).unwrap();
+        assert!(mma::supports(layout.format));
+        let pool = upload_dense(device, &layout, dtype, &raw.bytes);
+        let host = raw.dequantized(rows, cols);
+        let mut first: Option<Vec<f32>> = None;
+        for &t in ts {
+            let x = random_x(t, cols);
+            let xt = BTensor::<2>::from_data(TensorData::new(x.clone(), [t, cols]), device);
+            let call = DenseCall {
+                layout,
+                tokens: t,
+                row0: 0,
+                count: rows,
+            };
+            let got = read_f32(
+                mma::dense_mm(xt, pool.clone(), tables.clone(), &call),
+                "dense_mm",
+            )
+            .unwrap();
+            for tok in 0..t {
+                let xs = &x[tok * cols..(tok + 1) * cols];
+                for r in (0..rows).step_by(step) {
+                    let w = &host[r * cols..(r + 1) * cols];
+                    let magnitude: f32 = w.iter().zip(xs).map(|(w, x)| (w * x).abs()).sum();
+                    assert_rounded(
+                        got[tok * rows + r],
+                        dot64(w, xs),
+                        magnitude,
+                        &format!("{what} {dtype:?} {rows}x{cols} t={t} token {tok} row {r}"),
+                    );
+                }
+            }
+            match &first {
+                None => first = Some(got),
+                Some(f) => assert_eq!(&got[..], &f[..t * rows], "{what} {dtype:?} t={t}"),
+            }
+        }
+    }
+
     /// The matrix-core dense product of every format it decodes against the
     /// host, at row and token counts that are not whole tiles; a row's
     /// result does not depend on the other rows of the pass.
@@ -4324,47 +4381,41 @@ pub(crate) mod tests {
         let tables = tables_tensor(&device);
         for dtype in MMA {
             for (rows, cols) in [(130usize, 512usize), (70, 256)] {
-                let raw = mma_raw(dtype, 5, rows, cols);
-                let layout = DenseLayout::new(dtype, rows, cols).unwrap();
-                assert!(mma::supports(layout.format));
-                let pool = upload_dense(&device, &layout, dtype, &raw.bytes);
-                let host = raw.dequantized(rows, cols);
-                let mut first: Option<Vec<f32>> = None;
-                for t in [70usize, 33] {
-                    let x = random_x(t, cols);
-                    let xt =
-                        BTensor::<2>::from_data(TensorData::new(x.clone(), [t, cols]), &device);
-                    let call = DenseCall {
-                        layout,
-                        tokens: t,
-                        row0: 0,
-                        count: rows,
-                    };
-                    let got = read_f32(
-                        mma::dense_mm(xt, pool.clone(), tables.clone(), &call),
-                        "dense_mm",
-                    )
-                    .unwrap();
-                    for tok in 0..t {
-                        let xs = &x[tok * cols..(tok + 1) * cols];
-                        for r in 0..rows {
-                            let w = &host[r * cols..(r + 1) * cols];
-                            let magnitude: f32 = w.iter().zip(xs).map(|(w, x)| (w * x).abs()).sum();
-                            assert_rounded(
-                                got[tok * rows + r],
-                                dot64(w, xs),
-                                magnitude,
-                                &format!("{dtype:?} {rows}x{cols} t={t} token {tok} row {r}"),
-                            );
-                        }
-                    }
-                    match &first {
-                        None => first = Some(got),
-                        Some(f) => assert_eq!(&got[..], &f[..t * rows], "{dtype:?} t={t}"),
-                    }
-                }
+                check_dense_mm(&device, &tables, dtype, rows, cols, &[70, 33], 1, "small");
             }
         }
+    }
+
+    /// Products large enough for the dense tiles of 64 x 128 (8192 rows,
+    /// 256 tokens) and 32 x 64 (4096 rows, 128 tokens; see
+    /// `mma::tests::large_products_take_the_large_tiles`) against the host,
+    /// every format, with a token count past the last whole tile.
+    #[test]
+    fn matrix_core_dense_large_tiles_match_the_host() {
+        let Some(device) = kernel_test_device() else {
+            return;
+        };
+        let tables = tables_tensor(&device);
+        for dtype in MMA {
+            check_dense_mm(&device, &tables, dtype, 8192, 256, &[256, 250], 7, "64x128");
+            check_dense_mm(&device, &tables, dtype, 4096, 256, &[128, 121], 3, "32x64");
+        }
+    }
+
+    /// The f32 multiply-add fallback of a device without matrix cores
+    /// against the host, every format, at a small and a large product.
+    #[test]
+    fn multiply_add_dense_matches_the_host() {
+        let Some(device) = kernel_test_device() else {
+            return;
+        };
+        let tables = tables_tensor(&device);
+        mma::without_cores(|| {
+            for dtype in MMA {
+                check_dense_mm(&device, &tables, dtype, 130, 512, &[70, 33], 1, "fma");
+                check_dense_mm(&device, &tables, dtype, 8192, 256, &[256, 250], 7, "fma");
+            }
+        });
     }
 
     /// The experts of a resident pool by matrix cores against the host, the

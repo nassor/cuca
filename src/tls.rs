@@ -31,9 +31,22 @@ pub(crate) fn http_client() -> reqwest::Client {
     reqwest::Client::new()
 }
 
-/// `reqwest::Client::builder()` with the provider in place.
+/// `reqwest::Client::builder()` with the provider in place. Tests build one
+/// wherever `From<reqwest::Error>` exists (src/error.rs); plugin-mcp's
+/// transport builds its client inside rmcp and needs neither helper.
 #[cfg(any(
-    test,
+    all(
+        test,
+        any(
+            feature = "provider-openai",
+            feature = "provider-anthropic",
+            feature = "provider-gemini",
+            feature = "provider-deepseek",
+            feature = "provider-llamacpp",
+            feature = "provider-vllm",
+            feature = "provider-lmstudio",
+        )
+    ),
     feature = "provider-local-download",
     feature = "provider-local-distributed",
     feature = "plugin-web-search"
@@ -49,5 +62,17 @@ mod tests {
     fn a_client_builds_without_a_preinstalled_provider() {
         let _client = super::http_client();
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
+
+    /// The installed default is aws-lc-rs with the post-quantum hybrid first:
+    /// ring's provider has no X25519MLKEM768, so a provider swap fails here.
+    #[test]
+    fn the_default_provider_prefers_post_quantum_key_exchange() {
+        super::ensure_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("installed");
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 }

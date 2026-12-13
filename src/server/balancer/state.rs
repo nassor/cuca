@@ -154,9 +154,10 @@ impl BalancerState {
             .count()
     }
 
-    /// Every upstream has completed a poll round.
+    /// Every upstream has answered a poll at least once, so every model list
+    /// is known.
     pub fn warmed_up(&self) -> bool {
-        self.upstreams.iter().all(|u| u.polled())
+        self.upstreams.iter().all(|u| u.listed())
     }
 
     /// The healthy upstreams of `model` that are not in `exclude`, with their

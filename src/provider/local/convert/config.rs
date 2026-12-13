@@ -923,6 +923,16 @@ fn guard(arch: ConvArch, hp: &Hp) -> Result<(), CucaError> {
     if arch == ConvArch::Qwen4Exp && hp.get("quantization_config").is_some() {
         return Err(cfg_err("pre-quantized Qwen4 checkpoints are not supported"));
     }
+    // The engine gates attention outputs with a sigmoid only.
+    if arch == ConvArch::Qwen4Exp
+        && let Some(gate) = hp
+            .get("output_gate_type")
+            .filter(|g| g.as_str() != Some("sigmoid"))
+    {
+        return Err(cfg_err(format!(
+            "Qwen4 output_gate_type {gate} is not supported: the engine applies a sigmoid gate"
+        )));
+    }
     match arch {
         ConvArch::Olmo2 if sliding_layers() => {
             return Err(cfg_err(
@@ -1778,5 +1788,21 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("pre-quantized Qwen4"), "{err}");
+    }
+
+    #[test]
+    fn qwen4_refuses_an_output_gate_other_than_sigmoid() {
+        let mut cfg = qwen4_config();
+        cfg["text_config"]["output_gate_type"] = serde_json::json!("swish");
+        let err = build(ConvArch::Qwen4Exp, &hp(cfg), "t", WeightQuant::F16, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("output_gate_type \"swish\""), "{err}");
+        let mut cfg = qwen4_config();
+        cfg["text_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_gate_type");
+        assert!(build(ConvArch::Qwen4Exp, &hp(cfg), "t", WeightQuant::F16, 1).is_ok());
     }
 }

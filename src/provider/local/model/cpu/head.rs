@@ -169,8 +169,18 @@ pub(crate) struct NextnHead {
     /// The committed pairs and the tail; its capacity is the number of K/V
     /// slots.
     log: PairLog,
-    /// A list's context rows and the recency of its added tier.
-    rows: Option<Mutex<DraftRows>>,
+    /// What a list's draft steps rank (`None` without a list).
+    list: Option<Mutex<ListRank>>,
+}
+
+/// One fork's ranking over a list: its context rows and the recency of its
+/// added tier, the ids a round's steps rank, and the vocabulary-wide row a
+/// step hands to `pick` (`-inf` outside the ranked ids, restored after every
+/// step).
+struct ListRank {
+    rows: DraftRows,
+    ranked: Vec<u32>,
+    buf: Vec<f32>,
 }
 
 impl NextnHead {
@@ -200,10 +210,11 @@ impl NextnHead {
     pub(crate) fn truncate(&mut self, shared: usize) {
         self.log.truncate(shared);
         if shared == 0
-            && let Some(rows) = &mut self.rows
+            && let Some(list) = &mut self.list
         {
-            rows.get_mut()
+            list.get_mut()
                 .unwrap_or_else(PoisonError::into_inner)
+                .rows
                 .reset();
         }
     }
@@ -221,7 +232,7 @@ impl NextnHead {
                 .qsa
                 .map(|q| Mutex::new(IndexSlab::new(self.log.capacity, &q))),
             log: PairLog::new(self.log.capacity),
-            rows: self.w.fresh_rows(),
+            list: self.w.fresh_list(),
         })
     }
 
@@ -243,10 +254,14 @@ impl NextnHead {
 }
 
 impl NextnWeights {
-    /// The context rows of a new fork, when the head ranks a list.
-    fn fresh_rows(&self) -> Option<Mutex<DraftRows>> {
+    /// The ranking state of a new fork, when the head ranks a list.
+    fn fresh_list(&self) -> Option<Mutex<ListRank>> {
         match &self.proposals {
-            Proposals::List { list, vocab } => Some(Mutex::new(DraftRows::new(list, *vocab))),
+            Proposals::List { list, vocab } => Some(Mutex::new(ListRank {
+                rows: DraftRows::new(list, *vocab),
+                ranked: Vec::new(),
+                buf: vec![f32::NEG_INFINITY; *vocab],
+            })),
             Proposals::First(_) => None,
         }
     }
@@ -364,7 +379,7 @@ impl Transformer {
             width,
         });
         Ok(NextnHead {
-            rows: w.fresh_rows(),
+            list: w.fresh_list(),
             w,
             kv: (zeros()?, zeros()?),
             #[cfg(feature = "provider-local-qwen4")]
@@ -430,9 +445,10 @@ impl Transformer {
                 .map_err(candle_err)?;
         }
         head.log.finish(first, ids.len(), d, pos, hidden);
-        if let Some(rows) = &mut head.rows {
-            rows.get_mut()
+        if let Some(list) = &mut head.list {
+            list.get_mut()
                 .unwrap_or_else(PoisonError::into_inner)
+                .rows
                 .note(tokens);
         }
         Ok(())
@@ -486,7 +502,8 @@ impl Transformer {
         self.store_kv(calls, aw, &k, &v)?;
         #[cfg(feature = "provider-local-qwen4")]
         if let Some(ix) = &aw.indexer {
-            self.index_rows(calls, ix, &h)?;
+            let rows = h.flatten_all()?.to_vec1::<f32>()?;
+            self.index_write(calls, ix, &rows, h.dim(2)?)?;
         }
         Ok(())
     }
@@ -517,18 +534,19 @@ impl Transformer {
         }
         let slot = head.log.reserve("head", k)?;
         // The ids this round's steps rank, when the head ranks a list.
-        let ranked: Option<Vec<u32>> = match (&head.w.proposals, &head.rows) {
-            (Proposals::List { list, .. }, Some(rows)) => {
-                let mut rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rank = match (&head.w.proposals, &head.list) {
+            (Proposals::List { list, .. }, Some(state)) => {
+                let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                let ListRank { rows, ranked, .. } = &mut *state;
                 let added = rows.take_round();
-                Some(
+                ranked.clear();
+                ranked.extend(
                     list.base
                         .iter()
                         .chain(if added { &list.added[..] } else { &[] })
-                        .chain(rows.context())
-                        .copied()
-                        .collect(),
-                )
+                        .chain(rows.context()),
+                );
+                Some(state)
             }
             _ => None,
         };
@@ -541,17 +559,37 @@ impl Transformer {
                 break;
             }
             let emb = self.embedding_rows(&[token])?;
-            let (mut logits, next_hidden) = self
-                .head_step(
-                    head,
-                    emb,
-                    &hidden,
-                    slot + step,
-                    len - 1 + step,
-                    ranked.as_deref(),
-                )
+            let (normed, next_hidden) = self
+                .head_step(head, emb, &hidden, slot + step, len - 1 + step)
                 .map_err(candle_err)?;
-            let Some(next) = pick.pick(Proposal::Logits(&mut logits)) else {
+            let picked = match (&mut rank, &head.w.proposals) {
+                (Some(state), _) => {
+                    let ListRank { ranked, buf, .. } = &mut **state;
+                    let values = self
+                        .head_indexed(&normed, ranked)
+                        .and_then(|t| t.flatten_all()?.to_vec1::<f32>())
+                        .map_err(candle_err)?;
+                    for (&id, v) in ranked.iter().zip(values) {
+                        buf[id as usize] = v;
+                    }
+                    let picked = pick.pick(Proposal::Logits(buf));
+                    for &id in ranked.iter() {
+                        buf[id as usize] = f32::NEG_INFINITY;
+                    }
+                    picked
+                }
+                (None, Proposals::First(n)) => {
+                    let mut logits = self
+                        .head_rows(&normed, *n)
+                        .and_then(|t| t.flatten_all()?.to_vec1::<f32>())
+                        .map_err(candle_err)?;
+                    pick.pick(Proposal::Logits(&mut logits))
+                }
+                (None, Proposals::List { .. }) => {
+                    return Err(err("head draft: a list step without its ids"));
+                }
+            };
+            let Some(next) = picked else {
                 break;
             };
             token = next;
@@ -562,10 +600,8 @@ impl Transformer {
     }
 
     /// One draft step: the pair `(hidden, embedded token)` of pair index `j`
-    /// goes into slot `slot`; returns the logits of the following token (one
-    /// per token id the head ranks, or, with a list's `ranked` ids, one per
-    /// token id of the vocabulary, `-inf` outside them) and the hidden row
-    /// the next step takes.
+    /// goes into slot `slot`; returns the normed row the LM head ranks the
+    /// following token from and the hidden row the next step takes.
     fn head_step(
         &self,
         head: &NextnHead,
@@ -573,8 +609,7 @@ impl Transformer {
         hidden: &[f32],
         slot: usize,
         j: usize,
-        ranked: Option<&[u32]>,
-    ) -> candle_core::Result<(Vec<f32>, Vec<f32>)> {
+    ) -> candle_core::Result<(Tensor, Vec<f32>)> {
         let Mixer::Attention(aw) = &head.w.block.mixer else {
             return Err(candle_core::Error::msg("the head block is not attention"));
         };
@@ -618,27 +653,7 @@ impl Transformer {
                 return Err(candle_core::Error::msg("a head site without block sites"));
             }
         };
-        let logits = match (ranked, &head.w.proposals) {
-            (Some(ids), Proposals::List { vocab, .. }) => {
-                let values = self
-                    .head_indexed(&normed, ids)?
-                    .flatten_all()?
-                    .to_vec1::<f32>()?;
-                let mut logits = vec![f32::NEG_INFINITY; *vocab];
-                for (&id, v) in ids.iter().zip(values) {
-                    logits[id as usize] = v;
-                }
-                logits
-            }
-            (_, Proposals::First(n)) => self
-                .head_rows(&normed, *n)?
-                .flatten_all()?
-                .to_vec1::<f32>()?,
-            (None, Proposals::List { .. }) => {
-                return Err(candle_core::Error::msg("a list head step without its ids"));
-            }
-        };
-        Ok((logits, y.flatten_all()?.to_vec1::<f32>()?))
+        Ok((normed, y.flatten_all()?.to_vec1::<f32>()?))
     }
 }
 

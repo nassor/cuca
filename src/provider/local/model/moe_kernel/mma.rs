@@ -1078,6 +1078,23 @@ impl Tile {
 /// Cubes a dense product's tile aims for: a few per compute unit.
 const MIN_CUBES: usize = 256;
 
+#[cfg(test)]
+thread_local! {
+    /// Whether launches from this thread run as on a device without matrix
+    /// cores.
+    static NO_CORES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the products launched from this thread on the f32
+/// multiply-add fallback, as on a device without matrix cores.
+#[cfg(test)]
+pub(crate) fn without_cores<R>(f: impl FnOnce() -> R) -> R {
+    let before = NO_CORES.replace(true);
+    let r = f();
+    NO_CORES.set(before);
+    r
+}
+
 /// Threads of a cube of [`prep_kernel`].
 const PREP_THREADS: usize = 256;
 
@@ -1114,6 +1131,8 @@ impl Launch {
     fn run(self) {
         let client = self.x.client.clone();
         let cores = has_cores(&self.x);
+        #[cfg(test)]
+        let cores = cores && !NO_CORES.get();
         let plane = client.properties().hardware.plane_size_max as usize;
         let tile = Tile::of(
             self.mode,
@@ -1385,4 +1404,27 @@ pub(crate) fn experts(
         call.clone(),
     ));
     super::sum(scratch, call)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dense products of `moe_kernel`'s large-tile tests take the
+    /// 64 x 128 and 32 x 64 tiles on matrix cores, a small one the
+    /// smallest, and the fallback `bm x 64`.
+    #[test]
+    fn large_products_take_the_large_tiles() {
+        let dims = |rows, tokens, cores| {
+            let t = Tile::of(DENSE, 0, rows, tokens, cores);
+            (t.bm(), t.bn())
+        };
+        assert_eq!(dims(8192, 256, true), (64, 128));
+        assert_eq!(dims(8192, 250, true), (64, 128));
+        assert_eq!(dims(4096, 128, true), (32, 64));
+        assert_eq!(dims(4096, 121, true), (32, 64));
+        assert_eq!(dims(130, 70, true), (16, 64));
+        assert_eq!(dims(8192, 256, false), (64, 64));
+        assert_eq!(dims(130, 70, false), (16, 64));
+    }
 }

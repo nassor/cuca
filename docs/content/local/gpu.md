@@ -235,11 +235,32 @@ The run prints `loaded on rocm:1` and then the reply. The `$env:` values last fo
 - Put the DLL folder on `PATH`. `amdhip64.dll` imports `rocm_kpack.dll` from its own folder, and the loader does not look there. Without it, the load fails with `device Rocm(1): 0 such device(s) found`. That message names `ROCM_PATH`, `HIP_PATH`, the `PATH` rule and `HIP_DEVICE_LIB_PATH`.
 - Use `rocm:1` when the PC has an integrated GPU. HIP numbers the integrated GPU 0 and the discrete card 1. With one GPU, `rocm` (device 0) is enough.
 
-Known limit: on ROCm the first request of a process can take minutes while kernels compile, and some runs decode much slower than Vulkan. If you see that, run on Vulkan.
+Known limit: on ROCm the first request of a process can take minutes while kernels compile.
 
 ## What to expect
 
-Method: a prompt of about 1,100 tokens and 96 generated tokens, prefix cache off, Vulkan on an AMD RX 9070 XT (16 GB) under Windows, against a Ryzen 9 desktop CPU, release build with native CPU flags. Prefill is the time to read the prompt, until the first token. Decode is tokens per second after that. Figures are rounded, and the first round (kernel compile) is left out.
+Measured on 2026-12-09 on an AMD Radeon AI PRO R9700 (32 GB), Ryzen 9 9900X, 64 GB of RAM, Linux 7.0, Vulkan through Mesa 26.0.8 RADV. cuca runs `examples/local_model` with greedy decoding, a request for up to 300 tokens on one short prompt after a warm-up request, and reports tokens/s after the first token, median of 3 runs. llama.cpp (commit `4e79b86`, Vulkan) runs `llama-bench -ngl 99 -p 512 -n 128 -r 3` on the same files; its tg128 is shown.
+
+| Model | File | cuca tokens/s | llama.cpp tokens/s |
+|---|---|---:|---:|
+| Qwen4-35B-A3B | UD-Q4_K_M | 97.7 | 91.1 |
+| Qwen3 0.6B | Q8_0 | 407.3 | 458.2 |
+| Qwen3 1.7B | Q8_0 | 199.1 | 237.4 |
+| Qwen3.5 0.8B | Q8_0 | 361.4 | 316.6 |
+| Gemma 3 1B | Q4_0 | 373.2 | 329.1 |
+| Gemma 4 E2B | Q4_0 | 175.8 | 193.8 |
+| OLMo 2 1B | Q4_0 | 443.8 | 425.9 |
+| OLMoE 1B-7B | Q4_0 | 417.1 | 463.4 |
+| Granite 3.3 2B | Q4_0 | 252.1 | 219.4 |
+| SmolLM3 3B | Q4_0 | 211.4 | 217.8 |
+| Ministral 3 3B | Q4_0 | 216.0 | 174.1 |
+| Phi-4-mini | Q4_0 | 188.8 | 183.5 |
+
+- Qwen4-35B-A3B decodes at 96.9 tokens/s on ROCm 7.15 (`rocm:0`) with the same method.
+- Runs of one model spread by about 10 %. Replies end at the model's end of turn (33 to 258 tokens) while tg128 always generates 128 tokens, so the columns measure related but not identical work.
+- Speculative decoding on this card is on [Speculative decoding](@/local/drafting.md#what-to-expect).
+
+An older measurement, made before this release's GPU kernel changes, compares the GPU with the CPU and with a split model. Method: a prompt of about 1,100 tokens and 96 generated tokens, prefix cache off, Vulkan on an AMD RX 9070 XT (16 GB) under Windows, against a Ryzen 9 desktop CPU, release build with native CPU flags. Prefill is the time to read the prompt, until the first token. Decode is tokens per second after that. Figures are rounded, and the first round (kernel compile) is left out.
 
 | Model | Where it runs | Decode, tokens/s | Prefill |
 |---|---|---|---|
