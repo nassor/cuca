@@ -13,7 +13,7 @@ weight = 2
 <dt>You need</dt>
 <dd>The <code>provider-anthropic</code> feature and either an API key or a bearer token.</dd>
 <dt>Read this if</dt>
-<dd>You route requests through <code>ProviderEndpoint::Anthropic</code>, use extended thinking or prompt caching, or want the Messages translation that <a href="@/providers/deepseek.md">DeepSeek</a> reuses for its bridge.</dd>
+<dd>You route requests through <code>ProviderEndpoint::Anthropic</code>, use extended thinking or prompt caching, or want the Messages translation that <a href="../../providers/deepseek/">DeepSeek</a> reuses for its bridge.</dd>
 </dl>
 
 ## Send a first request

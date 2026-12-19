@@ -12,7 +12,7 @@ weight = 12
 <dt>In one line</dt>
 <dd>A model or device counts as verified only where a recorded run exercised it. Everything else is compile-checked or not run.</dd>
 <dt>You need</dt>
-<dd>Nothing running. To reproduce a result, see <a href="@/guides/integration-tests.md">Integration tests</a>.</dd>
+<dd>Nothing running. To reproduce a result, see <a href="../../guides/integration-tests/">Integration tests</a>.</dd>
 <dt>Read this if</dt>
 <dd>You want to know whether a model or a GPU was really run, or why a model answers badly in one situation.</dd>
 </dl>

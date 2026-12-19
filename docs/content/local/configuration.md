@@ -12,7 +12,7 @@ weight = 5
 <dt>In one line</dt>
 <dd>One <code>LocalModelConfig</code> holds every setting of a local model. You fill it from a KDL file or from Rust, and both use the same names.</dd>
 <dt>You need</dt>
-<dd>The <code>provider-local</code> feature. Entry points are on <a href="@/local/_index.md">Local (in-process)</a>.</dd>
+<dd>The <code>provider-local</code> feature. Entry points are on <a href="../../local/">Local (in-process)</a>.</dd>
 <dt>Read this if</dt>
 <dd>You need a key, its default, its valid range, or its KDL spelling.</dd>
 </dl>

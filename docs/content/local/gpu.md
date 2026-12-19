@@ -14,7 +14,7 @@ weight = 6
 <dt>You need</dt>
 <dd>One GPU feature (<code>provider-local-vulkan</code>, <code>provider-local-metal</code>, <code>provider-local-cuda</code> or <code>provider-local-rocm</code>) and the normal driver for your GPU.</dd>
 <dt>Read this if</dt>
-<dd>You want the local model on a GPU, or you want to know what the GPU does and does not run. For a model that is bigger than your GPU memory, go to <a href="@/local/placement.md">Fit a large model</a>.</dd>
+<dd>You want the local model on a GPU, or you want to know what the GPU does and does not run. For a model that is bigger than your GPU memory, go to <a href="../../local/placement/">Fit a large model</a>.</dd>
 </dl>
 
 A GPU runs the model's math much faster than a CPU, because it does many small calculations at once. The model lives in the GPU's own memory, called VRAM. This page shows how to turn a GPU on and what to expect. The GPU path is built on burn and CubeCL, two Rust GPU libraries.

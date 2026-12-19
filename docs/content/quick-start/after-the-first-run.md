@@ -11,7 +11,7 @@ weight = 2
 <dt>In one line</dt>
 <dd>Short recipes that turn the demo into the start of your own client</dd>
 <dt>You need</dt>
-<dd><a href="@/quick-start/first-stream.md">Stream a first reply</a> working, with <code>llama-server</code> still up on port 1234</dd>
+<dd><a href="../../quick-start/first-stream/">Stream a first reply</a> working, with <code>llama-server</code> still up on port 1234</dd>
 <dt>Read this if</dt>
 <dd>The demo ran and you want to know what to change first</dd>
 </dl>

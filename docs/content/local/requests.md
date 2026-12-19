@@ -12,7 +12,7 @@ weight = 4
 <dt>In one line</dt>
 <dd>The request becomes a prompt through the model's chat template, and the reply comes back as <code>Text</code>, <code>Thinking</code> and <code>ToolCall</code> blocks.</dd>
 <dt>You need</dt>
-<dd>The <code>provider-local</code> feature and a loaded <code>LocalModel</code>; see <a href="@/local/_index.md">Local (in-process)</a>.</dd>
+<dd>The <code>provider-local</code> feature and a loaded <code>LocalModel</code>; see <a href="../../local/">Local (in-process)</a>.</dd>
 <dt>Read this if</dt>
 <dd>You want to send tools or thinking to a local model, read the token counts, or replace a model's chat template.</dd>
 </dl>

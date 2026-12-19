@@ -13,7 +13,7 @@ weight = 1
 <dt>You need</dt>
 <dd>The <code>service-entity-extraction</code> feature, which turns on <code>plugin-memory</code>.</dd>
 <dt>Read this if</dt>
-<dd>You want typed facts from prose, such as "Ada works at Analytical Engines", and you want to put them in the <a href="@/plugins/memory.md">memory</a> graph.</dd>
+<dd>You want typed facts from prose, such as "Ada works at Analytical Engines", and you want to put them in the <a href="../../plugins/memory/">memory</a> graph.</dd>
 </dl>
 
 ## What it does

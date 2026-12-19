@@ -11,7 +11,7 @@ weight = 1
 <dt>In one line</dt>
 <dd><code>cuca run</code> on a file with a <code>serve</code> section loads local models and answers an OpenAI-compatible HTTP API with <code>/health</code>, <code>/v1/models</code>, <code>/v1/chat/completions</code>, <code>/metrics</code> and an opt-in stats API</dd>
 <dt>You need</dt>
-<dd>The <code>cuca</code> binary built with the <code>server</code> feature (see <a href="@/server/_index.md">Server</a>), and a model: a preset name, a GGUF file, a Hugging Face GGUF file or safetensors checkpoint, or a checkpoint directory</dd>
+<dd>The <code>cuca</code> binary built with the <code>server</code> feature (see <a href="../../server/">Server</a>), and a model: a preset name, a GGUF file, a Hugging Face GGUF file or safetensors checkpoint, or a checkpoint directory</dd>
 <dt>Read this if</dt>
 <dd>You want to point an OpenAI client, an editor or a load balancer at a cuca engine and need the exact fields, codes and limits</dd>
 </dl>

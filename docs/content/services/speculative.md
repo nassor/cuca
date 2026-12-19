@@ -13,7 +13,7 @@ weight = 2
 <dt>You need</dt>
 <dd>The <code>service-speculative</code> feature, one <code>provider-*</code> feature, and two model ids: one fast, one slow.</dd>
 <dt>Read this if</dt>
-<dd>You attach a <code>ModelOrchestrator</code> to a client or tune when a request counts as hard. For the reasoning behind the design, read <a href="@/concepts/speculative-routing.md">Speculative fast/slow routing</a>.</dd>
+<dd>You attach a <code>ModelOrchestrator</code> to a client or tune when a request counts as hard. For the reasoning behind the design, read <a href="../../concepts/speculative-routing/">Speculative fast/slow routing</a>.</dd>
 </dl>
 
 ## What it does

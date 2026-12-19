@@ -13,7 +13,7 @@ weight = 1
 <dt>You need</dt>
 <dd>The <code>provider-openai</code> feature and an API key.</dd>
 <dt>Read this if</dt>
-<dd>You route requests through <code>ProviderEndpoint::OpenAi</code>, or you came from the <a href="@/providers/deepseek.md">DeepSeek</a>, <a href="@/providers/llamacpp.md">llama.cpp</a>, <a href="@/providers/vllm.md">vLLM</a> or <a href="@/providers/lmstudio.md">LM Studio</a> page for the shared translation.</dd>
+<dd>You route requests through <code>ProviderEndpoint::OpenAi</code>, or you came from the <a href="../../providers/deepseek/">DeepSeek</a>, <a href="../../providers/llamacpp/">llama.cpp</a>, <a href="../../providers/vllm/">vLLM</a> or <a href="../../providers/lmstudio/">LM Studio</a> page for the shared translation.</dd>
 </dl>
 
 ## Send a first request

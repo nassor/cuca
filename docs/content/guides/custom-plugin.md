@@ -11,7 +11,7 @@ weight = 2
 <dt>In one line</dt>
 <dd>Implement <code>name</code> plus the hooks you need, then pass an <code>Arc</code> of the plugin to <code>register_plugin</code></dd>
 <dt>You need</dt>
-<dd>A working stream, from <a href="@/quick-start/first-stream.md">Stream a first reply</a></dd>
+<dd>A working stream, from <a href="../../quick-start/first-stream/">Stream a first reply</a></dd>
 <dt>Read this if</dt>
 <dd>You want to watch, rewrite or intercept part of a turn without forking the crate</dd>
 </dl>
