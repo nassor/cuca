@@ -255,7 +255,7 @@ There are 24 examples in `examples/`. Run one with `cargo run --example <name> -
 
 | Field | Value |
 |---|---|
-| Package | `cuca`, version `0.11.1` |
+| Package | `cuca`, version `0.11.2` |
 | Edition | `2024` |
 | Minimum Rust | `1.100`; `rust-toolchain.toml` pins `1.100.0` |
 | License | `Apache-2.0` |

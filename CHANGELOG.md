@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.2 - 2026-12-20
 
 ### Changed
 
@@ -9,6 +9,12 @@
   `tracing-subscriber` 0.3.24. `tokenizers` stays on 0.23, the version `candle-core` 0.11.1 (the
   latest) compiles, and `llvm-sys` stays pinned to 231.0.5 until a stable `cubecl-llvm` moves past
   `pliron-llvm` 0.19.
+
+### Fixed
+
+- `provider-local-cuda` and `provider-local-rocm` build from crates.io again: the `llvm-sys` pin
+  listed under 0.11.1 is in this crate. The 0.11.1 crate on crates.io was published before the pin
+  was added, so a fresh CUDA or ROCm build of it fails; use 0.11.2.
 
 ## 0.11.1 - 2026-12-20
 
