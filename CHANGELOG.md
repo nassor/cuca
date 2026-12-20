@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Dependencies raised to their latest releases: `rmcp` 3.16 (`plugin-mcp`), `wasmtime` 51.0.2
+  (`plugin-sandbox`), and in the lock file `jsonschema` 0.66.1, `tracing` 0.1.45 and
+  `tracing-subscriber` 0.3.24. `tokenizers` stays on 0.23, the version `candle-core` 0.11.1 (the
+  latest) compiles, and `llvm-sys` stays pinned to 231.0.5 until a stable `cubecl-llvm` moves past
+  `pliron-llvm` 0.19.
+
 ## 0.11.1 - 2026-12-20
 
 ### Added
