@@ -229,4 +229,4 @@ The extractor raises one error: `PluginError::Validation { schema, message }`. V
 
 - [Memory](@/plugins/memory.md) is the plugin whose graph receives the delta.
 - [Plugins and services](@/concepts/plugin-layering.md) explains why the dependency runs one way.
-- [Services](@/services/_index.md) lists all seven services.
+- [Services](@/services/_index.md) lists all eight services.

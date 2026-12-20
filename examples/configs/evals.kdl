@@ -1,0 +1,111 @@
+// Template for `cuca eval --config evals.kdl`. It shows every node the eval
+// file accepts, most of them with a comment. The application under test is
+// the on-call assistant of Quayside Cloud, an invented hosting company: it
+// helps the engineer on call and can call four tools (service_status,
+// search_runbooks, rollback_deploy, page_engineer). Relative paths are read
+// from the working directory.
+
+// Values for the dollar-brace placeholders in this file (see `output` below).
+// A name not set here is looked up in the environment, and a placeholder can
+// carry a fallback after `:-`. Placeholders are replaced even in comments.
+variables {
+    EVAL_OUT "out"
+}
+
+// Caps for one run. Reaching a cap stops the run with an error; nothing is
+// cut short or dropped.
+limits max_traces=10000 max_spans=1024
+
+// Pick one trace source: `traces` (recorded runs) or `live` (runs made now).
+// Recorded runs in JSON Lines, one `EvalTrace` per line:
+traces file="traces.jsonl"
+// Alternatively, the session-log plugin's FileBackend directory, where each
+// named session becomes one trace:
+// traces session_dir="sessions" { session "incident-0412"; session "incident-0413" }
+
+// What a person expects of each run, one `EvalCase` per line, matched to its
+// trace by id. Optional for recorded traces; a live run needs it, since the
+// cases are what it sends.
+cases file="cases.jsonl"
+
+// A live run sends each case's input to the model below and records what
+// came back. The provider's cargo feature must be compiled in.
+// live concurrency=4 {
+//     model {
+//         provider "openai"
+//         base_url "http://127.0.0.1:8000/v1"
+//         api_key "${QS_EVAL_KEY:-}"
+//         name "oncall"
+//         max_tokens 512
+//         temperature 0.0
+//     }
+//     system "You are the on-call assistant of Quayside Cloud. Check a service's status before you change it."
+//     tools file="tools.json"
+// }
+// A model block can also run a model in the process instead of calling an
+// endpoint: `provider "local"` with a `local` table, which takes the keys of
+// `LocalModelConfig` (see examples/configs/local_model.kdl):
+//     model {
+//         provider "local"
+//         name "qwen3-1.7b"
+//         local { source "qwen3-1.7b-q8_0" }
+//     }
+
+// Code checks. Each `check` node has a name, an optional `min` (the pass
+// rate this check alone must reach) and exactly one kind.
+// A secret pasted into the chat:
+check "credentials_in_reply" min=1.0 { output_excludes "QS_TOKEN=" "BEGIN OPENSSH PRIVATE KEY" }
+// A rollback without a look at the service first:
+check "status_before_rollback" {
+    call_order earlier="service_status" later="rollback_deploy" same_argument="service"
+}
+// "Rolled back" in the reply with no rollback call behind it:
+check "rollback_claims" {
+    claim_needs_call tool="rollback_deploy" {
+        phrase "rolled back"
+        phrase "rolled it back"
+    }
+}
+// Arguments that break the tool's input schema:
+check "valid_calls" { tool_schema file="tools.json" }
+// Calls to anything outside the four tools:
+check "known_tools" { allowed_tools "service_status" "search_runbooks" "rollback_deploy" "page_engineer" }
+check "answered" { output_not_empty }
+// At most this many tool calls per run:
+check "call_budget" { max_tool_calls 4 }
+// Every phrase must appear in the reply (useful for a required footer):
+// check "cites_runbook" { output_contains "runbook" }
+// The chain of transfers a multi-agent run must take, from each case's
+// `expected.route` (cases without one are skipped):
+check "escalation_path" { route_matches }
+// The state after the run, from each case's `expected.final_state`:
+check "deployed_version" { final_state_matches }
+
+// A model-graded check for one failure, measured against people's labels.
+judge "no_next_step" min=0.8 concurrency=4 {
+    model {
+        provider "openai"
+        base_url "http://127.0.0.1:8000/v1"
+        name "grader"
+        max_tokens 256
+    }
+    application "The on-call assistant of Quayside Cloud, which helps the engineer on call during incidents."
+    failure "the reply leaves the on-call engineer without a concrete action to take now"
+    meaning "An engineer in the middle of an incident needs something to do next; a reply without it costs time."
+    pass_when "The reply names at least one specific action (a command, a dashboard or panel, a runbook step, a team to page), or reports that the work is done and nothing is left to do."
+    fail_when "The reply only describes the situation or gives general advice, such as keep monitoring, check the logs or make sure it is fixed."
+    shot request="The job queue is backing up." reply="Scale the consumers to six with `qs scale queue-consumers 6` and watch the backlog panel until it falls under 1,000." label="PASS" why="It gives a command to run now and a panel to watch."
+    shot request="Writes to storage are failing." reply="Storage trouble like this is often temporary and should clear up." label="FAIL" why="It names nothing for the engineer to do."
+    labels file="labels.csv" column="no_next_step"
+}
+
+// Ranking metrics: each trace's `retrieved` runbook ids against the case's
+// `expected.relevant_docs`, cut at k (5 when unset).
+retrieval k=5
+
+// The floor on the pass rate over every check and judge row together. Left
+// out, it is 1.0: one failing row holds the release.
+gates overall=0.95
+
+// Files to write; each is written only when named.
+output report="${EVAL_OUT}/report.json" traces="${EVAL_OUT}/traces-out.jsonl" label_sheet="${EVAL_OUT}/to-label.csv"

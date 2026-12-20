@@ -177,6 +177,8 @@ Details: [The model server](@/server/model-server.md), [The balancer](@/server/b
 
 `cuca tui` does not read the file. It takes `--url` (default `http://127.0.0.1:8000`), `--api-key` and `--interval-ms` (default 1000). See [The terminal UI](@/server/tui.md).
 
+`cuca eval`, in a build with `service-evals` (`--features server,service-evals`), reads its own KDL file, not this one: `--config <FILE>` (`-c`), default `evals.kdl`. `examples/configs/evals.kdl` is the template. See [The eval file](@/evals/eval-file.md).
+
 ## The model keys
 
 A `model` node in `serve`, the file of the `local_model` example and `local { model { ... } }` in the test file are all a `LocalModelConfig`. The keys are its field names, and `examples/configs/local_model.kdl` lists every one. [Configuration](@/local/configuration.md) has the meaning, default and range of each key.

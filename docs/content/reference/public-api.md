@@ -36,7 +36,7 @@ weight = 4
 | `cost_otel` | `plugin-cost` and `plugin-telemetry` | the cost ledger to OpenTelemetry bridge |
 | `tls` | any HTTP provider, `provider-local-download`, `provider-local-distributed` or `plugin-web-search` | `ensure_crypto_provider`, which installs `aws-lc-rs` as the process-default rustls provider unless one is set |
 | `sysmon` | `sysmon` (`server` turns it on) | `SystemSampler` and its snapshot types `SystemSnapshot`, `CpuStats`, `MemoryStats`, `DiskStats`, `DiskIo`, `GpuStats`, `ProcessStats` |
-| `server` | `server` | `cuca run` and `cuca tui`, and `CucaConfig`; see [Server](@/server/_index.md) |
+| `server` | `server` | `cuca run` and `cuca tui` (and `cuca eval` with `service-evals`), and `CucaConfig`; see [Server](@/server/_index.md) |
 
 The provider adapters are in a private module. Use them through `ProviderEndpoint` and `CucaClientBuilder`.
 
@@ -95,6 +95,7 @@ These items are reached by path, not from the root:
 | Needs | Items |
 |---|---|
 | `service-entity-extraction` | `CandidateEntity`, `CandidateRelationship`, `EntityExtractionCandidate`, `EntityExtractionModel`, `EntityExtractionReport`, `EntityExtractionSchema`, `EntityExtractor`, `EntityReference`, `EntityTable`, `PropertyColumn`, `PropertyType`, `RelationshipTable` |
+| `service-evals` | `Agreement`, `BuiltinCheck`, `Check`, `CheckKind`, `CheckResult`, `CheckSet`, `CheckSpec`, `CheckSummary`, `ClientJudge`, `ClientTarget`, `EvalCase`, `EvalConfig`, `EvalLimits`, `EvalReport`, `EvalResults`, `EvalTarget`, `EvalTrace`, `Expected`, `Finding`, `Floor`, `FnCheck`, `GateReport`, `Gates`, `Groundedness`, `GroundednessReport`, `Judge`, `JudgeModel`, `JudgeRates`, `JudgeReport`, `JudgeRubric`, `JudgeSpec`, `JudgeValidation`, `Label`, `LabelSheet`, `Matchup`, `McNemar`, `ModelTargetConfig`, `OrderReport`, `OrderTrial`, `Outcome`, `PairwiseJudge`, `Preference`, `RetrievalScores`, `Shot`, `Span`, `SpanKind`, `Statement`, `TrueRateEstimate`, `Verdict`, `check_fn`; free functions under `cuca::services::evals::{stats, retrieval, files}` and `cuca::services::evals::{run, run_cases, judge_rates, rogan_gladen, estimate_true_rate, path_efficiency}` |
 | `service-prompt-cache` | `PromptCache`, `PromptCacheConfig`, `PromptCacheEntry`, `PromptCacheError`, `PromptCacheImportReport`, `PromptCacheSnapshot` |
 | `service-rate-limit` | `RateLimitConfig`, `RateLimitError`, `RateLimitObserver`, `RateLimitPermit`, `RateLimitUsage`, `RateLimiter` |
 | `service-replay` | `ReplayCompletion`, `ReplayConfig`, `ReplayNote`, `ReplayTrajectory`, `ReplayTurn`, `ReplayUsage`, `SessionReplay` |

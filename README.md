@@ -27,7 +27,7 @@ You build a `UnifiedRequest`, and `CucaClient::generate_stream` returns a stream
 
 - [Providers](https://nassor.github.io/cuca/providers/): `provider-openai` (also Ollama and any OpenAI-compatible server), `provider-anthropic`, `provider-deepseek`, `provider-gemini`, `provider-llamacpp`, `provider-vllm` and `provider-lmstudio`.
 - [Plugins](https://nassor.github.io/cuca/plugins/) watch the request and the stream: MCP, WASM sandbox, memory, guardrails, subagents, human approval, web search, skills, telemetry, session log, cost accounting and redaction.
-- [Services](https://nassor.github.io/cuca/services/) are called directly: prompt cache, entity extraction, session replay, speculative fast/slow routing, rate limiting, a vector store and a call scheduler.
+- [Services](https://nassor.github.io/cuca/services/) are called directly: prompt cache, entity extraction, session replay, speculative fast/slow routing, rate limiting, a vector store, a call scheduler and evals for applications built on cuca ([Evaluations](https://nassor.github.io/cuca/evals/) covers the method and the `cuca eval` command).
 - The request carries one thinking effort, `minimal` to `xhigh`, mapped onto each provider's reasoning control and ignored by providers without one. It also carries the sampling fields `temperature`, `max_tokens`, `top_p`, `top_k`, `seed` and `stop`; a field the backend has no equivalent for returns `CucaError::Config`.
 
 ## Local engine
@@ -253,7 +253,7 @@ Next: any OpenAI-compatible server (Ollama at `http://localhost:11434/v1`, vLLM,
 With a chat model on `http://127.0.0.1:1234` (a llama.cpp server works), run this on Linux, macOS and Windows (PowerShell):
 
 ```
-cargo test --features "provider-llamacpp plugin-mcp plugin-sandbox plugin-memory service-entity-extraction plugin-guardrails plugin-subagent plugin-hitl plugin-web-search plugin-skills plugin-telemetry service-speculative plugin-session-log service-replay service-prompt-cache plugin-cost service-rate-limit service-vector-store plugin-redaction service-scheduler" -- --nocapture --test-threads=1
+cargo test --features "provider-llamacpp plugin-mcp plugin-sandbox plugin-memory service-entity-extraction plugin-guardrails plugin-subagent plugin-hitl plugin-web-search plugin-skills plugin-telemetry service-speculative plugin-session-log service-replay service-prompt-cache plugin-cost service-rate-limit service-vector-store plugin-redaction service-scheduler service-evals" -- --nocapture --test-threads=1
 ```
 
 Without a reachable server, the tests print `SKIP` and pass. To target another server or make a skip fail, copy `cuca-test.example.kdl` to `cuca-test.kdl`, edit it, and add `config-kdl` to the features. The [integration tests guide](https://nassor.github.io/cuca/guides/integration-tests/) has the steps.

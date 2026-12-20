@@ -24,8 +24,9 @@ The `cuca` program turns the local engine into a service. A *model server* answe
 |---|---|
 | `cuca run` | starts the file's `serve` section (a model server, the way vLLM and llama.cpp's server do), its `balance` section (a balancer in front of model servers), or both in one process |
 | `cuca tui` | shows a running model server or balancer live in your terminal |
+| `cuca eval` | with `service-evals` compiled in (`--features server,service-evals`), runs an eval file (`--config <FILE>`, default `evals.kdl`) and prints the JSON report; exit status 0 when every gate passes, 1 when a gate fails, 2 when the eval could not run. See [Evaluations](@/evals/_index.md) and [The eval file](@/evals/eval-file.md) |
 
-Every command reads the same stats API (a JSON page of live numbers). To run your first server, follow [Serve a model over HTTP](@/guides/serve-a-model.md). The server is built on the [`provider-local`](@/local/_index.md) engine.
+`cuca run` and `cuca tui` share the same stats API (a JSON page of live numbers). To run your first server, follow [Serve a model over HTTP](@/guides/serve-a-model.md). The server is built on the [`provider-local`](@/local/_index.md) engine.
 
 <div class="dgm">
 <div class="dgm-scroll">
@@ -77,6 +78,7 @@ Every command reads the same stats API (a JSON page of live numbers). To run you
 |---|---|
 | `server` | the `cuca` binary with `run`, the stats API, `/metrics`, and the local engine |
 | `server-tui` | everything in `server`, plus `cuca tui` |
+| `service-evals` | with `server`, adds `cuca eval` |
 
 Both features build with no other provider. The [feature matrix](@/reference/features.md) lists what each one pulls in. To serve from a GPU, add a backend feature such as `provider-local-vulkan`:
 

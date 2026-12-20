@@ -771,3 +771,100 @@ mod scheduler_surface {
         );
     }
 }
+
+#[cfg(feature = "service-evals")]
+mod evals_surface {
+    use std::collections::BTreeMap;
+
+    use cuca::{
+        Agreement, BuiltinCheck, Check, CheckKind, CheckResult, CheckSet, CheckSpec, CheckSummary,
+        ClientJudge, ClientTarget, EvalCase, EvalConfig, EvalLimits, EvalReport, EvalResults,
+        EvalTarget, EvalTrace, Expected, Finding, Floor, FnCheck, GateReport, Gates, Groundedness,
+        GroundednessReport, Judge, JudgeModel, JudgeRates, JudgeReport, JudgeRubric, JudgeSpec,
+        JudgeValidation, Label, LabelSheet, Matchup, McNemar, ModelTargetConfig, OrderReport,
+        OrderTrial, Outcome, PairwiseJudge, Preference, RetrievalScores, Shot, Span, SpanKind,
+        Statement, TrueRateEstimate, Verdict, check_fn,
+    };
+
+    /// Names a type (or trait object) at the crate root.
+    fn named<T: ?Sized>() {}
+
+    #[test]
+    fn eval_types_are_root_exported() {
+        named::<Agreement>();
+        named::<dyn Check>();
+        named::<CheckKind>();
+        named::<CheckResult>();
+        named::<CheckSpec>();
+        named::<CheckSummary>();
+        named::<ClientJudge>();
+        named::<ClientTarget>();
+        named::<EvalConfig>();
+        named::<EvalReport>();
+        named::<dyn EvalTarget>();
+        named::<Floor>();
+        named::<FnCheck<fn(&EvalTrace, &EvalCase) -> bool>>();
+        named::<GateReport>();
+        named::<Groundedness>();
+        named::<GroundednessReport>();
+        named::<Judge>();
+        named::<dyn JudgeModel>();
+        named::<JudgeRates>();
+        named::<JudgeReport>();
+        named::<JudgeRubric>();
+        named::<JudgeSpec>();
+        named::<JudgeValidation>();
+        named::<LabelSheet>();
+        named::<Matchup>();
+        named::<McNemar>();
+        named::<ModelTargetConfig>();
+        named::<OrderReport>();
+        named::<OrderTrial>();
+        named::<PairwiseJudge>();
+        named::<Preference>();
+        named::<RetrievalScores>();
+        named::<Shot>();
+        named::<Statement>();
+        named::<TrueRateEstimate>();
+        named::<Verdict>();
+
+        let limits = EvalLimits::default();
+        let mut trace = EvalTrace::new("dns-slow", "DNS lookups are slow for some customers.");
+        trace
+            .push_span(
+                Span::tool(
+                    "",
+                    "service_status",
+                    serde_json::json!({ "service": "dns" }),
+                    serde_json::json!({ "healthy": true }),
+                ),
+                &limits,
+            )
+            .expect("one span fits");
+        trace
+            .push_span(Span::model("", "DNS looks healthy."), &limits)
+            .expect("two spans fit");
+        trace.output = "DNS looks healthy.".into();
+        assert_eq!(trace.spans[1].kind, SpanKind::Model);
+        let set = CheckSet::new()
+            .with("answered", BuiltinCheck::output_not_empty())
+            .expect("a fresh name")
+            .with(
+                "short",
+                check_fn(|t: &EvalTrace, _: &EvalCase| Finding::from(t.output.len() < 40)),
+            )
+            .expect("a fresh name");
+        let case = EvalCase {
+            id: "dns-slow".into(),
+            input: "DNS lookups are slow for some customers.".into(),
+            expected: Expected::default(),
+            metadata: serde_json::Map::new(),
+        };
+        let results: EvalResults = set.run(&[trace], &[case]).expect("paired");
+        assert!(results.rows.iter().all(|r| r.outcome == Outcome::Pass));
+        let gates = Gates::new(1.0, BTreeMap::from([("answered".to_string(), 1.0)]))
+            .expect("floors in range");
+        assert!(gates.evaluate(&results).ship);
+        assert_eq!(Label::parse("pass"), Some(Label::Pass));
+    }
+}

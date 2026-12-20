@@ -76,6 +76,7 @@ Each bullet names a capped structure in the plugins and services, its bound, wha
 - Human approval audit log: `DEFAULT_MAX_AUDIT_ENTRIES`, `65_536`. At the cap the gated call is refused with `PluginError::Internal`. Read it with `audit_len()`.
 - In-memory session records: `DEFAULT_MAX_RECORDS`, `65_536`. At the cap the append or fork is refused with `PluginError::Internal`. Read it with `len()` against `max_records()`.
 - Replay trajectory: `ReplayConfig::max_records` `65_536` and `ReplayConfig::max_turn_blocks` `4_096`. At the cap the load is refused with `PluginError::Validation`. Read it with `usage()`.
+- Eval runs: `EvalLimits::max_traces` `10_000` traces, cases or label-sheet rows per run, and `EvalLimits::max_spans` `1_024` spans per trace; result rows are traces times checks plus judges; bootstrap resamples at most `100_000` (`cuca eval` uses `2_000`); concurrent model calls `1` to `64`. At the cap the input is refused with `PluginError::Validation`, never truncated. Read it from the `EvalLimits` fields.
 - Rate limiter queue: `RateLimitConfig::max_waiters`, caller set, non-zero. At the cap the acquire is refused with `RateLimitError::QueueFull`. Read it with `usage()`.
 - Scheduler queue: `SchedulerConfig::max_waiting`, default `256`, non-zero. At the cap the call is refused with `SchedulerError::QueueFull`. Read it with `SchedulerSnapshot`.
 - Cost per-model breakdown: `CostConfig::max_tracked_models`, default `64`. At the cap extra models fold into one overflow bucket. Read it with `usage()` and `breakdown()`.
@@ -88,7 +89,7 @@ Why each one picks its policy:
 - A vector store entry is conversation history moved out of the context window. The store evicts the oldest entry and counts evictions in `usage()`. It never cuts an entry short.
 - An approval ruling is the record of who allowed what. Evicting the oldest would erase the start of the audit trail while the log still looked healthy. So the plugin refuses the gated call, and a call whose ruling cannot be recorded does not run.
 - Session records only grow, and replay and fork both need every record. Evicting one would corrupt a fork that has not happened yet.
-- A replay that was cut short would be a wrong test fixture, so replay refuses.
+- A replay that was cut short would be a wrong test fixture, so replay refuses. An eval over a shortened trace would be a wrong eval, so evals refuse too.
 - The subagent pending registry holds the receivers of running child processes. Dropping the oldest would lose the result of a child that is still running.
 - The rate limiter and scheduler queues refuse when full. You can send the call to another backend or back off, and a silently dropped call would never get an answer.
 - The cost breakdown and the scheduler's call kinds fold. The totals stay exact. Only the split by model or by kind gets less detailed. `CostUsage::overflow_turns` counts the folded turns.

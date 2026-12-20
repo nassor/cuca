@@ -121,7 +121,7 @@ The entry type and the hooks each plugin uses are in its own page.
 
 - Plugins run in registration order. No bundled plugin needs a particular position, but order changes what later plugins see. For example, register [Redaction](@/plugins/redaction.md) before [Session log](@/plugins/session-log.md) so the log stores scrubbed text.
 - No plugin depends on another plugin. Each `plugin-*` feature builds alone.
-- A [service](@/services/_index.md) can depend on a plugin: `service-entity-extraction` and `service-vector-store` need `plugin-memory`, and `service-replay` needs `plugin-session-log`. A plugin never depends on a service.
+- A [service](@/services/_index.md) can depend on a plugin: `service-entity-extraction` and `service-vector-store` need `plugin-memory`, and `service-replay` and `service-evals` need `plugin-session-log`. A plugin never depends on a service.
 - A service is called explicitly. It does not implement `CucaPlugin`, so `register_plugin` rejects it at compile time.
 
 [Plugins and services](@/concepts/plugin-layering.md) explains why the tiers are split.

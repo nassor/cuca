@@ -47,6 +47,7 @@ features = [
     "plugin-redaction",
     "plugin-cost",
     "service-entity-extraction",
+    "service-evals",
     "service-prompt-cache",
     "service-rate-limit",
     "service-replay",
@@ -88,9 +89,10 @@ doctest = false
 #   reqwest is built with default-features = false; HTTPS users explicitly
 #   enable its rustls backend, with aws-lc-rs as the crypto provider (src/tls.rs).
 # - opentelemetry_sdk is optional under plugin-telemetry (used only by that plugin's tests).
-# - jsonschema is built with default-features = false: guardrails.rs only compiles inline
-#   (in-document) schemas via validator_for/iter_errors and needs no $ref retrieval
-#   (no resolve-http/resolve-file).
+# - jsonschema is built with default-features = false: guardrails.rs and the evals
+#   service's tool-argument check only compile inline (in-document) schemas via
+#   validator_for/iter_errors and need no $ref retrieval (no resolve-http/resolve-file).
+#   It is owned jointly by plugin-guardrails and service-evals.
 # - postcard is built with default-features = false plus use-std: its default
 #   `heapless-cas` feature pulls in heapless, which this crate never uses, while
 #   `use-std` supplies the std Vec/COBS helpers and flavors. It is owned jointly by
@@ -191,6 +193,12 @@ plugin-cost = ["dep:tiktoken-rs"]
 # service-entity-extraction: the extraction delta *is* a plugin-memory MemoryGraph,
 # so this feature enables that plugin; it adds no dependency of its own.
 service-entity-extraction = ["plugin-memory"]
+# service-evals: checks, statistics, gates and an LLM judge over traces of an
+# application's runs. Hard edge on plugin-session-log: traces are rebuilt from a
+# recording through its `SessionBackend`/`FileBackend`. Reuses the already-optional
+# tokio (`rt`, the JoinSet of the bounded judge and target fan-out) and jsonschema,
+# jointly owned with plugin-guardrails (a shared dependency, not a feature edge).
+service-evals = ["plugin-session-log", "dep:tokio", "dep:jsonschema"]
 # service-prompt-cache: client-owned local response cache; deterministic
 # effective-request digesting via the existing optional sha2 dependency
 # (provider-anthropic enables sha2 independently for its own request signing) over
@@ -414,6 +422,14 @@ required-features = ["provider-llamacpp", "plugin-redaction"]
 name = "replay"
 path = "examples/replay.rs"
 required-features = ["provider-llamacpp", "service-replay"]
+
+# evals additionally needs the service feature the eval types live behind:
+# `CheckSet`, `Judge` and `ClientTarget` only exist when `service-evals` is
+# enabled. The default run is offline; `--live` talks to llama.cpp.
+[[example]]
+name = "evals"
+path = "examples/evals.rs"
+required-features = ["provider-llamacpp", "service-evals"]
 
 # vector_store additionally needs the service feature the store lives behind:
 # `InMemoryVectorStore` only exists when `service-vector-store` is enabled, and

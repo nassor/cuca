@@ -184,6 +184,16 @@ pub use crate::services::entity_extraction::{
     EntityExtractionReport, EntityExtractionSchema, EntityExtractor, EntityReference, EntityTable,
     PropertyColumn, PropertyType, RelationshipTable,
 };
+#[cfg(feature = "service-evals")]
+pub use crate::services::evals::{
+    Agreement, BuiltinCheck, Check, CheckKind, CheckResult, CheckSet, CheckSpec, CheckSummary,
+    ClientJudge, ClientTarget, EvalCase, EvalConfig, EvalLimits, EvalReport, EvalResults,
+    EvalTarget, EvalTrace, Expected, Finding, Floor, FnCheck, GateReport, Gates, Groundedness,
+    GroundednessReport, Judge, JudgeModel, JudgeRates, JudgeReport, JudgeRubric, JudgeSpec,
+    JudgeValidation, Label, LabelSheet, Matchup, McNemar, ModelTargetConfig, OrderReport,
+    OrderTrial, Outcome, PairwiseJudge, Preference, RetrievalScores, Shot, Span, SpanKind,
+    Statement, TrueRateEstimate, Verdict, check_fn,
+};
 #[cfg(feature = "service-speculative")]
 pub use crate::services::orchestrator::{
     ClientPool, Complexity, ComplexityEvaluator, DraftValidator, JsonToolDraftValidator,

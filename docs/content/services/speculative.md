@@ -225,4 +225,4 @@ The default validator's reasons are `tool call id must be non-empty`, `tool call
 - [Speculative fast/slow routing](@/concepts/speculative-routing.md) explains why the tiers escalate.
 - [Session log](@/plugins/session-log.md) records the `ModelSwap` events.
 - [Prompt cache](@/services/prompt-cache.md) interacts with the orchestrator path.
-- [Services](@/services/_index.md) lists all seven services.
+- [Services](@/services/_index.md) lists all eight services.

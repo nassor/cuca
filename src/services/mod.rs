@@ -21,6 +21,9 @@
 //! - `service-entity-extraction = ["plugin-memory"]` — hard: the extraction
 //!   delta *is* a `MemoryGraph`, and the caller merges it into the memory
 //!   plugin's working graph.
+//! - `service-evals = ["plugin-session-log", "dep:tokio", "dep:jsonschema"]` —
+//!   hard: traces are rebuilt from a recorded session through the session
+//!   log's `SessionBackend` seam.
 //! - `service-replay = ["plugin-session-log"]` — hard: replay reads a recorded
 //!   trajectory through the session log's `SessionBackend` seam.
 //! - `service-speculative` — documented-optional on `plugin-session-log`:
@@ -48,6 +51,8 @@
 // `src/plugins/mod.rs`, which carries the same shape.
 #[cfg(feature = "service-entity-extraction")]
 pub mod entity_extraction;
+#[cfg(feature = "service-evals")]
+pub mod evals;
 #[cfg(feature = "service-speculative")]
 pub mod orchestrator;
 #[cfg(feature = "service-prompt-cache")]

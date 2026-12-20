@@ -211,4 +211,4 @@ On the client these become `CucaError`: `PromptCacheError::Json` becomes `CucaEr
 - [Memory discipline](@/concepts/memory-discipline.md) lists the cache bound next to every other cap.
 - [Speculative](@/services/speculative.md) describes the orchestrator path, where a cache miss still runs the end-of-reply hooks.
 - [Session log](@/plugins/session-log.md) records the events a hit still produces.
-- [Services](@/services/_index.md) lists all seven services.
+- [Services](@/services/_index.md) lists all eight services.

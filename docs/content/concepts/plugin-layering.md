@@ -16,7 +16,7 @@ weight = 3
 <dd>You are adding a capability and need to know its kind, or you want to know why <code>register_plugin</code> refuses a service</dd>
 </dl>
 
-CUCA has nineteen add-on features besides the providers: twelve plugins and seven services. They solve different problems, so they attach to a turn in different ways.
+CUCA has twenty add-on features besides the providers: twelve plugins and eight services. They solve different problems, so they attach to a turn in different ways.
 
 - A **plugin** implements the `CucaPlugin` trait and registers on the client builder. CUCA calls its hooks at fixed points in every turn.
 - A **service** never implements `CucaPlugin`, so registering one is a compile error. You call it yourself, or, for one service, it replaces the step that sends the request.
@@ -68,7 +68,7 @@ The same split as a table:
 | Kind | Attached by | Members |
 |---|---|---|
 | Plugin | `register_plugin`, hook | `plugin-mcp`, `plugin-sandbox`, `plugin-memory`, `plugin-guardrails`, `plugin-subagent`, `plugin-hitl`, `plugin-web-search`, `plugin-skills`, `plugin-telemetry`, `plugin-session-log`, `plugin-cost`, `plugin-redaction` |
-| Service | explicit call | `service-prompt-cache`, `service-entity-extraction`, `service-replay`, `service-rate-limit`, `service-vector-store`, `service-scheduler` |
+| Service | explicit call | `service-prompt-cache`, `service-entity-extraction`, `service-replay`, `service-rate-limit`, `service-vector-store`, `service-scheduler`, `service-evals` |
 | Service | `with_orchestrator`, replaces dispatch | `service-speculative` |
 
 `plugin-session-log` also implements `SessionStorePlugin`, which extends `CucaPlugin` with `append_log`, `replay_session` and `fork_session`.
@@ -119,7 +119,7 @@ The orchestrator's stream does its own validation, fallback and session events. 
 <div class="dgm-scroll">
 <svg viewBox="0 0 660 150" role="img" aria-labelledby="layer-title layer-desc">
   <title id="layer-title">Dependency direction between services, plugins and core</title>
-  <desc id="layer-desc">Three blocks, left to right: seven services, twelve plugins, and core. An arrow runs from services to plugins, labeled as declared features only, and an arrow runs from plugins to core, labeled as core only. No arrow runs between plugins or from a plugin back to a service.</desc>
+  <desc id="layer-desc">Three blocks, left to right: eight services, twelve plugins, and core. An arrow runs from services to plugins, labeled as declared features only, and an arrow runs from plugins to core, labeled as core only. No arrow runs between plugins or from a plugin back to a service.</desc>
   <defs>
     <marker id="layer-arrow" viewBox="0 0 8 8" refX="7" refY="4"
             markerWidth="6" markerHeight="6" orient="auto">
@@ -128,7 +128,7 @@ The orchestrator's stream does its own validation, fallback and session events. 
   </defs>
   <text class="t-title" x="6" y="20">Dependencies point left to right only</text>
   <rect class="blk blk-ctl" x="6" y="44" width="188" height="66" rx="6"/>
-  <text class="t-sm t-mid t-ctl" x="100" y="68">services (7)</text>
+  <text class="t-sm t-mid t-ctl" x="100" y="68">services (8)</text>
   <text class="t-sm t-mid" x="100" y="84">explicit call</text>
   <text class="t-sm t-mid" x="100" y="98">or dispatch replacement</text>
   <rect class="blk blk-ctl" x="236" y="44" width="188" height="66" rx="6"/>
@@ -148,10 +148,11 @@ The orchestrator's stream does its own validation, fallback and session events. 
 <p class="dgm-cap"><b>Core sits below every plugin and every service.</b> A service may depend on the plugin features it declares. Nothing depends upward.</p>
 </div>
 
-Plugins do not depend on each other and never name a service, so you can turn on any one plugin alone. Three services need a plugin feature, and Cargo turns it on for you:
+Plugins do not depend on each other and never name a service, so you can turn on any one plugin alone. Four services need a plugin feature, and Cargo turns it on for you:
 
-```toml,name=The three service to plugin edges in Cargo.toml
+```toml,name=The four service to plugin edges in Cargo.toml
 service-entity-extraction = ["plugin-memory"]
+service-evals = ["plugin-session-log", "dep:tokio", "dep:jsonschema"]
 service-replay = ["plugin-session-log"]
 service-vector-store = ["plugin-memory", "dep:wide"]
 ```

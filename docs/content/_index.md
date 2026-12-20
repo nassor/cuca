@@ -158,7 +158,7 @@ CUCA uses Cargo features, which are switches that turn parts of a crate on. None
 
 - Eight provider adapters, each behind a `provider-*` feature: seven for HTTP services and `provider-local` for the in-process engine.
 - Twelve plugins, each behind a `plugin-*` feature.
-- Seven services, each behind a `service-*` feature.
+- Eight services, each behind a `service-*` feature.
 - `server` builds the `cuca` program for server and balancer mode, and `server-tui` adds its terminal view.
 
 A build with no `provider-*` feature stops with this message:
@@ -175,9 +175,10 @@ CUCA requires one provider-* feature; enable the adapter for the backend you use
 - [The unified request and stream](@/concepts/unified-request.md): the design behind the request and block types.
 - [Providers](@/providers/_index.md): eight adapters, each with its default base URL, auth header and behavior.
 - [Plugins](@/plugins/_index.md): twelve capabilities that watch the request and the stream.
-- [Services](@/services/_index.md): seven capabilities you call directly.
+- [Services](@/services/_index.md): eight capabilities you call directly.
+- [Evaluations](@/evals/_index.md): find how your application fails, check every run for it with code and LLM judges, and gate releases on the result.
 - [How-to guides](@/guides/other-openai-server.md): point the client at another server, write a plugin, serve a model, run the live tests.
-- [Server](@/server/_index.md): `cuca run` and `cuca tui`.
+- [Server](@/server/_index.md): `cuca run`, `cuca tui` and `cuca eval`.
 - [Reference](@/reference/features.md): the feature matrix, error types, configuration files and the public API.
 - Rustdoc holds signatures, field docs and generic bounds for each item.
 

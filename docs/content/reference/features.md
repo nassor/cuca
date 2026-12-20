@@ -9,7 +9,7 @@ weight = 1
 
 <dl class="page-facts">
 <dt>In one line</dt>
-<dd>Forty-three opt-in features: eight providers, seven local part features, five local GPU features, twelve plugins, seven services, the <code>config-kdl</code> reader, the <code>sysmon</code> sampler and two server features</dd>
+<dd>Forty-four opt-in features: eight providers, seven local part features, five local GPU features, twelve plugins, eight services, the <code>config-kdl</code> reader, the <code>sysmon</code> sampler and two server features</dd>
 <dt>You need</dt>
 <dd>At least one <code>provider-*</code> feature; the build stops without one</dd>
 <dt>Read this if</dt>
@@ -64,7 +64,7 @@ Eight features satisfy the gate: `provider-openai`, `provider-anthropic`, `provi
 <div class="dgm-scroll">
 <svg viewBox="0 0 660 296" role="img" aria-labelledby="featx-title featx-desc">
   <title id="featx-title">The feature tiers of cuca and which feature turns on which.</title>
-  <desc id="featx-desc">Top row: the core, twelve plugins and seven services. Three services turn on a plugin. Middle row: seven HTTP providers, the in-process provider-local, and the GPU features that turn on provider-local. Bottom row: provider-local turns on config-kdl, and the server features turn on provider-local and config-kdl.</desc>
+  <desc id="featx-desc">Top row: the core, twelve plugins and eight services. Four services turn on a plugin. Middle row: seven HTTP providers, the in-process provider-local, and the GPU features that turn on provider-local. Bottom row: provider-local turns on config-kdl, and the server features turn on provider-local and config-kdl.</desc>
   <defs>
     <marker id="featx-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0 0.6 L7 4 L0 7.4 z" fill="var(--muted-foreground)"/>
@@ -80,9 +80,9 @@ Eight features satisfy the gate: `provider-openai`, `provider-anthropic`, `provi
   <text class="t-sm" x="248" y="74">hooks on every request</text>
   <text class="t-sm" x="248" y="88">no plugin edges</text>
   <rect class="blk blk-ctl" x="466" y="36" width="170" height="62" rx="6"/>
-  <text class="t-lbl t-ctl" x="478" y="58">service-* (7)</text>
+  <text class="t-lbl t-ctl" x="478" y="58">service-* (8)</text>
   <text class="t-sm" x="478" y="74">called directly</text>
-  <text class="t-sm" x="478" y="88">3 turn on a plugin</text>
+  <text class="t-sm" x="478" y="88">4 turn on a plugin</text>
   <path class="arw" d="M464 67 H408" marker-end="url(#featx-arrow)"/>
   <rect class="blk blk-bnd" x="6" y="126" width="170" height="62" rx="6"/>
   <text class="t-lbl t-bnd" x="18" y="148">7 HTTP providers</text>
@@ -111,7 +111,7 @@ Eight features satisfy the gate: `provider-openai`, `provider-anthropic`, `provi
 <p class="dgm-cap"><b>Features stack in one direction.</b> A service may turn on a plugin, and a plugin never names a service. Plugins never turn on other plugins, and services never turn on other services.</p>
 </div>
 
-The three service to plugin edges are `service-entity-extraction` and `service-vector-store` turning on `plugin-memory`, and `service-replay` turning on `plugin-session-log`. `ModelOrchestrator::with_session_store` exists only when `service-speculative` and `plugin-session-log` are both on. That link is not a Cargo feature edge.
+The four service to plugin edges are `service-entity-extraction` and `service-vector-store` turning on `plugin-memory`, and `service-replay` and `service-evals` turning on `plugin-session-log`. `ModelOrchestrator::with_session_store` exists only when `service-speculative` and `plugin-session-log` are both on. That link is not a Cargo feature edge.
 
 ## Provider features
 
@@ -180,7 +180,7 @@ Twelve features. A plugin implements `CucaPlugin` and runs as a hook on every re
 
 ## Service features
 
-Seven features. A service is a type you call yourself; it never implements `CucaPlugin`. [Services](@/services/_index.md) has one page for each.
+Eight features. A service is a type you call yourself; it never implements `CucaPlugin`. [Services](@/services/_index.md) has one page for each.
 
 | Feature | What it is for | Pulls in |
 |---|---|---|
@@ -191,6 +191,7 @@ Seven features. A service is a type you call yourself; it never implements `Cuca
 | `service-rate-limit` | a token bucket plus a concurrency cap | `tokio` |
 | `service-vector-store` | an in-memory vector store for recalled turns | `plugin-memory`, `wide` |
 | `service-scheduler` | a priority scheduler and dispatcher over several backends | `tokio`, `tracing` |
+| `service-evals` | evaluate applications built on cuca: code checks, an LLM judge validated against human labels, retrieval metrics and release gates over traces; `cuca eval` in a `server` build | `plugin-session-log`, `tokio`, `jsonschema` (shared with `plugin-guardrails`) |
 
 ## Configuration and server features
 
@@ -208,7 +209,7 @@ The `cuca::config` helpers `one_or_many`, `from_str`, `size`, `duration` and `Co
 - `provider-local` alone compiles no C. Every HTTP feature, `provider-local-download` and `provider-local-distributed` compile `aws-lc-sys`, the C library behind `aws-lc-rs`, so they need a C compiler (on ARM64 Windows, clang-cl). `provider-local-vulkan` and `provider-local-metal` compile nothing more.
 - `provider-local-cuda` and `provider-local-rocm` also compile C++, so they need a C++ compiler.
 - `provider-local-cuda` and `provider-local-rocm` download a prebuilt LLVM on the first build, so they need network access once. The download is cached. `provider-local-vulkan` and `provider-local-metal` need no download.
-- docs.rs builds have no network, so the docs.rs feature list names every feature except those two: forty-one of the forty-three.
+- docs.rs builds have no network, so the docs.rs feature list names every feature except those two: forty-two of the forty-four.
 - Publishing and CI use the same list, `ALL_NO_LLVM`. Do not build with `--all-features`; on Windows it fails to link.
 - `provider-local` turns on `serde_json/preserve_order`, so JSON maps keep the order the caller wrote them. Chat templates see that order.
 

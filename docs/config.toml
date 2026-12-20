@@ -201,6 +201,51 @@ path = "@/services/vector-store.md"
 [[extra.nav.items]]
 title = "Scheduler"
 path = "@/services/scheduler.md"
+[[extra.nav.items]]
+title = "Evals"
+path = "@/services/evals.md"
+
+[[extra.nav]]
+label = "Evaluations"
+[[extra.nav.items]]
+title = "Overview"
+path = "@/evals/_index.md"
+[[extra.nav.items]]
+title = "Your first eval"
+path = "@/evals/first-eval.md"
+[[extra.nav.items]]
+title = "Find what to evaluate"
+path = "@/evals/method.md"
+[[extra.nav.items]]
+title = "Collect traces"
+path = "@/evals/traces.md"
+[[extra.nav.items]]
+title = "Build a test set"
+path = "@/evals/cases.md"
+[[extra.nav.items]]
+title = "Code checks"
+path = "@/evals/checks.md"
+[[extra.nav.items]]
+title = "Evaluate agents and tool use"
+path = "@/evals/agents.md"
+[[extra.nav.items]]
+title = "LLM judges"
+path = "@/evals/judges.md"
+[[extra.nav.items]]
+title = "Validate a judge"
+path = "@/evals/trust-a-judge.md"
+[[extra.nav.items]]
+title = "Read the numbers"
+path = "@/evals/statistics.md"
+[[extra.nav.items]]
+title = "Evaluate retrieval"
+path = "@/evals/retrieval.md"
+[[extra.nav.items]]
+title = "Gate a release"
+path = "@/evals/ci.md"
+[[extra.nav.items]]
+title = "The eval file"
+path = "@/evals/eval-file.md"
 
 [[extra.nav]]
 label = "Server"
