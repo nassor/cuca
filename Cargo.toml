@@ -1,6 +1,6 @@
 [package]
 name = "cuca"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Compact Universal Client for Agents: an asynchronous LLM client that parses multi-modal SSE streams into typed blocks behind one unified request/response abstraction."
@@ -150,8 +150,8 @@ provider-local-full = ["provider-local-download", "provider-local-convert", "pro
 provider-local-gpu = ["provider-local", "dep:burn", "dep:burn-cubecl", "dep:cubecl", "dep:tracing"]
 provider-local-vulkan = ["provider-local-gpu", "burn/vulkan"]
 provider-local-metal = ["provider-local-gpu", "burn/metal"]
-provider-local-cuda = ["provider-local-gpu", "burn/cuda"]
-provider-local-rocm = ["provider-local-gpu", "burn/rocm"]
+provider-local-cuda = ["provider-local-gpu", "burn/cuda", "dep:llvm-sys"]
+provider-local-rocm = ["provider-local-gpu", "burn/rocm", "dep:llvm-sys"]
 # Essential agentic & infrastructural capability plugins: each implements CucaPlugin
 # and runs on the request pipeline. The tier is flat — no plugin feature enables
 # another plugin feature, and none may name a service-* feature.
@@ -322,6 +322,12 @@ tokenizers = { version = "0.23", optional = true, default-features = false, feat
 burn = { version = "0.22", optional = true, default-features = false, features = ["std", "fusion", "autotune", "extension", "cubecl"] }
 cubecl = { version = "0.11", optional = true, default-features = false, features = ["stdlib"] }
 burn-cubecl = { version = "0.22", optional = true, default-features = false, features = ["std", "fusion", "autotune"] }
+# provider-local-cuda/rocm: not used directly. Pins the version cubecl-llvm and
+# pliron-llvm 0.19 resolve: llvm-sys 231.0.6 dropped the target-initialisation functions
+# pliron-llvm imports when cubecl-llvm's `disable-alltargets-init` feature is on, so a
+# fresh resolution of `231` no longer compiles. Lift the pin once pliron-llvm or llvm-sys
+# fixes it.
+llvm-sys = { version = "=231.0.5", optional = true, default-features = false }
 # server: HTTP framework, CLI, logging and system sampling (see the `server` feature).
 axum = { version = "0.8", optional = true, default-features = false, features = ["tokio", "http1", "json", "query", "matched-path"] }
 hyper = { version = "1", optional = true, default-features = false, features = ["http1"] }

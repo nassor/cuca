@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.11.1 - 2026-12-20
+
+### Added
+
+- `service-evals`: an explicit-call service for evaluating LLM applications, both an application
+  built on cuca and one built in any language that can write JSON Lines. It reads traces (built by
+  hand, from one client call, from a `plugin-session-log` recording, from a JSONL file, or by
+  running cases live against a model or your own agent loop), runs built-in and custom checks,
+  and runs LLM judges (rubric, pairwise with a position-swap test, groundedness), each validated
+  against human labels: true-positive and true-negative rates and a corrected pass rate with a
+  bootstrap interval. It reports Wilson intervals, McNemar's test for comparing two runs, Cohen's
+  kappa between labellers, retrieval metrics (hit rate, recall, precision, MRR, nDCG) and
+  pass-rate gates, and writes a label sheet for people to fill in. Every bound refuses rather than
+  truncates. The feature depends on `plugin-session-log`.
+- `cuca eval --config evals.kdl` (with `--features server,service-evals`): runs an eval file and
+  prints the JSON report. Exit status 0 when every gate passes, 1 when a gate fails, 2 when the eval
+  could not run (a bad file, a provider not compiled in, every model call failing). Template:
+  `examples/configs/evals.kdl`; example: `examples/evals.rs`.
+- Documentation: a top-level Evaluations section (13 pages, from finding failure modes to gating
+  a release in CI) and the `service-evals` reference page.
+
+### Fixed
+
+- `provider-local-cuda` and `provider-local-rocm` build again: `llvm-sys` is pinned to 231.0.5,
+  because 231.0.6 stopped declaring the target-initialisation functions that `pliron-llvm` 0.19
+  imports when CubeCL's LLVM bindings turn them off, so a fresh build failed to compile.
+- Documentation: links in the summary box at the top of 11 pages (`href="@/..."`, which Zola does
+  not resolve inside HTML) are now relative links.
+
 ## 0.11.0 - 2026-12-13
 
 ### Changed
